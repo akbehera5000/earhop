@@ -1,16 +1,44 @@
 package com.earhop.logger
 
+import android.app.Notification
 import android.app.NotificationManager
 import android.content.ComponentName
 import android.content.Context
+import android.media.AudioAttributes
 import android.media.AudioManager
 import android.media.session.MediaSessionManager
 import android.media.session.PlaybackState
 import android.service.notification.NotificationListenerService
 import java.util.Calendar
 
-/** Empty listener. Its only job is to let EarHop see which app is playing media, once the user allows notification access. */
-class EarMediaListener : NotificationListenerService()
+/** Media and call signals from the notification access the user enabled. */
+class EarMediaListener : NotificationListenerService() {
+    override fun onListenerConnected() {
+        callKeys.clear()
+        activeNotifications?.filter { it.notification.category == Notification.CATEGORY_CALL }?.forEach { callKeys.add(it.key) }
+    }
+
+    override fun onListenerDisconnected() { callKeys.clear() }
+
+    override fun onNotificationRemoved(sbn: android.service.notification.StatusBarNotification) {
+        callKeys.remove(sbn.key)
+    }
+
+    companion object {
+        private val callKeys = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+        val hasActiveCall get() = callKeys.isNotEmpty()
+    }
+
+    /** A notification that can make a sound arrived (not ongoing, not EarHop's own, not silent): see AppRules.realPlaying. */
+    override fun onNotificationPosted(sbn: android.service.notification.StatusBarNotification, rankingMap: RankingMap) {
+        if (sbn.packageName == packageName) return
+        if (sbn.notification.category == Notification.CATEGORY_CALL) callKeys.add(sbn.key) else callKeys.remove(sbn.key)
+        if (sbn.isOngoing) return
+        val r = Ranking()
+        if (rankingMap.getRanking(sbn.key, r) && r.importance < android.app.NotificationManager.IMPORTANCE_DEFAULT) return
+        AppRules.notificationAt = System.currentTimeMillis()
+    }
+}
 
 /** Settings that shape automatic switching. All values live in the "earhop" preferences and are per device. */
 object RuleStore {
@@ -106,8 +134,78 @@ object AppRules {
         if (!musicActive) return false
         val ignored = set(ctx, "ignoredApps")
         if (ignored.isEmpty()) return true
-        val pk = playingPackages(ctx) ?: return true
-        return pk.isEmpty() || !pk.all { it in ignored }
+        val pk = playingPackages(ctx)
+        return !fromIgnored(pk, if (pk.isNullOrEmpty()) foregroundApp(ctx) else null, ignored)
+    }
+
+    /**
+     * Whether the sound playing now comes only from apps that never switch. Apps that report their playback (a media
+     * session) are judged by that; sound without one (Instagram and the like) is put down to the app on screen, when
+     * usage access tells it. Unknown: not ignored, so the sound counts as before. Pure, unit tested.
+     */
+    fun fromIgnored(sessions: Set<String>?, foreground: String?, ignored: Set<String>): Boolean = when {
+        ignored.isEmpty() -> false
+        !sessions.isNullOrEmpty() -> sessions.all { it in ignored }
+        foreground != null -> foreground in ignored
+        else -> false
+    }
+
+    fun hasUsageAccess(ctx: Context): Boolean = try {
+        val ops = ctx.getSystemService(Context.APP_OPS_SERVICE) as android.app.AppOpsManager
+        ops.unsafeCheckOpNoThrow(android.app.AppOpsManager.OPSTR_GET_USAGE_STATS, android.os.Process.myUid(), ctx.packageName) ==
+            android.app.AppOpsManager.MODE_ALLOWED
+    } catch (e: Exception) { false }
+
+    @Volatile private var fgApp: String? = null
+    private var fgQueriedAt = 0L
+
+    /** The app on screen, from usage events (needs usage access), or null. Read at most once a second. */
+    fun foregroundApp(ctx: Context): String? {
+        val now = System.currentTimeMillis()
+        if (now - fgQueriedAt < 1000) return fgApp
+        val since = if (fgQueriedAt == 0L) now - 6 * 3_600_000L else fgQueriedAt - 2000
+        fgQueriedAt = now
+        try {
+            val um = ctx.getSystemService(Context.USAGE_STATS_SERVICE) as android.app.usage.UsageStatsManager
+            val ev = um.queryEvents(since, now)
+            val e = android.app.usage.UsageEvents.Event()
+            while (ev.hasNextEvent()) {
+                ev.getNextEvent(e)
+                if (e.eventType == android.app.usage.UsageEvents.Event.ACTIVITY_RESUMED) fgApp = e.packageName
+            }
+        } catch (e: Exception) { }
+        return fgApp
+    }
+
+    private var mediaSince: Long? = null
+    /** When the last notification that can make a sound arrived (EarMediaListener). */
+    @Volatile var notificationAt = 0L
+
+    /** OEMs can hide other players. In that case, require sustained sound before advertising playback. */
+    fun handoffPlaying(ctx: Context, audio: AudioManager, now: Long, suppress: Boolean): Boolean {
+        if (suppress || !audio.isMusicActive) {
+            mediaSince = null
+            return false
+        }
+        val usages = runCatching { audio.activePlaybackConfigurations.map { it.audioAttributes.usage } }.getOrDefault(emptyList())
+        if (onlyTransientAudio(usages)) {
+            mediaSince = null
+            return false
+        }
+        val since = mediaSince ?: now.also { mediaSince = it }
+        val session = !playingPackages(ctx).isNullOrEmpty()
+        return fixedMediaCounts(session, now - since, notificationAt in (since - 3000)..(since + 1000))
+    }
+
+    fun fixedMediaCounts(mediaSession: Boolean, continuousMs: Long, nearNotification: Boolean): Boolean =
+        mediaSession || continuousMs >= if (nearNotification) 4000 else 1750
+
+    fun isCall(mode: Int, hasCallNotification: Boolean): Boolean =
+        mode == AudioManager.MODE_IN_CALL || mode == AudioManager.MODE_RINGTONE ||
+            (mode == AudioManager.MODE_IN_COMMUNICATION && hasCallNotification)
+
+    fun onlyTransientAudio(usages: List<Int>): Boolean = usages.isNotEmpty() && usages.none {
+        it == AudioAttributes.USAGE_MEDIA || it == AudioAttributes.USAGE_GAME || it == AudioAttributes.USAGE_UNKNOWN
     }
 
     /** A preferred app is playing, so claim without waiting out the minimum play time. */

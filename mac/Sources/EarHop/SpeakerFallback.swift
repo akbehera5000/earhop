@@ -108,15 +108,17 @@ enum OutputRoute {
         devices().first { transport($0) == kAudioDeviceTransportTypeBuiltIn && hasOutput($0) }
     }
 
+    static func matches(_ device: AudioDeviceID, address: String) -> Bool {
+        let want = address.lowercased().filter { $0.isHexDigit }
+        guard want.count == 12 else { return false }
+        let t = transport(device)
+        return (t == kAudioDeviceTransportTypeBluetooth || t == kAudioDeviceTransportTypeBluetoothLE) &&
+            uid(device).lowercased().filter { $0.isHexDigit }.contains(want)
+    }
+
     /// The earbuds' output device: Bluetooth, with this address in its ID.
     static func earbuds(_ address: String) -> AudioDeviceID? {
-        let want = address.lowercased().filter { $0.isHexDigit }
-        guard want.count == 12 else { return nil }
-        return devices().first {
-            let t = transport($0)
-            return (t == kAudioDeviceTransportTypeBluetooth || t == kAudioDeviceTransportTypeBluetoothLE) && hasOutput($0)
-                && uid($0).lowercased().filter { $0.isHexDigit }.contains(want)
-        }
+        devices().first { hasOutput($0) && matches($0, address: address) }
     }
 
     @discardableResult
@@ -147,6 +149,16 @@ enum OutputRoute {
         guard let s = speakers else { Log.write("speaker: no built-in speakers found"); return false }
         let ok = setDefault(s)
         Log.write(ok ? "speaker: sound on the Mac's speakers" : "speaker: could not switch the sound output to the speakers")
+        return ok
+    }
+
+    /// Both pairs connected to this Mac: macOS plays on the one connected last, which can be the pair in its case.
+    /// When the sound is on the other pair, move it to the pair EarHop uses. Any other output (speakers, a display)
+    /// is left alone. Returns true when it moved the sound.
+    static func follow(active: String, other: String) -> Bool {
+        guard let a = earbuds(active), let o = earbuds(other), defaultOutput == o else { return false }
+        let ok = setDefault(a)
+        Log.write(ok ? "earbuds: sound moved to the pair in use (both pairs connected)" : "earbuds: could not move the sound to the pair in use")
         return ok
     }
 

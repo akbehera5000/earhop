@@ -1,0 +1,73 @@
+import SwiftUI
+
+struct FileTransfersView: View {
+    @ObservedObject var queue: FileQueue
+    let compact: Bool
+    @State private var expanded = false
+
+    var body: some View {
+        let active = queue.rows.filter { $0.state.canCancel || $0.state == .receiving }
+        let history = queue.rows.reversed().filter { !$0.state.canCancel && $0.state != .receiving }
+        let needsAttention = history.filter { !$0.incoming && $0.state == .failed }
+        let completed = history.filter { $0.incoming || $0.state != .failed }
+        let visibleHistory = compact && !expanded ? Array(completed.prefix(3)) : completed
+        VStack(alignment: .leading, spacing: 10) {
+            SGroup("In Progress") { transferRows(active, empty: "No active transfers.") }
+            if !needsAttention.isEmpty {
+                SGroup("Needs Attention") { transferRows(needsAttention) }
+            }
+            SGroup("History") {
+                transferRows(visibleHistory, empty: "No completed transfers.")
+                if compact && completed.count > 3 {
+                    Button(expanded ? "Show Fewer" : "Show All \(completed.count)") { expanded.toggle() }
+                        .buttonStyle(.link)
+                        .font(.caption)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private func transferRows(_ files: [FileDelivery], empty: String? = nil) -> some View {
+        if files.isEmpty, let empty { Text(empty).font(.callout).foregroundStyle(.secondary) }
+        ForEach(files) { row($0) }
+    }
+
+    private func row(_ file: FileDelivery) -> some View {
+        let peer = DeviceName.pretty(file.peer)
+        let size = file.size < 0 ? "Unknown size" : ByteCountFormatter.string(fromByteCount: file.size, countStyle: .file)
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .center, spacing: 10) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(file.name).font(.subheadline.weight(.semibold)).lineLimit(1).truncationMode(.middle)
+                        .help(file.name)
+                    HStack(spacing: 4) {
+                        Text(file.state.rawValue)
+                            .foregroundStyle(file.state == .failed ? Color.orange : Color.secondary)
+                        Text("· \(file.incoming ? "From" : "To") \(peer) · \(size)")
+                            .foregroundStyle(.secondary)
+                    }
+                    .font(.caption)
+                }
+                Spacer(minLength: 0)
+                if !file.incoming, file.state.canCancel {
+                    Button("Cancel") { queue.cancel(file.id) }
+                        .accessibilityLabel("Cancel \(file.name) to \(peer)")
+                        .help("Stop sending this file. A file already saved on the other device stays there.")
+                } else if !file.incoming, file.state == .failed {
+                    Button("Resend") { queue.retry(file.id) }
+                        .accessibilityLabel("Resend \(file.name) to \(peer)")
+                }
+            }
+            if file.state.showsProgress, let fraction = file.fraction {
+                HStack(spacing: 8) {
+                    ProgressView(value: fraction)
+                        .accessibilityLabel("\(file.state.rawValue) \(file.name)")
+                    Text("\(Int(fraction * 100))%")
+                        .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                        .accessibilityHidden(true)
+                }
+            }
+        }
+        .controlSize(.small)
+    }
+}

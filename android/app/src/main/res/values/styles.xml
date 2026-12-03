@@ -1,0 +1,12 @@
+<resources>
+    <style name="EarHopAlertDark" parent="android:style/Theme.DeviceDefault.Dialog.Alert">
+        <item name="android:colorAccent">#F5F5FA</item>
+    </style>
+    <style name="EarHopAlertLight" parent="android:style/Theme.DeviceDefault.Light.Dialog.Alert">
+        <item name="android:colorAccent">#242430</item>
+    </style>
+    <style name="SharePreparationWindow" parent="android:style/Theme.Material.Dialog.NoActionBar">
+        <item name="android:windowIsTranslucent">true</item>
+        <item name="android:backgroundDimEnabled">true</item>
+    </style>
+</resources>

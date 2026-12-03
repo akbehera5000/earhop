@@ -63,7 +63,7 @@ struct BlueUtil {
     static func peerOwners() -> String? { holdersLock.lock(); defer { holdersLock.unlock() }; return holders }
 
     /// True when CoreAudio lists a Bluetooth audio device for this address (present exactly while its audio is connected).
-    static func audioConnected(_ address: String) -> Bool {
+    static func audioConnected(_ address: String, stereoOutput: Bool = false, selectedOutput: Bool = false) -> Bool {
         let want = address.lowercased().filter { $0.isHexDigit }
         guard want.count == 12 else { return false }
         var a = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDevices, mScope: kAudioObjectPropertyScopeGlobal,
@@ -72,7 +72,9 @@ struct BlueUtil {
         guard AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject), &a, 0, nil, &size) == noErr, size > 0 else { return false }
         var ids = [AudioDeviceID](repeating: 0, count: Int(size) / MemoryLayout<AudioDeviceID>.size)
         guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &a, 0, nil, &size, &ids) == noErr else { return false }
+        let selected = selectedOutput ? OutputRoute.defaultOutput : nil
         for id in ids {
+            if let selected, id != selected { continue }
             var tp = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyTransportType, mScope: kAudioObjectPropertyScopeGlobal,
                                                 mElement: kAudioObjectPropertyElementMain)
             var transport: UInt32 = 0
@@ -92,10 +94,44 @@ struct BlueUtil {
             var alive: UInt32 = 1
             var az = UInt32(MemoryLayout<UInt32>.size)
             if AudioObjectGetPropertyData(id, &al, 0, nil, &az, &alive) == noErr, alive == 0 { continue }
+            if stereoOutput {
+                var fs = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyStreamFormat,
+                                                    mScope: kAudioDevicePropertyScopeOutput,
+                                                    mElement: kAudioObjectPropertyElementMain)
+                var format = AudioStreamBasicDescription()
+                var fsz = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
+                guard AudioObjectGetPropertyData(id, &fs, 0, nil, &fsz, &format) == noErr,
+                      format.mChannelsPerFrame >= 2, format.mSampleRate >= 44_100 else { continue }
+                if selectedOutput, AudioMonitor.inputIsRunning(on: address) { continue }
+                if selectedOutput, !physicalStereo(ifAvailableOn: id) { continue }
+            }
             return true
         }
         return false
     }
+    /// A Bluetooth voice link can keep Core Audio's virtual stream at 48 kHz while the physical link is mono.
+    private static func physicalStereo(ifAvailableOn id: AudioDeviceID) -> Bool {
+        var property = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyStreams,
+                                                  mScope: kAudioObjectPropertyScopeOutput,
+                                                  mElement: kAudioObjectPropertyElementMain)
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(id, &property, 0, nil, &size) == noErr, size > 0 else { return true }
+        var streams = [AudioStreamID](repeating: 0, count: Int(size) / MemoryLayout<AudioStreamID>.size)
+        guard AudioObjectGetPropertyData(id, &property, 0, nil, &size, &streams) == noErr else { return true }
+        property.mSelector = kAudioStreamPropertyPhysicalFormat
+        property.mScope = kAudioObjectPropertyScopeGlobal
+        var found = false
+        for stream in streams {
+            var format = AudioStreamBasicDescription()
+            size = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
+            guard AudioObjectGetPropertyData(stream, &property, 0, nil, &size, &format) == noErr,
+                  format.mSampleRate > 0, format.mChannelsPerFrame > 0 else { continue }
+            found = true
+            if format.mChannelsPerFrame >= 2, format.mSampleRate >= 44_100 { return true }
+        }
+        return !found
+    }
+
     private static var pairedCache: (at: Date, list: [IOBluetoothDevice]) = (.distantPast, [])
     private static let cacheLock = NSLock()
 
@@ -112,7 +148,6 @@ struct BlueUtil {
     static func normalize(_ a: String) -> String { a.lowercased().replacingOccurrences(of: ":", with: "-") }
 
     func isConnected() -> Bool { fastConnected() ?? (hasTool && run(["--is-connected", address]) == "1") }
-    func connect() { Log.write("blueutil connect: \(run(["--connect", address]) ?? "failed")") }
 
     /// Asks macOS to connect the earbuds, without waiting: the caller watches the link and moves on once it is up.
     /// macOS then brings up the audio profiles of a paired audio device by itself, as it does from the Bluetooth menu.

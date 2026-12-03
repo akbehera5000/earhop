@@ -56,18 +56,23 @@ struct Config: Codable, Equatable {
     var clipExclude: [String] = []
     /// A notification when a clip arrives.
     var clipNotify: Bool = false
+    /// A notification when a file arrives (the file is saved in Downloads either way).
+    var fileNotify: Bool = true
+    /// Play the alert sound with EarHop's notifications.
+    var notifySound: Bool = true
     /// Skip text that looks like a password (one word, 8 to 64 characters, at least 3 kinds of characters). Off by
-    /// default: such text is synced. Items password managers mark as concealed are never sent either way.
+    /// default: such text is synced. The sensitive-copy opt-in overrides this filter.
     var clipSkipPasswords: Bool = false
+    var clipSyncSensitive: Bool = false
+    var clipSyncFiles: Bool = false
     /// Follow my attention: audio started on the device you just unlocked or typed on wins over a busy owner.
     var followAttention: Bool = false
     /// Low battery alerts at 20 % and 10 % for each bud and the case, on every device.
     var lowBatteryAlerts: Bool = true
     /// When the earbuds move here, set this Mac's volume to the one the previous device used.
     var volumeHandover: Bool = true
-    /// Galaxy Buds: apply this Mac's own noise control and equalizer whenever the Buds connect here.
+    /// Galaxy Buds: apply this Mac's own equalizer whenever the Buds connect here.
     var ownBudsSettings: Bool = true
-    var budsNoise: String = ""
     var budsEq: String = ""
     /// The sleep timer's length in minutes.
     var sleepMinutes: Int = 30
@@ -88,13 +93,18 @@ struct Config: Codable, Equatable {
     var clipHistory: Int = 10
     /// Automatic earbud switching. Off: only Take and Release move the earbuds.
     var autoSwitch: Bool = true
+    var onePlayerAtATime = false
     /// Audio started with the earbuds out of your ears plays on the Mac's speakers, and moves back when a bud goes in.
     var speakerFallback: Bool = true
     /// "auto": follow the earbuds in use (connected here, or the pair the device holding them reports).
     /// "manual": keep `earbuds` as chosen.
     var earbudsMode: String = "auto"
+    var sharedEarbuds: EarbudSelection?
 
     var isBuds: Bool { earbuds == "buds" }
+    var earbudsChoice: String { sharedEarbuds?.choice ?? (fixedPair ? earbuds : "auto") }
+    var fixedPair: Bool { earbudsMode != "auto" }
+    var fixedBuds: Bool { isBuds && fixedPair }
     /// Address of the active pair.
     var activeAddress: String { isBuds ? budsAddress : airpodsAddress }
     var earbudsShort: String { isBuds ? "Buds" : "AirPods" }
@@ -127,15 +137,18 @@ struct Config: Codable, Equatable {
         opt(.earbuds, &base.earbuds); opt(.budsAddress, &base.budsAddress); opt(.mediaControl, &base.mediaControl); opt(.transport, &base.transport)
         opt(.clipSync, &base.clipSync); opt(.clipImages, &base.clipImages); opt(.clipTransport, &base.clipTransport)
         opt(.clipAuto, &base.clipAuto); opt(.clipReceive, &base.clipReceive); opt(.clipExclude, &base.clipExclude)
-        opt(.clipNotify, &base.clipNotify); opt(.clipHistory, &base.clipHistory)
+        opt(.clipNotify, &base.clipNotify); opt(.fileNotify, &base.fileNotify); opt(.notifySound, &base.notifySound); opt(.clipHistory, &base.clipHistory)
         opt(.clipSkipPasswords, &base.clipSkipPasswords); opt(.knownDevices, &base.knownDevices)
         opt(.deviceKinds, &base.deviceKinds); opt(.deviceKindOverrides, &base.deviceKindOverrides)
+        opt(.clipSyncSensitive, &base.clipSyncSensitive); opt(.clipSyncFiles, &base.clipSyncFiles)
         opt(.clipExcludeApps, &base.clipExcludeApps)
         opt(.followAttention, &base.followAttention); opt(.lowBatteryAlerts, &base.lowBatteryAlerts)
         opt(.volumeHandover, &base.volumeHandover); opt(.ownBudsSettings, &base.ownBudsSettings)
-        opt(.budsNoise, &base.budsNoise); opt(.budsEq, &base.budsEq); opt(.meetingApps, &base.meetingApps)
+        opt(.budsEq, &base.budsEq); opt(.meetingApps, &base.meetingApps)
         opt(.sleepMinutes, &base.sleepMinutes); opt(.settingsStamps, &base.settingsStamps)
         opt(.autoSwitch, &base.autoSwitch); opt(.earbudsMode, &base.earbudsMode); opt(.speakerFallback, &base.speakerFallback)
+        opt(.sharedEarbuds, &base.sharedEarbuds)
+        opt(.onePlayerAtATime, &base.onePlayerAtATime)
         self = base
     }
 

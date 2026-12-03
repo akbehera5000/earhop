@@ -117,14 +117,31 @@ sealed class Flyout : Window
         banner.SetResourceReference(Border.BackgroundProperty, "Card");
         stack.Children.Add(banner);
 
+        var budsPage = new StackPanel();
+        var clipboardPage = new StackPanel();
+        var transfersPage = new StackPanel();
+        var devicesPage = new StackPanel();
+        StackPanel[] pages = [budsPage, clipboardPage, transfersPage, devicesPage];
+        var tabs = Kit.Segmented(["Buds", "Clipboard", "Transfers", "Devices"], 0, index =>
+        {
+            for (int i = 0; i < pages.Length; i++) pages[i].Visibility = i == index ? Visibility.Visible : Visibility.Collapsed;
+        });
+        tabs.Margin = new Thickness(0, 0, 0, 12);
+        stack.Children.Add(tabs);
+        foreach (var page in pages)
+        {
+            page.Visibility = page == budsPage ? Visibility.Visible : Visibility.Collapsed;
+            stack.Children.Add(page);
+        }
+
         // Earbuds picker: Automatic follows the pair connected here or held by another device.
         earbudsSeg = Kit.Segmented(new[] { "Automatic", "Galaxy Buds", "AirPods" }, SegIndex(), i =>
         {
-            if (i == 0) app.SetEarbudsMode("auto"); else app.SetEarbuds(i == 1 ? "buds" : "airpods");
+            app.SetEarbuds(i == 0 ? "auto" : i == 1 ? "buds" : "airpods");
             Refresh();
         });
         earbudsSeg.Margin = new Thickness(0, 0, 0, 10);
-        stack.Children.Add(earbudsSeg);
+        budsPage.Children.Add(earbudsSeg);
 
         // Hero card: the picture, Take and Release, and notes.
         var hero = new StackPanel();
@@ -156,7 +173,7 @@ sealed class Flyout : Window
         hero.Children.Add(notes);
         var heroCard = Kit.Card(hero, new Thickness(14, 8, 14, 12));
         heroCard.Margin = new Thickness(0, 0, 0, 10);
-        stack.Children.Add(heroCard);
+        budsPage.Children.Add(heroCard);
 
         // Galaxy Buds controls (through the Buds' own channel while they are connected here).
         noiseSeg = Kit.Segmented(new[] { "Off", "ANC", "Ambient" }, 0, i => app.Buds.SetNoise(BudsProtocol.NoiseModes[i]));
@@ -210,36 +227,50 @@ sealed class Flyout : Window
         ch.Children.Add(controlsDetail);
         controls = Kit.Card(ch, new Thickness(14, 10, 14, 10));
         controls.Margin = new Thickness(0, 0, 0, 10);
-        stack.Children.Add(controls);
+        budsPage.Children.Add(controls);
 
-        // Switching and Clipboard tiles.
-        var tiles = new Grid { Margin = new Thickness(0, 0, 0, 10) };
-        tiles.ColumnDefinitions.Add(new ColumnDefinition());
-        tiles.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(8) });
-        tiles.ColumnDefinitions.Add(new ColumnDefinition());
+        // Keep handoff actions with the earbuds and clipboard actions on their own tab.
         switchToggle = Kit.Toggle(app.Cfg.AutoSwitch, v => app.Update(c => c.AutoSwitch = v));
         clipToggle = Kit.Toggle(app.Cfg.ClipSync, v => app.Update(c => c.ClipSync = v));
         switchTile = Tile("", "Switching", switchSub, switchToggle,
             Kit.Subtle("", "", () => PauseMenu(switchTile!)));
         clipTile = Tile("", "Clipboard", clipSub, clipToggle,
-            Kit.Subtle("", "", () => { app.Clip.SendNow(); Refresh(); }),
-            Kit.Subtle("", "", () => { Close(); app.ChooseFiles(); }));
+            Kit.Subtle("", "", () => { app.Clip.SendNow(); Refresh(); }));
         ((WpfButton)((StackPanel)((Grid)switchTile.Child).Children[^1]).Children[0]).ToolTip = "Pause switching";
         var clipButtons = (StackPanel)((Grid)clipTile.Child).Children[^1];
         ((WpfButton)clipButtons.Children[0]).ToolTip = "Send the clipboard now";
-        ((WpfButton)clipButtons.Children[1]).ToolTip = "Send files";
-        Grid.SetColumn(clipTile, 2);
-        tiles.Children.Add(switchTile);
-        tiles.Children.Add(clipTile);
-        stack.Children.Add(tiles);
+        budsPage.Children.Add(switchTile);
+        clipboardPage.Children.Add(clipTile);
+        clipStatus.Margin = new Thickness(2, 8, 0, 0);
+        clipStatus.TextWrapping = TextWrapping.Wrap;
+        clipboardPage.Children.Add(clipStatus);
+        var transferSummary = Kit.Text("", 12, "Text2", wrap: true);
+        var transferGroup = new StackPanel();
+        var openTransfers = Kit.Button("Open Transfers", () => { Close(); app.ShowSettings("Transfers"); });
+        openTransfers.HorizontalAlignment = WpfHA.Stretch;
+        transferGroup.Children.Add(openTransfers);
+        transferSummary.Margin = new Thickness(12, 4, 0, 0);
+        transferGroup.Children.Add(transferSummary);
+        transferGroup.Margin = new Thickness(0, 0, 0, 12);
+        transfersPage.Children.Add(transferGroup);
+        void RefreshTransfers()
+        {
+            var active = app.Clip.Transfers.Where(t => t.Active).ToArray();
+            if (active.Length == 0) { transferSummary.Text = "No active transfers"; return; }
+            var sending = active[0];
+            var percent = sending.Size > 0 ? Math.Min(100, 100d * sending.Bytes / sending.Size) : 0;
+            transferSummary.Text = $"{sending.Name} · {sending.State}" +
+                (sending.State == ClipSync.FileState.Sending ? $" {percent:0}%" : "") +
+                (active.Length > 1 ? $" · {active.Length - 1} queued" : "");
+        }
+        RefreshTransfers();
+        timer.Tick += (_, _) => RefreshTransfers();
 
         // Devices.
         var devHead = new Grid { Margin = new Thickness(2, 0, 0, 6) };
         devHead.Children.Add(Kit.Text("Devices", 13, "Text2", FontWeights.SemiBold));
-        clipStatus.HorizontalAlignment = WpfHA.Right;
-        devHead.Children.Add(clipStatus);
-        stack.Children.Add(devHead);
-        stack.Children.Add(devices);
+        devicesPage.Children.Add(devHead);
+        devicesPage.Children.Add(devices);
 
         // Footer.
         var foot = new Grid { Margin = new Thickness(-8, 8, -8, 0) };
@@ -264,6 +295,12 @@ sealed class Flyout : Window
         KeyDown += (_, e) => { if (e.Key == Key.Escape) Close(); };
         Loaded += (_, _) =>
         {
+            if (!SystemParameters.ClientAreaAnimation)
+            {
+                slide.Y = 0;
+                root.Opacity = 1;
+                return;
+            }
             var ease = new CubicEase { EasingMode = EasingMode.EaseOut };
             slide.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(12, 0, TimeSpan.FromMilliseconds(250)) { EasingFunction = ease });
             root.BeginAnimation(OpacityProperty, new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(160)));
@@ -309,7 +346,7 @@ sealed class Flyout : Window
         m.IsOpen = true;
     }
 
-    private int SegIndex() => app.Cfg.EarbudsMode == "auto" ? 0 : app.Cfg.IsBuds ? 1 : 2;
+    private int SegIndex() => app.Cfg.EarbudsChoice switch { "auto" => 0, "buds" => 1, _ => 2 };
 
     private static Border BattPill(string label, int level, bool charging)
     {

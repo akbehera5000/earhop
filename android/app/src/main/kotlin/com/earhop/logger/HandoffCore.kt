@@ -52,6 +52,8 @@ class HandoffInput(
     val onSpeaker: Boolean = false,
     /** The user was active on this device (unlocked it) in the last 30 s. */
     val attention: Boolean = false,
+    /** The earbuds this device uses ("airpods", "buds", "" unknown), to trust only the owner's reading of the same pair. */
+    val profile: String = "",
 )
 
 /**
@@ -60,6 +62,25 @@ class HandoffInput(
  * replayed in unit tests. Newest playback wins; priority only breaks a near tie; calls override; a device that let go
  * or lost the earbuds may not take them back until its own audio has really stopped.
  */
+/**
+ * Steadies "this device has the earbuds" (pure, tested, same as OwnerFilter on the Mac). Having them shows at once.
+ * Losing them shows at once when EarHop let them go (within 15 s) or another device reports it has them; otherwise the
+ * loss must last 2 s. A connection check that dropped for a moment paused the music as "lost the earbuds" (2026-12-01).
+ */
+class OwnerFilter {
+    var shown = false; private set
+    private var lostSince = 0L
+
+    fun update(raw: Boolean, now: Long, releasedAt: Long, peerOwns: Boolean): Boolean {
+        if (raw) { shown = true; lostSince = 0L; return true }
+        if (!shown) return false
+        if (now - releasedAt < 15_000 || peerOwns) { shown = false; lostSince = 0L; return false }
+        if (lostSince == 0L) lostSince = now
+        if (now - lostSince >= 2_000) { shown = false; lostSince = 0L }
+        return shown
+    }
+}
+
 class HandoffCore(var settings: HandoffSettings) {
     enum class Pending { CLAIM, RELEASE }
 
@@ -97,6 +118,17 @@ class HandoffCore(var settings: HandoffSettings) {
     private fun prio(n: String) = settings.priority.indexOf(n).let { if (it < 0) 99 else it }
     private fun earIn(r: EarReading) = r.ear == "both" || r.ear == "one" || (!settings.requireEar && r.ear == "unknown")
 
+    /**
+     * Worn, for taking the earbuds. When this device hears no beacon for a moment (its reading is unknown), the device
+     * holding the same earbuds knows whether they are worn (same rule as HandoffCore.swift, 2026-11-30).
+     */
+    private fun earInForClaim(i: HandoffInput, fresh: List<PeerState>): Boolean {
+        if (earIn(i.ear)) return true
+        return i.ear.ear == "unknown" && fresh.any {
+            it.owner && (it.prof.isEmpty() || i.profile.isEmpty() || it.prof == i.profile) && (it.ear == "both" || it.ear == "one")
+        }
+    }
+
     /** After a failed claim the wait doubles (2, 4, 8 s) so a failing claim cannot loop quickly. */
     private val cooldownNow get() = settings.cooldownMs shl minOf(failures, 3)
 
@@ -126,6 +158,19 @@ class HandoffCore(var settings: HandoffSettings) {
 
     // ---- results from the service ----
 
+    /**
+     * The active pair changed (Automatic earbuds): the old pair's ear state and "out of ears" time no longer apply.
+     * Without this, a change of pair read as an earbud removal and paused, then resumed (2026-12-01).
+     */
+    fun earbudsChanged() {
+        ears.newPair()
+        earOutSince = 0L
+        ownerSince = 0L
+        pairChanged = true
+    }
+
+    private var pairChanged = false
+
     fun manualClaim(now: Long) = startClaim("manual", true, now)
     fun manualRelease(now: Long) = startRelease("manual", now)
 
@@ -144,6 +189,10 @@ class HandoffCore(var settings: HandoffSettings) {
         val out = mutableListOf<HandoffAction>(HandoffAction.Info("Claim failed ($failures in a row): ${failure ?: "the earbuds did not connect"}"))
         if (failures >= settings.safeModeAfter && !manual && !safeMode) { safeMode = true; safeSince = now; out += HandoffAction.SafeMode(true) }
         return out
+    }
+
+    fun claimCancelled() {
+        if (pending == Pending.CLAIM) pending = null
     }
 
     fun releaseFinished(now: Long) {
@@ -165,6 +214,11 @@ class HandoffCore(var settings: HandoffSettings) {
     fun tick(i: HandoffInput): List<HandoffAction> {
         val now = i.now
         val out = mutableListOf<HandoffAction>()
+        if (pairChanged) {
+            prevOwner = i.owner
+            strayOwner = false
+            pairChanged = false
+        }
         try {
             // Read before this tick updates it: the output can drop out for a moment when the earbuds leave.
             val playedJustNow = i.playing || now - lastLocalPlayingAt < 1500
@@ -211,7 +265,7 @@ class HandoffCore(var settings: HandoffSettings) {
                 ears.clear()
                 holdReason = null
                 if (!i.owner && (i.playing || !settings.callNeedsPlaying) && cooled && pending == null && !safeMode && !claimBlocked &&
-                    i.gate == null && earIn(i.ear)) out += startClaim("call here", false, now)
+                    i.gate == null && earInForClaim(i, fresh)) out += startClaim("call here", false, now)
                 return out
             }
 
@@ -257,7 +311,7 @@ class HandoffCore(var settings: HandoffSettings) {
                 claimBlocked -> "just let go, waiting for this device's audio to stop"
                 ownerBusy != null -> "${ownerBusy.name} is still playing"
                 outranker != null -> "${outranker.name} has priority"
-                !earIn(i.ear) -> "earbuds are not in your ears"
+                !earInForClaim(i, fresh) -> "earbuds are not in your ears"
                 i.gate != null -> "held: ${i.gate}"
                 !cooled -> "cooling down after the last switch"
                 !playedLongEnough -> "waiting for playback to settle"
@@ -265,7 +319,7 @@ class HandoffCore(var settings: HandoffSettings) {
             }
 
             if (!i.owner && i.playing && cooled && pending == null && !safeMode && !claimBlocked && ownerBusy == null &&
-                outranker == null && earIn(i.ear) && playedLongEnough) {
+                outranker == null && earInForClaim(i, fresh) && playedLongEnough) {
                 if (i.gate != null) {
                     if (now - gateLoggedAt > 60000) { gateLoggedAt = now; out += HandoffAction.Info("auto claim held: ${i.gate}") }
                 } else out += startClaim("playing here", false, now)

@@ -19,6 +19,9 @@ public sealed class Config
     public bool AutoSwitch { get; set; } = true;
     /// <summary>"auto": follow the pair connected here or held by another device; "manual": Earbuds below.</summary>
     public string EarbudsMode { get; set; } = "auto";
+    public EarbudSelection? SharedEarbuds { get; set; }
+    [JsonIgnore] public string EarbudsChoice => SharedEarbuds?.Choice ?? (EarbudsMode == "auto" ? "auto" : Earbuds);
+    public bool OnePlayerAtATime { get; set; }
     public bool PauseWhenOneOut { get; set; } = true;
     public double ResumeWithinSeconds { get; set; } = 120;
     public bool LiveMode { get; set; } = true;
@@ -33,6 +36,9 @@ public sealed class Config
     public string ClipTransport { get; set; } = "both";
     public bool ClipAuto { get; set; } = true;
     public bool ClipReceive { get; set; } = true;
+    public bool ClipFiles { get; set; } = true;
+    public bool ClipSensitive { get; set; } = true;
+    public string Theme { get; set; } = "system";
     public bool ClipImages { get; set; } = true;
     public bool ClipNotify { get; set; } = false;
     public bool ClipSkipPasswords { get; set; } = false;

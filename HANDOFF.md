@@ -133,6 +133,83 @@ Mac with Buds: if the channel is not open, ear is assumed `both`. The channel cl
 
 ## 7. History of significant bugs and fixes (so you do not redo them)
 
+**2026-12-03, Windows Transfers and Fluent UI.** Windows now tracks each outgoing file per peer through a serial queue, byte progress, acknowledgement, retry and cancellation. Incoming encrypted streams validate the declared size before accepting the file. Clipboard files use the shared `clip-file` kind with a UUID in the `after` field, then set a Windows file-drop clipboard entry. Only explicit transfers enter the persisted history. The Windows build uses the Windows project version and publishes from a clean staging directory, so a failed compilation can no longer publish a stale executable.
+
+
+**2026-12-03, in-app Android AirPods compatibility.** Settings → Compatibility manages the optional external module through Vector on rooted owner profiles. EarHop downloads the pinned upstream APK and verifies its digest before installation. Scope and module state are device-local. Users can restart Bluetooth from the page.
+
+**2026-12-03, Tab S7 Plus AirPods controls.** The tablet’s Android 13 Bluetooth stack logged a classic L2CAP channel mode mismatch. Neither socket security mode delivered an AirPods report. A six-second timeout now prevents the socket from staying stuck, and recent shared per-bud battery remains visible for two minutes after the tablet takes the AirPods. A missing beacon does not overwrite those readings.
+
+**2026-12-03, tablet landscape.** The wide left column sizes the dashboard to its content and hosts the existing pair-specific sound controls beneath it. Galaxy Buds get noise and EQ, and AirPods get noise and Adaptive Audio level when reported. The tablet panel also hosts Galaxy Buds touch and local EQ preference and AirPods Conversation Awareness, Personalized Volume and the local locator action. The wide sound cards use compact vertical padding. Keep advanced settings on Buds.
+
+**2026-12-03, Automatic stereo and ownership.** Media handoffs in Automatic use the verified route for the actual active pair. A fallback must also confirm its own stereo route before playback is restored. Android uses a short Bluetooth advertisement burst on gaining ownership, and the Mac refreshes the acquisition advertisement briefly. Measure peer receipt from the peer ownership log, not from the end of the state machine's cooldown display.
+
+**2026-12-03, Automatic earbuds.** All profiles use the media evidence gate. Changing the active pair resets the ownership baseline without a playback pause, and the Mac chooses before constructing its status sample. Candidate detections are reset while a handoff is active. Android adopts a locally verified fallback pair after the claim completes. The Mac skips unconfigured pairs, scopes peer wear evidence to the peer reporting that profile, and keeps its call return ticket for Auto-selected Buds.
+
+**2026-12-03, Mac popover and Settings.** The popover selector owns Buds, Clipboard, Transfers and Devices. The Transfers tab gets live destinations from the same Wi-Fi peers as file sending. Its shared queue view keeps active items and failed sends visible ahead of recent history. Settings has a full Transfers view and a Playback page for media controls, wear behavior and the sleep timer. Use the existing `--snapshot` command to render each tab in light and dark, including empty and populated Transfers. The shared Mac `GlassSegments` control keeps selected labels above the glass layer. Settings uses a transparent native title bar with no divider.
+
+* **2026-12-03, Galaxy Buds2 Pro audit fixes.** Wait for a verified locator Stop response and send Stop before closing an active Android search channel. Shut down the Android writer with the client. Include the profile in the shared battery message, and show peer readings only from a matching current owner. Leave ambiguous one-bud placement unknown. Keep Mac media paused if a Buds handoff fails.
+
+* **2026-12-03, Resumed playback on Mac.** Track players EarHop paused. If Core Audio still lists the source, query the player for actual playback before treating a resume like a new start.
+
+* **2026-12-03, Mac playback controls and Kaset resume.** Try Kaset’s targeted Play event first for an identified Kaset session. One player at a time uses Core Audio to detect a newly active app and sends browser-specific Pause only to an older Chrome or Helium player. The switch defaults off and is local to the Mac. Chrome and Helium require macOS Automation permission and their JavaScript from Apple Events setting.
+
+* **2026-12-03, Galaxy Buds2 Pro playback after calls.** Use the Mac’s existing post-call playback recovery for both fixed earbud profiles. Galaxy Buds claims still confirm stereo and hold playback for the existing 50 ms before resuming.
+
+* **2026-12-03, AirPods playback after calls.** Mac tracks the explicit pause ticket while it yields, waits for a fresh call-ended peer status, and then uses the existing media handoff to reclaim the AirPods before resuming.
+
+* **2026-12-03, 50 ms handoff playback delay.** Replace the 500 ms incoming media hold with 50 ms for both fixed earbud profiles, and enable the existing Android transient audio-focus hold for AirPods media claims. Keep the Bluetooth connection and stereo confirmation timings separate.
+
+* **2026-12-03, Galaxy Buds2 Pro playback delay on both devices.** Hold incoming media with explicit Mac Pause or transient Android audio focus, then require another 500 ms of stable stereo before resuming. Keep calls, outgoing release, and AirPods timing separate.
+
+* **2026-12-03, Continuous Galaxy Buds2 Pro handoff playback.** Removed the explicit Mac pause and half-second hold and the Android chime audio-focus hold. Both apps still verify stereo during claims. The Mac AirPods media hold is separate.
+
+* **2026-12-03, Continuous Android playback during AirPods handoff.** Limit the incoming media audio-focus hold to fixed Galaxy Buds. An AirPods media claim still verifies the selected stereo output and retries as before.
+
+* **2026-12-03, Android AirPods locator volume.** Keep the locator track gain at 0.50. Save the AirPods media volume, raise it to the Android maximum during playback, and restore it on stop. If the output changes, keep the restore pending until Android can confirm the AirPods are selected again. Respect system volume limits.
+
+* **2026-12-03, Mac AirPods handoff playback delay.** When the AirPods profile takes over for Mac media, issue one explicit Pause before the route moves, then wait another 500 ms after stereo is stable before sending Play. A stereo dropout resets the wait. The additional delay applies when EarHop obtained a playback hold.
+
+* **2026-12-03, Galaxy Buds2 Pro handoff reliability.** The Mac repeats signed release beacons for both earbud profiles. An incoming Mac Buds media claim no longer exits the peer wait for a partial Bluetooth link. Android verifies the selected A2DP stereo route with the existing silent track, retries route activation if needed, and preserves the Buds-specific teardown timing.
+
+* **2026-12-03, Galaxy Buds media start delay.** Fixed-profile media claims on Mac hold the player with an explicit Pause and require an extra 500 ms of confirmed stereo before Play. A newer command or media key cancels the pending Play.
+
+* **2026-12-03, Continuous Mac playback during Galaxy Buds handoff.** Removed the incoming chime pause and Play command from the Mac while preserving stereo link confirmation and wear pause/resume.
+
+* **2026-12-02, Follow-up AirPods audit fixes.** Android noise actions use the displayed mode list. Direct control failures close the socket before a capped backoff and no longer write or consult a permanent unsupported flag. Mac call priority can claim before media starts. Dictation auto-resume cancels when Core Audio detects a different playback source, and arms only with an identified source.
+
+* **2026-12-02, UI appearance boundaries.** Android’s custom shell used the app theme while platform alerts inherited a fixed light context and Share read OS night mode directly. Resolve appearance in `earHopNight` and route short alerts through `showAlert`. On Mac, pass both control tint and the SwiftUI accent at the Settings root. See [DESIGN.md](DESIGN.md) for both platform contracts.
+
+* **2026-12-02, Mac AirPods microphone overlap.** Starting microphone capture pauses media that was already playing through the selected AirPods route. Use Core Audio input streams backed by a recording device, ignoring CoreEQ and other device-less audio taps. A short playback lookback and a separate default input device check cover the stream interruption at the start of dictation. Send one explicit Pause per capture onset and require half a second of continuous microphone silence before treating capture as closed. Resume once the mic closes and the selected AirPods return to steady stereo. A release, newer media command, or media key takes precedence, and recovery expires if stereo does not return within five seconds. Meeting-only output and an already-open microphone do not trigger a pause. Mac call priority uses input and output from the same recognized call app. Android uses telephony modes or communication mode plus an active call notification. Suppress new media claims on the recording device during non-call capture.
+
+* **2026-12-02, AirPods audit follow-up.** A Mac release gets a short Bluetooth advertisement refresh window. The reconnect settle wait can end once the target already sees the AirPods. Otherwise a fixed AirPods media claim allows 2.25 seconds for audio-profile teardown. A fast release report followed by the previous one-second wait stalled the first reconnect in both directions. Media route verification remains in place. The battery display tolerates up to 10 seconds of missing peer status and still hides immediately on an explicit disconnect. Exact case reports take precedence over estimates within two minutes of each other. Android keeps reported settings separate from commands, times out one-AirPod ANC confirmation, and updates the battery row independently of the controls.
+
+* **2026-12-02, Continuous Mac playback during AirPods handoff.** A Mac AirPods media claim checks selected stereo output while playback continues. Galaxy Buds keep their existing chime hold.
+
+* **2026-12-02, AirPods stereo stability.** While taking AirPods for media in the fixed profile, Mac waits for the selected AirPods output to report stable stereo and checks the physical format when Core Audio exposes it. An active AirPods microphone blocks media confirmation; calls keep their own route. Android confirms the real A2DP route with a stereo silent track while audio mode is normal. A dropped sample resets the chime window. On the first Android attempt, the controller retries a connect request that remained disconnected for 2.4 seconds, while a connection in progress keeps its existing timeout. For 12 seconds after a verified Mac media claim, an unclaimed local dropout gets up to four seconds while a bud is still worn and playback is active. A published peer takeover or explicit release still wins.
+
+* **2026-12-02, AirPods handoff and display reliability.** The Mac starts its explicit playback hold after the old owner releases, even if macOS connects the AirPods itself. Android verifies the default media route with a silent AudioTrack before confirming a fixed AirPods media claim. The existing hold and retry bounds remain. Delayed volume writes recheck the ownership session and output. Android prefers the direct wear count until the channel is lost. Fallback batteries and available case-placement flags are mapped to physical side, and handoff progress uses typed phases.
+
+* **2026-12-02, AirPods left and right animation.** The one-bud picture had assumed the left was always worn. Map flags 0x02 and 0x08 to physical sides via the beacon's 0x20 broadcasting-bud bit. Android still uses its direct channel for wear counts. Its primary and secondary roles can swap. A fresh both-worn beacon can map the first direct removal packet before the swap. A side-specific beacon takes precedence, and the display stays neutral without enough evidence. Sources: https://mrtz.app/work/poddeck/ and https://github.com/AlexAli29/auricle/blob/main/docs/PROTOCOL.md.
+
+* **2026-12-02, AirPods battery after disconnect.** Mac and Android now gate the left and right percentages on the same ownership check as the case. Cached readings may bridge a handoff, but none of the three percentages are visible without a local or fresh remote AirPods owner.
+
+* **2026-12-02, AirPods case battery.** AirPods case readings travel separately from the periodic earbud battery report. The authenticated control message retains the original measurement timestamp when forwarded. Missing case reports, older samples and nearby rounded values do not replace an exact reading. The Mac, Android and Windows surfaces show the last known percentage while an EarHop device reports owning AirPods.
+
+* **2026-12-02, native AirPods ear detection on Mac.** EarHop skips its wear-triggered pause and resume when the Mac uses AirPods, including when automatic pair selection picks them. The menu bar and Switching settings show those controls only for Galaxy Buds. Wear readings still feed handoff, speaker fallback and timed release. The shared preference remains available for Galaxy Buds and Android.
+
+* **2026-12-02, Find AirPods.** Mac opens Apple's Find My. The local Android sound requires direct wear reports and an A2DP route matching the connected AirPods. Android verifies the actual track routing with silent samples before playing, keeps the system volume, and stops when the route or wear status changes. The phone's AirPods Pro 2 saved a single-AirPod ANC change without echoing the write or responding to a repeated subscription. The next control connection reported the saved setting. Show the requested value as pending until the AirPods report it.
+
+* **2026-12-02, explicitly selected AirPods Pro.** Reuse the fixed-pair media qualification from Buds2 Pro. For AirPods, wait one second after the previous owner releases, then verify a stable link and give media players that support the hold another 350 ms after link confirmation. macOS verifies stereo for media. On Android, close the direct control socket before releasing and allow it to reopen after a short hold. Automatic pair selection keeps its existing policy.
+
+* **2026-12-02, Galaxy Buds noise mode.** A saved Mac preset reapplied ANC five seconds after the phone handed over Buds set to Off. The Mac and Android connection callbacks now restore only the optional local equalizer. Noise controls issue a command only when explicitly selected, and both apps read the current mode from the Buds.
+
+* **2026-12-02, Buds chime and single-bud pause.** The fixed Buds path waits 750 ms after the peer releases. For media-triggered claims, it starts the new connection with a media hold and preserves another 350 ms of silence after stable audio-link confirmation. Mac uses explicit media commands. Android uses transient audio focus. Releases caused by calls and other profiles keep their previous path. The Mac did not get a single-bud update during a live removal. It now requests an extended status on connection, and schedules refreshes 650 ms apart during fixed-Buds playback or while waiting for the bud to return. The existing wear policy still requires a trusted placement report.
+  During the live check, restarting the Mac before it had sent 300 statuses left the phone holding its older state. Receivers now use authenticated v4 timestamps to detect a short restart and ignore stale copies beyond Bluetooth's one-second timestamp resolution. The packet format and legacy restart rule are unchanged.
+
+* **2026-12-02, explicitly selected Galaxy Buds2 Pro.** The real Mac log counted `com.apple.PowerChime` as playback. Filter system sources and qualify short starts before the first playing status is sent. Android trusts active media sessions and waits for continuous sound without one. It rejects playback metadata that shows only transient audio. The automatic pair selection path keeps its existing detection. During fixed Buds handoffs, use a 1.1-second settle period after the owner lets go. Confirm about 600 ms of connection, using the Mac's stereo output for media. A peer that still advertises ownership after the release wait blocks a competing claim. Retain placement while the same Buds control channel is open, but require a report from the new channel before ringing.
+  Two live handoffs completed in each direction with the shorter timer over Bluetooth LE. The old owner's release and the new device's connect request were about 1.1 to 1.5 s apart. Phone tests confirmed ANC, Ambient Sound, Off, EQ changes, touch controls, and Samsung Quick Connect. Test settings were restored.
+
 1. Beacon model byte order was wrong in the original brief (little endian). Added model 0x2024.
 2. Claim rule let the current owner block claims. Replaced with "newest playback wins".
 3. Resume window of 30 s was too short, now 120 s.
@@ -304,6 +381,142 @@ Mac with Buds: if the channel is not open, ear is assumed `both`. The channel cl
   refusal and stopped Bluetooth tries to that device for 6 hours, although the phone had just worked over Bluetooth
   (seen twice in 5 minutes; Bluetooth from the phone cleared it 2 to 30 s later). A timeout now means pairing only for a
   device with no Bluetooth success since EarHop started (`BleHealth.knownGood`); otherwise it is an ordinary failure.
+* **2026-11-30, automatic earbuds stuck on the old pair.** After switching from the Galaxy Buds to the AirPods, no device
+  had connected the AirPods yet, so Automatic kept the Buds everywhere; the Mac failed three claims and paused. Fix: the
+  Mac picks the AirPods when they are worn nearby and nobody holds earbuds, and a failed claim tries the other pair once
+  on the Mac and Android. Also on this day: the popover's earbuds picture animated at 30 fps while closed (30 % CPU);
+  it now runs only while the popover is open.
+* **2026-11-30, right AirPod removal rarely paused on Android.** The AirPods beacon reports the broadcasting bud at once
+  and the other one late or not at all (2 of about 7 right removals seen, on the phone and the Mac alike). The Mac never
+  noticed because macOS does ear detection itself over Apple's private channel. `AacpClient` was meant to read that
+  channel but used `createL2capChannel`, which is Bluetooth LE only, so it always failed and switched itself off. It now
+  opens a classic L2CAP socket on PSM 0x1001 through the hidden `createInsecureL2capSocket` (AndroidHiddenApiBypass).
+  Result on the phone, no root: 4 right and 4 left removals in a row, each paused within about 0.2 s of the packet and
+  resumed on return. The tablet has not received this build yet.
+* **2026-11-30, slow switches.** The phone's status reached the Mac 1.1 to 5.7 s late over Bluetooth LE (Mac to phone:
+  0.4 s; clocks compared with adb), and both devices were on "Bluetooth LE only". The phone now advertises a change
+  at LOW_LATENCY for 6 s (never while it streams to the earbuds), and a device whose own ear reading is unknown uses the
+  owner's reading of the same pair for claiming (`earInForClaim`, all three cores). Known and unchanged: an owner lets
+  go for a newcomer whose ear reading is unknown even when that newcomer then does not claim (sim "owner ear").
+* **2026-11-30, notification noise pills.** Off and Noise cancelling used one PendingIntent request code (30 plus the
+  mode's length, both 3) with FLAG_UPDATE_CURRENT, so both sent Noise cancelling. Each pill has its own code now. Same
+  day: AirPods controls through the direct channel (`AacpProtocol`); reports confirmed on the phone, changes untried.
+* **2026-11-30, AirPods noise control on the Mac does not work.** macOS's private `listeningMode` and
+  `listeningModeConfigs` return 0 inside EarHop, and `setListeningMode:` is accepted but did not change the AirPods
+  (tried on the real Mac). The Mac keeps only the exact battery (`AirPodsControl`). Do not add Mac noise buttons back
+  unless a call is proven to change the AirPods by ear. Probes from a command line binary crash (TCC): test in the app.
+* **2026-11-30, muffled audio after a switch.** After the faster switching, the new device connected the moment the old
+  one announced "let go" (the Mac announces it when it closes the link, about 0.3 s before the link is down). The
+  earbuds skipped their connect chime and the playing stream stayed muffled until a new stream started. The claim now
+  waits 1.5 s after a holder lets go (Mac `performClaim`, Android `HandoffController.claim`; Windows not yet). Do not
+  remove this wait to win speed. Confirmed on real phone and Mac switches. A pause and play after the claim also
+  fixed it; the owner did not want that.
+* **2026-11-30, notification sounds switched the earbuds.** Mac: systemsoundserverd (alerts, notifications) and the
+  CoreEQ equalizer counted as playing apps; they are filtered by `SoundFilter`. Android: `isMusicActive` is true for
+  notification and UI sounds that apps play on the music stream. Playing now needs a media session in PLAYING
+  (notification access), or sound that did not start with a notification, or 4 s of music (`AppRules.realPlaying`,
+  notifications noted by `EarMediaListener`). Do not use `getActivePlaybackConfigurations`: on
+  Android 17 it returns an empty list to apps, which stopped all switching. Never lower `minPlay` instead (mistake 11).
+* **2026-12-01, changes of earbuds and random pause and play.** Several causes, fixed together on Mac and Android:
+  1. Pair pick by "connected" alone kept the old pair for 2 minutes; a missing AirPods reading counted as "out" and
+     flipped the Mac between both pairs every 2 to 4 s, pausing and resuming. Now one rule from the current pair with
+     positive readings only (`AutoPair.pick`, `Earbuds.autoPick`), a 3.5 s confirm, 10 s between changes, the holding
+     device's pair before "connected here", and no change while a claim or release runs.
+  2. A change of pair read as an earbud removal: `HandoffCore.earbudsChanged` / `EarPolicy.newPair` make the new pair's
+     first reading a baseline.
+  3. AirPods beacon with status 0x22 and one bud's battery 0xF while both were in: a bud not reporting, read as "one
+     out" (4 pauses in 30 s). Now unknown (`Beacon.parse`, `BeaconPick.inEar`). "Out" from the beacon must hold 1 s;
+     the last reading stays 30 s when beacons stop, instead of flipping to unknown and sending a status each time.
+  4. The Mac's connection check dropped for a moment with nobody taking the AirPods and paused as "lost the earbuds".
+     `OwnerFilter`: a loss counts after 2 s, at once when EarHop let go or another device reports it has them.
+  5. Both pairs connected: the sound went to the pair connected last. Mac `OutputRoute.follow`, Android
+     `Claimer.makeActive` (hidden setActiveDevice; logged once and skipped if the phone refuses it).
+  6. The 1.5 s settle before a claim also runs when a device held the earbuds in the last 3 s (a missed "let go").
+  Covered by Mac self test checks and Android unit tests; confirmed by the owner on the Mac and phone. Windows not
+  changed.
+* **2026-12-01, a keyboard instead of the clipboard workarounds.** Android only lets the focused app or the default
+  input method read the clipboard. EarHop Keyboard (`../earhop-keyboard`, GPL-3.0 HeliBoard fork, never copied into
+  EarHop) is a default input method, so it hears every copy and hands it to `ClipKeyboardProvider`, guarded by the
+  signature permission `com.earhop.permission.CLIP`. `ContentProvider.call()` is not checked against the provider's
+  `android:permission`; the provider checks `checkCallingPermission` itself, keep that. Install EarHop before the
+  keyboard: a signature permission defined after the keyboard was installed may not be granted until the keyboard is
+  reinstalled. Method `clipAutoMethod` "keyboard"; it works only while EarHop Keyboard is the default keyboard.
+
+* **2026-12-01, four connection slots dropped files from bursts.** Mac and Android used to start a TCP connection
+  per shared file at once, and file receipts had no retry outbox. Each destination now has its own FIFO, with a
+  5 s connect deadline, 30 s inactivity timeout and a 15 s receipt deadline that starts after writing. A failed or
+  unconfirmed attempt retries after 5 s and then 15 s. Each retry resolves the current Wi-Fi route and encodes a
+  fresh header with the original delivery ID. Android keeps a private staged source for manual Retry until all
+  destinations confirm or the app process starts a new staging session.
+* EHF1 framing is unchanged. Receivers verify the declared byte count and save before sending the existing encrypted
+  acknowledgement over Wi-Fi. Incoming IDs are tracked by sender for the lifetime of the app process. A legacy sender
+  that cannot declare a byte count must update or share from a source with a known size. Active queues do not persist
+  across app restarts.
+* Ran the Python protocol self test, Mac self test, 153 Android unit tests and 184 Windows core checks. Tests cover
+  FIFO and peer isolation, incorrect and duplicate receipts, retry scheduling and exhaustion, manual retry,
+  duplicate receive admission, and ten encrypted streams over loopback with a separate early-terminator rejection.
+* Installed the Mac app and signed Android release on the connected phone with existing app data preserved. On the
+  real devices, sent 10 mixed files each way over Wi-Fi with a 16 MiB file per batch. Both senders confirmed 10 of 10,
+  each receiver saved exactly 10, and all 20 SHA-256 hashes matched. Live interruption and retransmission were not
+  exercised. Rebuilt the Mac DMG and copied the signed APK to dist.
+
+* **2026-12-01, file transfers visible while sending.** The Mac popover shows live percentages and surfaces active
+  and failed transfers, with a control to reveal the full list. Android has a File transfers card at the top of Settings.
+  Share keeps its URI grants while a preparation sheet shows a horizontal meter, then returns to the source app.
+* Cancel stops the socket or receipt wait and suppresses automatic retries. The next file to that peer starts after the
+  previous sender stops. A recipient that had already saved the file keeps it. Resend keeps the failed transfer's ID,
+  and Android releases its staged source when all destinations either confirm or are cancelled.
+* Checked Mac popover snapshots in light and dark mode. On the connected Android phone, verified the preparation meter
+  with ten files, resent a failed file after Wi-Fi returned, and confirmed that cancelling an active 96 MiB send left
+  no final file on the Mac. Both platforms cover cancellation and retry in automated checks.
+
+* **2026-12-01, plain-text clipboard offline.** Keep Bluetooth LE primary in Both mode. Text queued while the peer is
+  missing stays in memory for up to five minutes, with attempts per reachable peer and encrypted acknowledgement.
+  A new copy replaces the previous pending text. Recipients apply text on the clipboard thread before acknowledging it,
+  and discard stale same-sender text. Android's trusted default keyboard does not use the old post-paste suppression
+  window, so copying immediately after pasting a received item works. Signature permission and the sensitive-copy opt-in
+  still apply. Bluetooth text and receipt failures get short backoff, except explicit pairing failures. On Mac each
+  peer has its own GATT connection and deadline, so a stalled device cannot block the others.
+* Final builds passed the full automated suite. On the Mac and attached phone, turned off phone Wi-Fi and verified
+  four short-text round trips, exact 70,000-byte text in both directions, and latest-copy recovery after a Bluetooth
+  interruption in both directions. With phone Bluetooth off and Wi-Fi back on, verified text both ways over Wi-Fi.
+  Restored both radios and left clipboard images off on the tested devices.
+
+* **2026-12-02, Android navigation.** Transfers is a destination in the bottom bar with a system document picker, a queue, and session history. It uses the same authenticated ShareActivity flow as Android Share and the file-progress notification routes here. Earbud switching controls live on Buds. Settings links to feature screens and groups app-wide controls. Existing preference names and transfer states are retained.
+
+* **2026-12-02, Android share preparation UI.** `ShareActivity.showPreparation` uses a card-sized floating window with Android 12+ compositor background blur, a lit rim, and a solid fallback when cross-window blur is unavailable. The window samples the source app and keeps the meter and text sharp. Public Android APIs provide blur across apps. Refraction and chromatic dispersion require access to backdrop pixels that this share window does not have. Progress measures files checked for staging. The existing transfer notification reports network sending separately.
+* **2026-12-02, Android floating navigation.** `NavGlass` reuses the visible page sample for both lenses. Android 13+ draws blur, refraction, and a responsive rim with AGSL. Older devices use a solid surface. Dragging the active highlight previews tabs and commits on release. A cancelled gesture restores the current tab. The Transfers history header wraps its action and reserves a gap before the first item.
+
+* **2026-12-02, keyboard editing and review.** The correction strip validates the current word and cursor before Undo or Always keep. The keyboard stores one bounded, validated plain-text edit for Undo and falls back to the editor shortcut when it cannot restore that edit. The pinned clipboard search and offline dictation review share an editor panel inside the IME touch region. The launcher component defaults to disabled and the input-method settings component stays available.
+
+* **2026-12-01, copied files stay on the clipboard.** Clipboard-originated files use the encrypted `clip-file`
+  stream kind so an older receiver cannot silently save them to Downloads. One batch ID groups files from a single
+  copy. The receiver acknowledges after applying native file URLs on Mac or read-only content URIs on Android.
+  The clipboard uses private cache storage. Explicit sends retain the `file` stream kind and save to Downloads.
+  The installed builds passed live tests for images and two readable clipboard files in both directions, with no
+  Downloads copies. An explicit Android send reached Mac Downloads and preserved the Mac clipboard.
+
+* **2026-12-01, keyboard clipboard privacy and explicit sends.** The signed keyboard bridge carries bounded UTF-8
+  through a read-only file descriptor on new builds. The **Sync sensitive copies** preference allows copies explicitly
+  marked sensitive when the default EarHop Keyboard or focused clipboard activity can read them. The legacy shell
+  helper retains its sensitive-copy filter. **Sync copied files** uses the Wi-Fi transfer queue, and single Android
+  clipboard images use the image route. Keyboard history version 4 rejects new sensitive copies,
+  removes a matching saved text when Android marks it sensitive, and preserves legacy history locally without
+  granting permission to send it. Clear history is a confirmed action in keyboard Clipboard settings. Retention and
+  automatic sync remain separate. Explicit keyboard sends use a FIFO per peer, while automatic sync keeps the latest.
+* Tested on the installed Mac and Android builds with a synthetic marked six-digit copy and concealed Mac text.
+  Both stayed local with the switch off and synced over Bluetooth with phone Wi-Fi off after enabling it. Also
+  verified images in both clipboards and matching file bytes in Downloads in both directions.
+* Clipboard text carries an optional encrypted causal reference to the previous received clip. A stale retry now
+  receives a separate rejection instead of an applied receipt, while a duplicate that was actually applied can be
+  acknowledged again. Test Sync is an encrypted nonce round trip that does not touch the clipboard. The keyboard
+  shows waiting or an actual receipt, and wake or unlock starts a quiet link check.
+* Live on the connected phone and Mac, ordinary short text passed in both directions without Wi-Fi. The keyboard
+  hid a marked test clip from history and did not auto-send it. The keyboard test reported a round trip without
+  changing either clipboard. Two explicit selections queued while disconnected and arrived in order after Bluetooth
+  returned. A newer Android copy won over an older Mac copy after reconnection. Exact 70,000-byte text also passed
+  both ways without Wi-Fi. The full app tests and six keyboard
+  bridge tests passed. The Mac sleep/wake transition was not exercised on hardware.
 
 ## 8. What is built (feature list)
 

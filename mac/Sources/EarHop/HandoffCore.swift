@@ -54,6 +54,8 @@ struct HandoffPeer {
     var lastPlayingAt: Date?
     /// The user was active on that device (unlocked it or typed) in the last 30 s.
     var att: Bool = false
+    /// That device reports the same earbuds as this one (or does not say which), so its ear reading is about them.
+    var sameEarbuds: Bool = true
 }
 
 struct HandoffSettings {
@@ -67,6 +69,7 @@ struct HandoffSettings {
     var quiet: TimeInterval = 2
     var releaseAfterOut: TimeInterval = 120
     var resumeWithin: TimeInterval = 120
+    var pauseOnWearChange = true
     var pauseWhenOneOut = true
     var safeModeAfter = 3
     /// Safe mode ends by itself after this long, or earlier when any device has the earbuds connected.
@@ -74,7 +77,7 @@ struct HandoffSettings {
     /// When false, an unknown ear state counts as "in" for claims (Android without a working ear source).
     var requireEar = true
     /// The Mac treats a busy microphone as a call only while it also plays; Android knows real call states.
-    var callNeedsPlaying = true
+    var callNeedsPlaying = false
 }
 
 struct HandoffInput {
@@ -105,6 +108,8 @@ struct EarPolicy {
 
     var waiting: Bool { pausedAt != nil }
     mutating func clear() { pausedAt = nil }
+    /// Another pair became active: its first reading is a baseline, not a removal or a return of the old pair.
+    mutating func newPair() { pausedAt = nil; lastKnown = .unknown; lastKnownAt = .distantPast }
 
     static func isOut(_ e: Ear, pauseOnOne: Bool) -> Bool { e == .none || (pauseOnOne && e == .one) }
 
@@ -149,10 +154,30 @@ struct EarPolicy {
 /// per tick and carries out the actions it returns, so every timeline can be replayed in tests.
 /// Newest playback wins; priority only breaks a near tie; calls override; a device that let go or lost the
 /// earbuds may not take them back until its own audio has really stopped.
+/// Steadies "this device has the earbuds" (pure, tested, same as OwnerFilter on Android). Having them shows at once.
+/// Losing them shows at once when EarHop let them go (within 15 s) or another device reports it has them; otherwise
+/// the loss must last 2 s. The Mac's connection check dropped for a moment 3 times in 8 s with nobody taking the
+/// AirPods, and one drop paused the music as "lost the earbuds" (2026-12-01).
+struct OwnerFilter {
+    private(set) var shown = false
+    private var lostSince: Date?
+
+    mutating func update(_ raw: Bool, now: Date, releasedAt: Date, peerOwns: Bool, lossGrace: TimeInterval = 2) -> Bool {
+        if raw { shown = true; lostSince = nil; return true }
+        guard shown else { return false }
+        if now.timeIntervalSince(releasedAt) < 15 || peerOwns { shown = false; lostSince = nil; return false }
+        if lostSince == nil { lostSince = now }
+        if let s = lostSince, now.timeIntervalSince(s) >= lossGrace { shown = false; lostSince = nil }
+        return shown
+    }
+}
+
 final class HandoffCore {
     enum Pending: String { case claim, release }
 
-    var settings: HandoffSettings
+    var settings: HandoffSettings {
+        didSet { if oldValue.pauseOnWearChange != settings.pauseOnWearChange { ears.newPair() } }
+    }
     private(set) var phase: HandoffPhase = .idle
     private(set) var pending: Pending?
     private(set) var safeMode = false
@@ -191,6 +216,14 @@ final class HandoffCore {
         r.ear == .both || r.ear == .one || (!settings.requireEar && r.ear == .unknown)
     }
 
+    /// Worn, for taking the earbuds. When this device hears no beacon for a moment (its reading is unknown), the
+    /// device holding the same earbuds knows whether they are worn: the Mac sat 7 s on "not in your ears" with the
+    /// AirPods in both ears while the phone held them (2026-11-30).
+    private func earInForClaim(_ i: HandoffInput, _ fresh: [HandoffPeer]) -> Bool {
+        if earIn(i.ear) { return true }
+        return i.ear.ear == .unknown && fresh.contains { $0.owner && $0.sameEarbuds && ($0.ear == .both || $0.ear == .one) }
+    }
+
     /// After a failed claim the wait doubles (2, 4, 8 s) so a failing claim cannot loop quickly.
     private var cooldownNow: TimeInterval { settings.cooldown * pow(2, Double(min(failures, 3))) }
 
@@ -224,6 +257,17 @@ final class HandoffCore {
 
     // MARK: results from the app
 
+    /// The active pair changed (Automatic earbuds): the old pair's ear state and "out of ears" time no longer apply.
+    /// Without this, a change of pair read as an earbud removal and paused, then resumed (2026-12-01).
+    func earbudsChanged() {
+        ears.newPair()
+        earOutSince = nil
+        ownerSince = nil
+        pairChanged = true
+    }
+
+    private var pairChanged = false
+
     func manualClaim(now: Date) -> [HandoffAction] { startClaim("manual", manual: true, now) }
     func manualRelease(now: Date) -> [HandoffAction] { startRelease("manual", now) }
 
@@ -254,6 +298,10 @@ final class HandoffCore {
         lastReleaseAt = now
     }
 
+    func claimCancelled() {
+        if pending == .claim { pending = nil }
+    }
+
     func clearSafeMode() { safeMode = false; failures = 0 }
 
     /// What this device tells the others. Right after it let go or lost the earbuds its audio is stale (still fading,
@@ -265,6 +313,11 @@ final class HandoffCore {
     func tick(_ i: HandoffInput) -> [HandoffAction] {
         let now = i.now
         var out: [HandoffAction] = []
+        if pairChanged {
+            prevOwner = i.owner
+            strayOwner = false
+            pairChanged = false
+        }
         defer {
             prevOwner = i.owner
             phase = computePhase(i)
@@ -317,21 +370,23 @@ final class HandoffCore {
             inCallPhase = true
             ears.clear()
             holdReason = nil
-            if !i.owner, i.playing || !settings.callNeedsPlaying, cooled, pending == nil, !safeMode, !claimBlocked, i.gate == nil, earIn(i.ear) {
+            if !i.owner, i.playing || !settings.callNeedsPlaying, cooled, pending == nil, !safeMode, !claimBlocked, i.gate == nil, earInForClaim(i, fresh) {
                 out += startClaim("call here", manual: false, now)
             }
             return out
         }
 
-        // Ear removal pause and resume.
-        switch ears.update(now: now, reading: i.ear, playing: i.playing, owner: i.owner,
-                           pauseOnOne: settings.pauseWhenOneOut, resumeWithin: settings.resumeWithin) {
-        case .pause: out.append(pause("earbud removed (\(i.ear.summary))", now))
-        case .removedAlreadyStopped: out.append(.info("earbud removed, playback already stopped, will resume when back"))
-        case .resume: out.append(.resume(reason: "earbuds back in (\(i.ear.summary))"))
-        case .alreadyPlaying: out.append(.info("earbuds back in, audio is already playing"))
-        case .expired: out.append(.info("resume window expired"))
-        case .removedNotPlaying, .none: break
+        // macOS handles AirPods Automatic Ear Detection.
+        if settings.pauseOnWearChange {
+            switch ears.update(now: now, reading: i.ear, playing: i.playing, owner: i.owner,
+                               pauseOnOne: settings.pauseWhenOneOut, resumeWithin: settings.resumeWithin) {
+            case .pause: out.append(pause("earbud removed (\(i.ear.summary))", now))
+            case .removedAlreadyStopped: out.append(.info("earbud removed, playback already stopped, will resume when back"))
+            case .resume: out.append(.resume(reason: "earbuds back in (\(i.ear.summary))"))
+            case .alreadyPlaying: out.append(.info("earbuds back in, audio is already playing"))
+            case .expired: out.append(.info("resume window expired"))
+            case .removedNotPlaying, .none: break
+            }
         }
 
         // Lost the earbuds without asking for it (another device took them, Quick Connect, out of range).
@@ -378,14 +433,14 @@ final class HandoffCore {
             else if claimBlocked { holdReason = "just let go, waiting for this device's audio to stop" }
             else if let p = ownerBusy { holdReason = "\(p.name) is still playing" }
             else if let p = outranker { holdReason = "\(p.name) has priority" }
-            else if !earIn(i.ear) { holdReason = "earbuds are not in your ears" }
+            else if !earInForClaim(i, fresh) { holdReason = "earbuds are not in your ears" }
             else if let g = i.gate { holdReason = "held: \(g)" }
             else if !cooled { holdReason = "cooling down after the last switch" }
             else if !playedLongEnough { holdReason = "waiting for playback to settle" }
         }
 
         if !i.owner, i.playing, cooled, pending == nil, !safeMode, !claimBlocked, ownerBusy == nil, outranker == nil,
-           earIn(i.ear), playedLongEnough {
+           earInForClaim(i, fresh), playedLongEnough {
             if let g = i.gate {
                 if now.timeIntervalSince(gateLoggedAt) > 60 { gateLoggedAt = now; out.append(.info("auto claim held: \(g)")) }
             } else {

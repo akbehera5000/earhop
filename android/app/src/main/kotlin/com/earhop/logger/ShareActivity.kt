@@ -1,16 +1,36 @@
 package com.earhop.logger
 
 import android.app.Activity
-import android.app.AlertDialog
+import android.app.Dialog
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ShortcutInfo
 import android.content.pm.ShortcutManager
+import android.graphics.Canvas
+import android.graphics.ColorFilter
+import android.graphics.LinearGradient
+import android.graphics.Paint
+import android.graphics.PixelFormat
+import android.graphics.Rect
+import android.graphics.Shader
+import android.graphics.Typeface
+import android.graphics.drawable.ClipDrawable
+import android.graphics.drawable.Drawable
+import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.Icon
+import android.graphics.drawable.LayerDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.view.Gravity
+import android.view.View
+import android.view.WindowManager
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.ProgressBar
+import android.widget.TextView
 import android.widget.Toast
+import java.text.NumberFormat
 
 /**
  * Share, EarHop. Files and photos go to the chosen devices over Wi-Fi (any size); a web link opens on the chosen
@@ -18,9 +38,11 @@ import android.widget.Toast
  * asks which device.
  */
 class ShareActivity : Activity() {
-    private val night get() = (resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK) == android.content.res.Configuration.UI_MODE_NIGHT_YES
+    private val night get() = earHopNight()
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
     private lateinit var dim: android.widget.FrameLayout
+    private var staging = false
+    private var preparationDialog: Dialog? = null
     private lateinit var sheet: android.widget.LinearLayout
 
     override fun onCreate(b: Bundle?) {
@@ -41,8 +63,9 @@ class ShareActivity : Activity() {
     /** A bottom sheet: what is being sent, a round tile per device (and all), springy presses, tap outside to cancel. */
     private fun showSheet(devs: List<String>, online: (String) -> Boolean) {
         val bg = if (night) 0xFF1C1C1F.toInt() else 0xFFF7F7FA.toInt()
-        val fg = if (night) 0xFFFFFFFF.toInt() else 0xFF0B0B10.toInt()
-        val sub = if (night) 0xFF8E8E98.toInt() else 0xFF6C6C76.toInt()
+        val glass = Glass(this, night, 0)
+        val fg = glass.text
+        val sub = glass.sub
         val tile = if (night) 0xFF2C2C30.toInt() else 0xFFE6E6EC.toInt()
         dim = android.widget.FrameLayout(this).apply { setBackgroundColor(0x99000000.toInt()); alpha = 0f; setOnClickListener { close() } }
         sheet = android.widget.LinearLayout(this).apply {
@@ -89,8 +112,8 @@ class ShareActivity : Activity() {
                 android.widget.LinearLayout.LayoutParams(dp(84), android.view.ViewGroup.LayoutParams.WRAP_CONTENT))
             row.addView(col)
         }
-        if (reach.size > 1) addTile("All devices", R.drawable.ic_dev_all, true) { dismissThen { go(reach) } }
-        for (d in devs) addTile(ClipSync.pretty(d), iconFor(d), online(d)) { dismissThen { go(listOf(d)) } }
+        if (reach.size > 1) addTile("All devices", R.drawable.ic_dev_all, true) { go(reach) }
+        for (d in devs) addTile(ClipSync.pretty(d), iconFor(d), online(d)) { go(listOf(d)) }
         sheet.addView(scroller)
 
         sheet.addView(android.widget.TextView(this).apply {
@@ -139,10 +162,10 @@ class ShareActivity : Activity() {
         dim.animate().alpha(0f).setDuration(220).withEndAction { next() }.start()
     }
 
-    private fun close() = dismissThen { finish() }
+    private fun close() { if (!staging) dismissThen { finish() } }
 
     @Deprecated("Back closes the sheet")
-    override fun onBackPressed() { if (::sheet.isInitialized) close() else finish() }
+    override fun onBackPressed() { if (!staging) { if (::sheet.isInitialized) close() else finish() } }
 
     private fun text() = intent.getStringExtra(Intent.EXTRA_TEXT)?.trim()
     private fun isLink(): Boolean = intent.action == Intent.ACTION_SEND && intent.type?.startsWith("text/") == true &&
@@ -150,6 +173,7 @@ class ShareActivity : Activity() {
 
     @Suppress("DEPRECATION")
     private fun go(devs: List<String>) {
+        if (staging) return
         val app = applicationContext
         when {
             isLink() -> {
@@ -162,19 +186,171 @@ class ShareActivity : Activity() {
                 val uris = if (intent.action == Intent.ACTION_SEND_MULTIPLE) intent.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM) ?: arrayListOf()
                     else listOfNotNull(intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM))
                 if (uris.isEmpty()) { toast("Nothing to send"); finish(); return }
-                // The stream permission is granted to this screen: read in the background while it stays briefly.
-                var sent = 0
-                for (u in uris) sent = maxOf(sent, FileShare.send(app, u, devs))
-                toast(if (sent > 0) "Sending ${if (uris.size == 1) "it" else "${uris.size} files"} over Wi-Fi" else "No device on Wi-Fi")
+                staging = true
+                val updatePreparation = showPreparation(uris.size)
+                FileShare.enqueue(app, uris, devs, prepared = { processed ->
+                    runOnUiThread {
+                        if (isFinishing || isDestroyed) return@runOnUiThread
+                        updatePreparation(processed)
+                    }
+                }) { saved ->
+                    runOnUiThread {
+                        if (isFinishing || isDestroyed) return@runOnUiThread
+                        toast(if (saved == uris.size) "Queued $saved ${if (saved == 1) "file" else "files"}"
+                            else "Queued $saved of ${uris.size}. Check the Transfers tab.")
+                        finish()
+                    }
+                }
+                return
             }
         }
-        // Give the senders a moment to open the files before the share permission ends with this screen.
-        window.decorView.postDelayed({ finish() }, 1500)
+        finish()
+    }
+
+    private fun showPreparation(total: Int): (Int) -> Unit {
+        val accent = if (night) 0xFFF6F6FA.toInt() else 0xFF242330.toInt()
+        val glass = Glass(this, night, accent)
+        val secondary = if (night) 0xFFE5E3EB.toInt() else 0xFF383743.toInt()
+        fun capsule(color: Int) = GradientDrawable().apply {
+            setColor(color)
+            cornerRadius = dp(32).toFloat()
+        }
+
+        val percent = TextView(this).apply {
+            textSize = 15f
+            fontFeatureSettings = "tnum"
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            gravity = Gravity.END
+            setTextColor(glass.text)
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }
+        val count = TextView(this).apply {
+            textSize = 13f
+            setTextColor(secondary)
+        }
+        val meter = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            isIndeterminate = false
+            max = total
+            val track = capsule(if (night) 0x3FFFFFFF else 0x30242330)
+            val fill = capsule(accent)
+            progressDrawable = LayerDrawable(arrayOf(track, ClipDrawable(fill, Gravity.START, ClipDrawable.HORIZONTAL))).apply {
+                setId(0, android.R.id.background)
+                setId(1, android.R.id.progress)
+            }
+            contentDescription = "File preparation progress"
+        }
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(17), dp(15), dp(17), dp(16))
+            addView(LinearLayout(this@ShareActivity).apply {
+                gravity = Gravity.CENTER_VERTICAL
+                addView(ImageView(this@ShareActivity).apply {
+                    setImageResource(R.drawable.ic_tile_clip)
+                    setColorFilter(accent)
+                    scaleType = ImageView.ScaleType.CENTER_INSIDE
+                    importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                }, LinearLayout.LayoutParams(dp(38), dp(38)).apply { marginEnd = dp(11) })
+                addView(LinearLayout(this@ShareActivity).apply {
+                    orientation = LinearLayout.VERTICAL
+                    addView(TextView(this@ShareActivity).apply {
+                        text = "Preparing files"
+                        textSize = 17f
+                        typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                        setTextColor(glass.text)
+                        isAccessibilityHeading = true
+                    })
+                    addView(count)
+                }, LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(8) })
+                addView(percent, LinearLayout.LayoutParams(-2, -2))
+            })
+            addView(meter, LinearLayout.LayoutParams(-1, dp(7)).apply { topMargin = dp(12) })
+        }
+
+        val format = NumberFormat.getPercentInstance(resources.configuration.locales[0])
+        fun update(processed: Int) {
+            meter.setProgress(processed, true)
+            percent.text = format.format(processed.toDouble() / total)
+            count.text = "$processed of $total checked"
+        }
+        update(0)
+        // Keep the blur on a card-sized window so it samples the originating app without blurring the foreground.
+        setContentView(View(this))
+        preparationDialog = Dialog(this, R.style.SharePreparationWindow).apply {
+            setCancelable(false)
+            setContentView(card)
+            val lensWindow = requireNotNull(window)
+            lensWindow.setGravity(Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL)
+            lensWindow.attributes = lensWindow.attributes.apply { y = dp(16) }
+            val radius = dp(26).toFloat()
+            fun updateMaterial(blur: Boolean) {
+                val tint = if (night) 0xFF19181F.toInt() else 0xFFF8F7FC.toInt()
+                lensWindow.setBackgroundDrawable(GradientDrawable().apply {
+                    cornerRadius = radius
+                    setColor(Glass.alpha(tint, if (!blur) 255 else if (night) 142 else 170))
+                    if (!blur) setStroke(dp(1).coerceAtLeast(1), if (night) 0x35FFFFFF else 0x29242330)
+                })
+                card.foreground = if (blur) PreparationGlassRim(radius, resources.displayMetrics.density) else null
+            }
+            lensWindow.setDimAmount(0.18f)
+            if (Build.VERSION.SDK_INT >= 31) {
+                val manager = getSystemService(WindowManager::class.java)
+                val listener = java.util.function.Consumer<Boolean> { updateMaterial(it) }
+                updateMaterial(manager.isCrossWindowBlurEnabled)
+                lensWindow.setBackgroundBlurRadius(dp(21))
+                lensWindow.decorView.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+                    override fun onViewAttachedToWindow(view: View) {
+                        manager.addCrossWindowBlurEnabledListener(mainExecutor, listener)
+                    }
+                    override fun onViewDetachedFromWindow(view: View) {
+                        manager.removeCrossWindowBlurEnabledListener(listener)
+                    }
+                })
+            } else updateMaterial(false)
+            show()
+            lensWindow.setLayout(minOf(resources.displayMetrics.widthPixels - dp(32), dp(520)), -2)
+        }
+        return ::update
     }
 
     private fun toast(s: String) = Toast.makeText(applicationContext, s, Toast.LENGTH_SHORT).show()
 
-    override fun finish() { super.finish(); @Suppress("DEPRECATION") overridePendingTransition(0, 0) }
+    override fun finish() {
+        preparationDialog?.dismiss()
+        super.finish()
+        @Suppress("DEPRECATION") overridePendingTransition(0, 0)
+    }
+
+    override fun onDestroy() {
+        preparationDialog?.dismiss()
+        super.onDestroy()
+    }
+}
+
+private class PreparationGlassRim(private val radius: Float, private val density: Float) : Drawable() {
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
+
+    override fun onBoundsChange(bounds: Rect) {
+        if (bounds.isEmpty) return
+        paint.shader = LinearGradient(bounds.left.toFloat(), bounds.top.toFloat(),
+            bounds.exactCenterX(), bounds.bottom.toFloat(),
+            intArrayOf(0xDDFFFFFF.toInt(), 0x16FFFFFF, 0x9EFFFFFF.toInt()),
+            floatArrayOf(0f, 0.55f, 1f), Shader.TileMode.CLAMP)
+    }
+
+    override fun draw(canvas: Canvas) {
+        for (width in 3 downTo 1) {
+            paint.strokeWidth = width * density
+            paint.alpha = when (width) { 3 -> 19; 2 -> 42; else -> 200 }
+            val inset = paint.strokeWidth / 2f
+            canvas.drawRoundRect(bounds.left + inset, bounds.top + inset, bounds.right - inset, bounds.bottom - inset,
+                radius - inset, radius - inset, paint)
+        }
+    }
+
+    override fun setAlpha(alpha: Int) = Unit
+    override fun setColorFilter(colorFilter: ColorFilter?) = Unit
+    @Deprecated("Deprecated in Android")
+    override fun getOpacity() = PixelFormat.TRANSLUCENT
 }
 
 /** Publishes the direct share targets "Send to Mac", "Send to Tablet" ... for the devices EarHop knows. */

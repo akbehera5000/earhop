@@ -21,16 +21,19 @@ class EarScanner(private val ctx: Context, private val minRssi: Int, private val
     private val knownModels = setOf(0x2014, 0x2924, 0x2024, 0x200E, 0x2013)
     private var lastIgnoredLog = 0L
     /** One entry per broadcasting address; rssi is smoothed so one weak packet does not move it. */
-    private class Source(var status: Int, var count: Int, var rssi: Double, var at: Long)
+    private class Source(var status: Int, var count: Int, var rssi: Double, var at: Long) {
+        var wornSide: BeaconPick.Side? = null
+    }
     private val sources = java.util.concurrent.ConcurrentHashMap<String, Source>()
     @Volatile private var aacpEar: String? = null
+    private var directPlacement: AacpProtocol.Msg.Ear? = null
+    private var aacpWornSide: BeaconPick.Side? = null
     private var scanner: BluetoothLeScanner? = null
     private val main = Handler(Looper.getMainLooper())
     private var gentle = false
     private var started = false
 
     private var beaconVal: String? = null
-    private var beaconChangedAt = 0L
     private var beaconSeenAt = 0L
     private var candidate: String? = null
     private var candidateSince = 0L
@@ -39,9 +42,22 @@ class EarScanner(private val ctx: Context, private val minRssi: Int, private val
 
     /** Instant in-ear state from the direct control channel, or null when it is not connected. */
     @Synchronized
-    fun setAacp(ear: String?) {
-        if (ear != aacpEar) aacpChangedAt = System.currentTimeMillis()
+    fun setAacp(report: AacpProtocol.Msg.Ear?) {
+        val ear = report?.ear
+        if (ear != aacpEar) {
+            val now = System.currentTimeMillis()
+            aacpChangedAt = now
+            aacpWornSide = if (aacpEar == "both" && ear == "one" && report != null) {
+                // The first removal packet uses the previous roles. Later packets may swap them.
+                val fresh = sources.values.filter { now - it.at < 2500 }
+                val broadcasting = BeaconPick.pickWornSide(fresh.map {
+                    BeaconPick.broadcastingSide(it.status).takeIf { _ -> it.status and 0x0A == 0x0A } to it.rssi
+                })
+                broadcasting?.let { BeaconPick.sideAtRemoval(it, report) }
+            } else null
+        }
         aacpEar = ear
+        directPlacement = report
     }
 
     /**
@@ -55,23 +71,25 @@ class EarScanner(private val ctx: Context, private val minRssi: Int, private val
         beaconSeenAt = fresh.maxOf { it.at }
         val n = BeaconPick.pick(fresh.map { Pair(it.count, it.rssi) }) ?: return
         val raw = when (n) { 2 -> "both"; 1 -> "one"; else -> "none" }
-        if (beaconVal == null) { beaconVal = raw; beaconChangedAt = now; return }
+        if (beaconVal == null) { beaconVal = raw; return }
         if (raw == beaconVal) { candidate = null; return }
         if (raw != candidate) { candidate = raw; candidateSince = now }
-        // Both out is reliable on this beacon; a later "one" is often the second bud reporting late, so it must hold
-        // for a second before it can replace "none". Other changes need 300 ms.
-        else if (now - candidateSince >= (if (beaconVal == "none" && raw == "one") 1000L else 300L)) {
-            beaconVal = raw; beaconChangedAt = now; candidate = null
+        // Fewer buds in ("out") must hold for 1 s before it shows, like on the Mac (2026-12-01). A later "one" after
+        // "none" is often the second bud reporting late, so it also needs a second. More buds in needs 300 ms.
+        else if (now - candidateSince >= (if (rank(raw) < rank(beaconVal) || (beaconVal == "none" && raw == "one")) 1000L else 300L)) {
+            beaconVal = raw; candidate = null
         }
     }
 
+    private fun rank(e: String?) = when (e) { "both" -> 2; "one" -> 1; else -> 0 }
+
     /**
-     * The final ear state. Two signals can exist, the beacon and the direct channel. Whichever one
-     * changed most recently wins, so a signal that stopped updating can never stay stuck and override
-     * a fresh change from the other.
+     * The direct channel wins while it has a wear report. Beacons can arrive late or out of order.
      */
     /** Where the last value came from: direct, beacon or none. */
     @Volatile var via = "none"; private set
+    @Volatile var wornSide: BeaconPick.Side? = null; private set
+    @Volatile var inCase: Set<BeaconPick.Side> = emptySet(); private set
 
     /**
      * Ear state with confidence. The direct channel is exact. On the beacon, "none" is reliable, while the second bud's
@@ -92,15 +110,39 @@ class EarScanner(private val ctx: Context, private val minRssi: Int, private val
         @Synchronized get() {
             val now = System.currentTimeMillis()
             beaconNow(now)
-            val b = if (beaconVal != null && now - beaconSeenAt < 6000) beaconVal else null
+            // The last beacon reading stays 30 s when beacons stop (closed case, out of range), instead of flipping to
+            // unknown and back every few seconds (2026-12-01).
+            val b = if (beaconVal != null && now - beaconSeenAt < 30_000) beaconVal else null
             val a = aacpEar
             val (value, via) = when {
-                a != null && b != null -> if (aacpChangedAt >= beaconChangedAt) Pair(a, "direct") else Pair(b, "beacon")
                 a != null -> Pair(a, "direct")
                 b != null -> Pair(b, "beacon")
                 else -> Pair("unknown", "none")
             }
             this.via = via
+            // The direct report has primary/secondary roles that can swap. Use the beacon for physical side.
+            wornSide = if (value == "one") {
+                val fresh = sources.values.filter { now - it.at < 2500 }
+                val cutoff = if (a == "one") aacpChangedAt - 250 else 0L
+                val observed = BeaconPick.pickWornSide(fresh.map { source ->
+                    source.wornSide.takeIf { source.at >= cutoff } to source.rssi
+                })
+                if (a == "one" && observed != null) aacpWornSide = observed
+                observed ?: aacpWornSide.takeIf { a == "one" }
+            } else null
+            val direct = directPlacement
+            val beaconCase = sources.values.filter { now - it.at < 2500 }.maxByOrNull { it.rssi }
+                ?.let { BeaconPick.inCase(it.status) }.orEmpty()
+            val worn = wornSide
+            inCase = when {
+                value == "both" -> emptySet()
+                direct?.primary == 2 && direct.secondary == 2 -> setOf(BeaconPick.Side.LEFT, BeaconPick.Side.RIGHT)
+                direct?.count == 1 && worn != null ->
+                    if (direct.primary == 2 || direct.secondary == 2) setOf(worn.opposite()) else emptySet()
+                direct != null && direct.primary != 2 && direct.secondary != 2 -> emptySet()
+                worn != null -> beaconCase - worn
+                else -> beaconCase
+            }
             val key = "$value/$via"
             if (key != resolved) {
                 resolved = key
@@ -123,28 +165,39 @@ class EarScanner(private val ctx: Context, private val minRssi: Int, private val
                 if (t - lastIgnoredLog > 30000) { lastIgnoredLog = t; EhLog.w("ear: ignored other AirPods model=%04x rssi=$rssi".format(model)) }
                 return
             }
-            var n = 0
-            if (status and 0x02 != 0) n++
-            if (status and 0x08 != 0) n++
+            // A bud not reporting gives an unknown reading, not "one out" (BeaconPick.inEar). Same as the Mac.
+            val pods = if (md.size > 6) md[6].toInt() and 0xFF else 0
+            val inEar = BeaconPick.inEar(status, pods)
+            val known = inEar != null
+            val n = inEar ?: 0
             val now = System.currentTimeMillis()
             val addr = r.device?.address ?: "?"
+            if (!known && sources[addr] == null) return
             val src = sources.getOrPut(addr) { Source(-1, -1, rssi.toDouble(), now) }
             if (src.status != status) {
-                EhLog.w("ear: src ${addr.takeLast(5)} status=0x%02x (in-ear count $n) rssi=$rssi".format(status))
+                EhLog.w("ear: src ${addr.takeLast(5)} status=0x%02x (in-ear count ${if (known) "$n" else "unknown"}) rssi=$rssi".format(status))
             }
-            src.status = status; src.count = n; src.rssi = src.rssi * 0.7 + rssi * 0.3; src.at = now
+            src.status = status; if (known) src.count = n
+            src.wornSide = BeaconPick.wornSide(status, inEar)
+            src.rssi = src.rssi * 0.7 + rssi * 0.3; src.at = now
             sources.entries.removeIf { now - it.value.at > 30000 }
             EhState.beaconAt = now
             // Battery only from the strongest source: your own AirPods, not a pair nearby.
             val strongest = sources.values.filter { now - it.at < 10000 }.maxByOrNull { it.rssi }
             if (md.size > 6 && strongest === src) {
-                val pods = md[6].toInt() and 0xFF
-                val a = pods shr 4; val b = pods and 0x0F
-                EhState.batA = if (a <= 10) a * 10 else -1
-                EhState.batB = if (b <= 10) b * 10 else -1
                 val cs = if (md.size > 7) (md[7].toInt() and 0x0F) else 15
-                EhState.batCase = if (cs <= 10) cs * 10 else -1
-                EhState.batAt = now
+                if (cs <= 10 && EhState.airPodsConnected(now)) {
+                    EhState.rememberAirPodsCase(CaseBattery(cs * 10, now, exact = false))
+                }
+                if (now - EhState.aacpBatAt > 60_000) {
+                    val (left, right) = BeaconPick.batteryLevels(status, pods)
+                    if (left >= 0 || right >= 0) {
+                        EhState.batDev = null; EhState.batProfile = "airpods"
+                        EhState.batA = left
+                        EhState.batB = right
+                        EhState.batAt = now
+                    }
+                }
             }
             EhState.beaconInfo = "status=0x%02x model=%04x rssi=$rssi sources=${sources.size}".format(status, model)
         }
@@ -185,10 +238,11 @@ class EarScanner(private val ctx: Context, private val minRssi: Int, private val
             return
         }
         started = true
+        val scanStartedAt = System.currentTimeMillis()
         startScan(true)
-        // If the filter delivers nothing, switch to an unfiltered scan.
+        // If the filter delivers nothing for this scan, switch to an unfiltered scan.
         main.postDelayed({
-            if (EhState.beaconAt == 0L && scanner != null) {
+            if (EhState.beaconAt < scanStartedAt && scanner != null) {
                 EhLog.w("ear: no beacon with filter after 10s, trying an unfiltered scan")
                 try { scanner?.stopScan(callback) } catch (e: Exception) { }
                 startScan(false)
@@ -196,10 +250,21 @@ class EarScanner(private val ctx: Context, private val minRssi: Int, private val
         }, 10000)
     }
 
-    /** While audio streams to the AirPods, scan less aggressively to avoid crackling. */
+    private var gentleWant = false
+    private var gentleWantSince = 0L
+
+    /**
+     * While audio streams to the AirPods, scan less aggressively to avoid crackling. The mode changes only after the
+     * wish held 10 s: it used to follow every start and stop of playback, and restarting the scan six times in 17 s
+     * crossed Android's limit (5 scan starts per 30 s), which silently stops the scan and ear detection with it
+     * (2026-11-30).
+     */
     @SuppressLint("MissingPermission")
     fun setGentle(on: Boolean) {
-        if (on == gentle || !started) return
+        if (!started) return
+        val now = System.currentTimeMillis()
+        if (on != gentleWant) { gentleWant = on; gentleWantSince = now }
+        if (on == gentle || now - gentleWantSince < 10_000) return
         gentle = on
         try { scanner?.stopScan(callback) } catch (e: Exception) { }
         startScan(EhState.scanMode != "unfiltered")

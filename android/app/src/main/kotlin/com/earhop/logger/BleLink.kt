@@ -130,6 +130,8 @@ class BleLink(private val ctx: Context, private val secret: String, private val 
     @Volatile private var lowPower = false
     private var lastKey = ""
     private var lastAdvertAt = 0L
+    private var burstUntil = 0L
+    private var fastNow = false
     @Volatile var active = false
         private set
     /** Watchdog restarts in a row with nobody heard (reset when a device is heard). */
@@ -243,15 +245,17 @@ class BleLink(private val ctx: Context, private val secret: String, private val 
         } catch (e: Exception) { EhLog.w("ble: scan failed ${e.message}"); scanFailed = true }
     }
 
+    private var announcedOwnerProfile: String? = null
+    private var ownershipBurstUntil = 0L
+
     @SuppressLint("MissingPermission")
-    fun advertise(s: Status) {
+    fun advertise(s: Status, announceOwnership: Boolean = false) {
         if (!active || !supported) return
         val quiet = System.currentTimeMillis() - maxOf(lastPeerAt, activatedAt) > 60000
         if (quiet != lowPower) {
             lowPower = quiet
             EhLog.w("ble: ${if (quiet) "no device heard for a minute, low power" else "device heard, normal rate"}")
             startScan()
-            lastKey = "" // restart the advertisement with the new rate
         }
         // Watchdog: nobody heard and the scan is older than the wait (or failed). Android can drop the scan without
         // telling the app (a Bluetooth restart), so set everything up again; the wait grows while nobody is around.
@@ -267,14 +271,28 @@ class BleLink(private val ctx: Context, private val secret: String, private val 
         // Restart only when the state changed (or once a minute: the signed minute stamp is refused after 2 minutes).
         // Some devices give every restart a new random Bluetooth address, so senders of clipboard text always look up
         // the newest one just before connecting.
-        if (key == lastKey && now - lastAdvertAt < 60_000) return
+        // A change goes out fast (about 10 a second) for 6 s, so the others catch it at once: at Balanced the Mac took
+        // 1.1 to 5.7 s to hear the phone start playing or let go, and every switch waited for that (2026-11-30). Never
+        // while this device streams to the earbuds (owner and playing): extra radio time there could crackle the audio.
+        if (key != lastKey) burstUntil = now + 6000
+        val ownerProfile = s.prof.takeIf { s.owner && it.isNotEmpty() }
+        if (announceOwnership && ownerProfile != null && ownerProfile != announcedOwnerProfile) {
+            ownershipBurstUntil = now + 1200
+        }
+        announcedOwnerProfile = ownerProfile
+        val fast = (s.owner && now < ownershipBurstUntil) || (now < burstUntil && !(s.owner && s.playing))
+        if (key == lastKey && fast == fastNow && now - lastAdvertAt < 60_000) return
+        fastNow = fast
         lastKey = key
         lastAdvertAt = now
         val adv = advertiser ?: return
         adv.stopAdvertising(advCb)
         adv.startAdvertising(
-            // Balanced (about 4 a second) is quick enough and leaves the radio room for the earbuds' audio.
-            AdvertiseSettings.Builder().setAdvertiseMode(if (lowPower) AdvertiseSettings.ADVERTISE_MODE_LOW_POWER else AdvertiseSettings.ADVERTISE_MODE_BALANCED)
+            // Balanced (about 4 a second) at high power, always. It used to drop to low power (about once a second, at
+            // -7 dBm) whenever this device heard nobody for a minute, but other devices can hear this one even when it
+            // misses them, and the Mac then lost the phone for 15 s and more (2026-11-30). The scan still slows down.
+            AdvertiseSettings.Builder().setAdvertiseMode(if (fast) AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY else AdvertiseSettings.ADVERTISE_MODE_BALANCED)
+                .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_HIGH)
                 // Connectable, so other devices can open a short connection to send clipboard text.
                 .setConnectable(true).setTimeout(0).build(),
             AdvertiseData.Builder().setIncludeDeviceName(false).addServiceUuid(ParcelUuid(BlePayload.toUuid(bytes))).build(),

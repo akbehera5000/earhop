@@ -29,10 +29,12 @@ import android.service.quicksettings.TileService
 import android.widget.Toast
 import java.io.DataInputStream
 import java.io.File
+import java.io.InputStream
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.Executors
 
 // Clipboard sync, the same design as Clipboard.swift on the Mac: text goes over Bluetooth LE and Wi-Fi at the same
@@ -129,6 +131,7 @@ class ClipGatt(private val ctx: Context, private val selfName: String, private v
         java.util.concurrent.ThreadPoolExecutor(1, 1, 0L, java.util.concurrent.TimeUnit.MILLISECONDS, java.util.concurrent.PriorityBlockingQueue<Runnable>())
     }
     val health = BleHealth()
+    private val textJobs = java.util.concurrent.ConcurrentHashMap<String, String>()
     /** Where the last send on this thread stopped (each device has its own thread). */
     private var lastStage: String
         get() = stageOf.get() ?: ""
@@ -183,44 +186,45 @@ class ClipGatt(private val ctx: Context, private val selfName: String, private v
      * Sends a frame to each device (name to Bluetooth device), each on its own queue with a short connection. A device
      * that fails (or is resting after failures) is handed to [onFail], which sends to it over Wi-Fi instead.
      */
-    fun send(frame: ByteArray, devices: List<Pair<String, BluetoothDevice>>, urgent: Boolean = false, kind: String = "", onFail: (String) -> Unit = {}) {
-        if (frame.size > MAX_FRAME) return
-        val tag = java.util.Random().nextInt()
+    fun send(frame: ByteArray, devices: List<Pair<String, BluetoothDevice>>, urgent: Boolean = false, kind: String = "",
+             quickRetry: Boolean = false, textId: String? = null, needed: (String) -> Boolean = { true },
+             onFail: (String) -> Unit = {}) {
+        if (frame.size > (if (textId == null) MAX_FRAME else ClipChunks.MAX_FRAME)) return
         for ((name, d0) in devices) {
-          val q = queueFor(name)
-          // A safety cap: with more than 30 messages already waiting for one device, new control messages to it are
-          // dropped (copied text never is). Nothing should ever pile up like that; if it does, it must not snowball.
-          if (!urgent && (q as? java.util.concurrent.ThreadPoolExecutor)?.queue?.size ?: 0 > 30) {
-            EhLog.w("clip: Bluetooth queue to $name is full, a $kind message was dropped (failed to keep up)"); onFail(name); continue
-          }
-          q.execute(Job(urgent, jobSeq.incrementAndGet(), Runnable {
-            if (!health.usable(name, System.currentTimeMillis())) { onFail(name); return@Runnable }
-            // The address may have changed while earlier sends ran (some devices take a new one every minute).
-            val d = EhState.bleDevices[name]?.first ?: d0
-            var r = sendTo(frame, tag, name, d, kind)
-            if (!r.first && !r.second && lastStage.let { it == "connecting" || it == "setting up" }) {
-                // Usually both devices connecting to each other at the same moment (a receipt going back while the clip
-                // still arrives): one quiet retry before it counts as a failure.
-                try { Thread.sleep(1500) } catch (e: InterruptedException) { }
-                r = sendTo(frame, tag, name, EhState.bleDevices[name]?.first ?: d, kind)
+            val q = queueFor(name)
+            if (textId != null && textJobs.put(name, textId) == textId) continue
+            // The user's text goes ahead of routine control messages, whose queue is bounded.
+            if (kind != "text" && kind != "link" && (q as? java.util.concurrent.ThreadPoolExecutor)?.queue?.size ?: 0 > 30) {
+                EhLog.w("clip: Bluetooth control queue is full"); onFail(name); continue
             }
-            if (!r.first && !r.second) {
-                // One retry, only with a newer address: some Android devices change it whenever they restart advertising.
-                val fresh = EhState.bleDevices[name]?.first
-                if (fresh != null && fresh.address != d.address) {
-                    EhLog.w("clip: retrying $name with its newest Bluetooth address")
-                    r = sendTo(frame, tag, name, fresh, kind)
+            val job = Job(urgent, jobSeq.incrementAndGet(), Runnable {
+                try {
+                    if (!needed(name)) return@Runnable
+                    if (!health.usable(name, System.currentTimeMillis(), quickRetry)) { onFail(name); return@Runnable }
+                    fun sendCurrent() = sendTo(frame, EhState.bleDevices[name]?.first ?: d0, kind) { needed(name) }
+                    var result = sendCurrent()
+                    if (!result.first && !result.second && needed(name) && lastStage in setOf("connecting", "setting up")) {
+                        try { Thread.sleep(1500) } catch (e: InterruptedException) { return@Runnable }
+                        if (needed(name)) result = sendCurrent()
+                    }
+                    if (needed(name)) {
+                        health.report(name, result.first, result.second, System.currentTimeMillis())?.let { EhLog.w(it) }
+                        if (!result.first) onFail(name)
+                    }
+                } finally {
+                    if (textId != null) textJobs.remove(name, textId)
                 }
+            })
+            try { q.execute(job) } catch (e: java.util.concurrent.RejectedExecutionException) {
+                if (textId != null) textJobs.remove(name, textId)
             }
-            health.report(name, r.first, r.second, System.currentTimeMillis())?.let { EhLog.w(it) }
-            if (!r.first) onFail(name)
-          }))
         }
     }
 
     /** (sent, refused for lack of pairing). */
     @Suppress("DEPRECATION")
-    private fun sendTo(frame: ByteArray, tag: Int, name: String, device: BluetoothDevice, kind: String = ""): Pair<Boolean, Boolean> {
+    private fun sendTo(frame: ByteArray, device: BluetoothDevice, kind: String,
+                       needed: () -> Boolean): Pair<Boolean, Boolean> {
         var stage = "connecting"
         val done = java.util.concurrent.CountDownLatch(1)
         val connected = java.util.concurrent.CountDownLatch(1)
@@ -228,11 +232,13 @@ class ClipGatt(private val ctx: Context, private val selfName: String, private v
         var authFail = false
         // Paired devices write in well under a second; only an unpaired one needs time to accept the pairing request.
         val bonded = try { device.bondState == BluetoothDevice.BOND_BONDED } catch (e: SecurityException) { false }
-        val chunks = ClipChunks.split(frame, 172, tag)
+        var chunks = emptyList<ByteArray>()
+        val lastProgress = java.util.concurrent.atomic.AtomicLong(android.os.SystemClock.elapsedRealtime())
         var next = 0
         var gatt: BluetoothGatt? = null
         val cb = object : BluetoothGattCallback() {
             fun writeNext(g: BluetoothGatt) {
+                if (!needed()) { done.countDown(); return }
                 val ch = g.getService(SERVICE)?.getCharacteristic(INBOX) ?: run { done.countDown(); return }
                 if (next >= chunks.size) { ok = true; done.countDown(); return }
                 stage = "writing (accept the pairing request if one appears)"
@@ -241,27 +247,43 @@ class ClipGatt(private val ctx: Context, private val selfName: String, private v
                 if (!g.writeCharacteristic(ch)) done.countDown()
             }
             override fun onConnectionStateChange(g: BluetoothGatt, status: Int, state: Int) {
-                if (state == BluetoothProfile.STATE_CONNECTED) { connected.countDown(); stage = "setting up"; g.requestMtu(185) } else done.countDown()
+                if (state == BluetoothProfile.STATE_CONNECTED) {
+                    connected.countDown()
+                    stage = "setting up"
+                    if (!g.requestMtu(185)) onMtuChanged(g, 23, -1)
+                } else done.countDown()
             }
-            override fun onMtuChanged(g: BluetoothGatt, mtu: Int, status: Int) { stage = "finding the clipboard service"; g.discoverServices() }
+            override fun onMtuChanged(g: BluetoothGatt, mtu: Int, status: Int) {
+                chunks = ClipChunks.split(frame, if (status == BluetoothGatt.GATT_SUCCESS) (mtu - 11).coerceIn(12, 172) else 12,
+                    java.util.Random().nextInt())
+                if (chunks.isEmpty()) { done.countDown(); return }
+                stage = "finding the clipboard service"
+                if (!g.discoverServices()) done.countDown()
+            }
             override fun onServicesDiscovered(g: BluetoothGatt, status: Int) { writeNext(g) }
             override fun onCharacteristicWrite(g: BluetoothGatt, ch: BluetoothGattCharacteristic, status: Int) {
                 if (status != BluetoothGatt.GATT_SUCCESS) {
                     if (status == 5 || status == 15) { stage = "pairing: accept the pairing request on both devices"; authFail = true }
                     done.countDown(); return
                 }
+                lastProgress.set(android.os.SystemClock.elapsedRealtime())
                 next++; writeNext(g)
             }
         }
         try {
             gatt = device.connectGatt(ctx, false, cb, BluetoothDevice.TRANSPORT_LE)
             // 6 s to connect, then 10 s (paired) or 30 s (enough to accept the one-time pairing request) for the rest.
-            if (connected.await(6, java.util.concurrent.TimeUnit.SECONDS)) done.await(if (bonded) 10L else 30L, java.util.concurrent.TimeUnit.SECONDS)
+            if (connected.await(6, java.util.concurrent.TimeUnit.SECONDS)) {
+                lastProgress.set(android.os.SystemClock.elapsedRealtime())
+                val idle = if (bonded) 10_000 else 30_000
+                while (needed() && !done.await(500, java.util.concurrent.TimeUnit.MILLISECONDS) &&
+                    android.os.SystemClock.elapsedRealtime() - lastProgress.get() < idle) { }
+            }
         } catch (e: Exception) { }
         try { gatt?.disconnect(); gatt?.close() } catch (e: Exception) { }
         // Writing timed out on a device that is not paired: the pairing request was not accepted (or not shown).
         if (!ok && !bonded && stage.startsWith("writing")) authFail = true
-        EhLog.w("clip: Bluetooth send${if (kind.isEmpty()) "" else " of $kind"} to $name ${if (ok) "done" else "failed while $stage"}")
+        if (needed()) EhLog.w("clip: Bluetooth send of $kind ${if (ok) "done" else "failed while $stage"}")
         lastStage = stage
         return Pair(ok, authFail)
     }
@@ -306,19 +328,46 @@ class ClipGatt(private val ctx: Context, private val selfName: String, private v
     fun stop() { try { server?.close() } catch (e: Exception) { }; worker.shutdownNow(); workers.values.forEach { it.shutdownNow() }; workers.clear() }
 }
 
-/** Serves received clipboard images to other apps (the clipboard grants them read access when they paste). */
+/** Grants paste targets read access to clipboard attachments. */
 class ClipImageProvider : ContentProvider() {
     override fun onCreate() = true
-    override fun getType(uri: Uri) = if (uri.lastPathSegment?.endsWith(".txt") == true) "text/plain" else "image/png"
-    override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor? {
-        val f = File(context!!.cacheDir, "clip/" + (uri.lastPathSegment ?: return null))
-        return if (f.exists()) ParcelFileDescriptor.open(f, ParcelFileDescriptor.MODE_READ_ONLY) else null
+
+    private fun file(uri: Uri): File? {
+        val ctx = context ?: return null
+        val segments = uri.pathSegments
+        val name = segments.lastOrNull()?.takeIf { it == FileStream.safeName(it) } ?: return null
+        val dir = when (segments.size) {
+            1 -> File(ctx.cacheDir, "clip")
+            2 -> {
+                val id = segments[0]
+                if (runCatching { UUID.fromString(id).toString() }.getOrNull() != id) return null
+                File(FileShare.clipboardDir(ctx), id)
+            }
+            else -> return null
+        }
+        return File(dir, name).takeIf { it.isFile }
     }
+
+    override fun getType(uri: Uri): String? {
+        val file = file(uri) ?: return null
+        return android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(file.extension.lowercase()) ?: "application/octet-stream"
+    }
+
+    override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor? =
+        if (mode == "r") file(uri)?.let { ParcelFileDescriptor.open(it, ParcelFileDescriptor.MODE_READ_ONLY) } else null
+
     override fun query(uri: Uri, p: Array<out String>?, s: String?, a: Array<out String>?, o: String?): Cursor? {
-        val f = File(context!!.cacheDir, "clip/" + (uri.lastPathSegment ?: return null))
-        val c = android.database.MatrixCursor(arrayOf(android.provider.OpenableColumns.DISPLAY_NAME, android.provider.OpenableColumns.SIZE))
-        c.addRow(arrayOf<Any>(f.name, f.length()))
-        return c
+        val f = file(uri) ?: return null
+        val columns = p ?: arrayOf(android.provider.OpenableColumns.DISPLAY_NAME, android.provider.OpenableColumns.SIZE)
+        return android.database.MatrixCursor(columns).apply {
+            addRow(columns.map {
+                when (it) {
+                    android.provider.OpenableColumns.DISPLAY_NAME -> f.name
+                    android.provider.OpenableColumns.SIZE -> f.length()
+                    else -> null
+                }
+            })
+        }
     }
     override fun insert(uri: Uri, v: ContentValues?): Uri? = null
     override fun delete(uri: Uri, s: String?, a: Array<out String>?) = 0
@@ -335,6 +384,8 @@ object ClipSync {
     @Volatile private var gatt: ClipGatt? = null
     private val seen = ArrayList<String>()
     private val main = Handler(Looper.getMainLooper())
+    private val clipboardRevision = AtomicLong()
+    @Volatile private var publishedFileCopy: Triple<String, Long, List<Uri>>? = null
     @Volatile private var ownWriteAt = 0L
     @Volatile private var lastSentHash = 0
     /** Hash of the last clip that arrived from another device, so it is never sent straight back. */
@@ -357,6 +408,8 @@ object ClipSync {
 
     private fun prefs(ctx: Context) = ctx.getSharedPreferences("earhop", Context.MODE_PRIVATE)
     fun enabled(ctx: Context) = prefs(ctx).getBoolean("clipSync", true)
+    internal fun syncSensitive(ctx: Context) = prefs(ctx).getBoolean("clipSyncSensitive", false)
+    internal fun syncFiles(ctx: Context) = prefs(ctx).getBoolean("clipSyncFiles", false)
     private fun images(ctx: Context) = prefs(ctx).getBoolean("clipImages", true)
     private fun receiving(ctx: Context) = prefs(ctx).getBoolean("clipReceive", true)
     /** Clipboard sync paused until a time set on Home or Devices (Pause buttons). */
@@ -384,6 +437,11 @@ object ClipSync {
     val receipts = Receipts()
     /** Sent clips kept for a quiet retry until every device confirmed them (at most a minute). */
     private val outbox = java.util.concurrent.ConcurrentHashMap<String, Pair<ByteArray, String>>()
+    @Volatile private var pendingText: TextDelivery? = null
+    private val manualText = ManualTextQueue()
+    private val textInbox = TextInbox()
+    private var lastOutgoingStamp = 0L
+    @Volatile private var keyboardLatest: String? = null
     /** Other control messages (battery, notices, volume, settings), handled by the service. */
     @Volatile var onControl: ((Context, ClipItem) -> Unit)? = null
     /** A diagnostics reply arrived: (device, text). Set by the screen while it collects. */
@@ -391,7 +449,7 @@ object ClipSync {
     fun pretty(n: String) = when (n) { "mac" -> "Mac"; "phone" -> "Phone"; "tab" -> "Tablet"; else -> n.replaceFirstChar { it.uppercase() } }
     val recent = java.util.concurrent.CopyOnWriteArrayList<Recent>()
     fun keepRecent(ctx: Context) = prefs(ctx).getBoolean("clipHistory", true)
-    private fun addRecent(ctx: Context, r: Recent) {
+    @Synchronized private fun addRecent(ctx: Context, r: Recent) {
         if (!keepRecent(ctx)) return
         recent.add(0, r)
         while (recent.size > 50) recent.removeAt(recent.size - 1)
@@ -440,6 +498,7 @@ object ClipSync {
         ownWriteAt = System.currentTimeMillis()
         lastReceivedHash = text.toByteArray().contentHashCode()
         cm.setPrimaryClip(ClipData.newPlainText("EarHop", text))
+        clipboardRevision.incrementAndGet()
     }
 
     fun start(ctx: Context) {
@@ -470,7 +529,7 @@ object ClipSync {
             listener?.let { try { cm.removePrimaryClipChangedListener(it) } catch (e: Exception) { } }
             val l = ClipboardManager.OnPrimaryClipChangedListener {
                 if (System.currentTimeMillis() - ownWriteAt < 1500) return@OnPrimaryClipChangedListener // our own write
-                if (!enabled(app)) return@OnPrimaryClipChangedListener
+                if (!enabled(app) || autoMethod(app) == "keyboard" && keyboardDefault(app)) return@OnPrimaryClipChangedListener
                 // Android 10 and later only allow this while EarHop is in front, unless background access was granted.
                 val clip = try { cm.primaryClip } catch (e: Exception) { null }
                 if (clip == null) {
@@ -509,6 +568,7 @@ object ClipSync {
     }
 
     private fun retryUnconfirmed(ctx: Context) {
+        flushText(ctx)
         val now = System.currentTimeMillis()
         for ((id, devs) in receipts.due(now)) {
             val o = outbox[id] ?: continue
@@ -519,33 +579,76 @@ object ClipSync {
             val w = receipts.words(r.clipId, now, ::pretty)
             if (w.isNotEmpty() && w != r.receipt) {
                 r.receipt = w
-                if (w.contains("not delivered")) EhLog.w("clip: ${w.substringAfter("not delivered to ")} did not confirm a clip in 60 s")
+                if (w.contains("not delivered", ignoreCase = true)) EhLog.w("clip: a device did not confirm a clip before its retry window ended")
             }
         }
         outbox.keys.removeIf { k -> (receipts.sentAt(k) ?: 0L) < now - Receipts.GIVE_UP }
+    }
+
+    private fun reachableTextPeers(ctx: Context, now: Long): Set<String> {
+        val wifi = (EhState.peers.keys + EhState.bleDevices.keys).filter { EhState.wifiHostsOf(it).isNotEmpty() }
+        val bluetooth = EhState.bleDevices.filter { now - it.value.second < 60_000 }.keys
+        val reachable = if (method(ctx) == "wifi") wifi.toSet() else bluetooth + wifi
+        return reachable - excluded(ctx) - (prefs(ctx).getString("name", "phone") ?: "phone")
+    }
+
+    @Synchronized private fun flushText(ctx: Context) {
+        val now = System.currentTimeMillis()
+        if (!enabled(ctx) || paused(ctx)) {
+            pendingText = null
+            manualText.clear()
+            keyboardLatest = null
+            return
+        }
+        if (pendingText?.let { now - it.created >= ClipCodec.MAX_AGE_MS || it.sensitive && !syncSensitive(ctx) } == true)
+            pendingText = null
+        val reachable = reachableTextPeers(ctx, now)
+        val manual = manualText.active(reachable, now)
+        for ((text, peers) in manual.entries.groupBy({ it.value }, { it.key })) {
+            dispatchText(ctx, text, peers.toSet(), now)
+        }
+        pendingText?.let { dispatchText(ctx, it, reachable - manual.keys, now) }
+    }
+
+    private fun dispatchText(ctx: Context, text: TextDelivery, reachable: Set<String>, now: Long) {
+        val peers = text.due(reachable, now)
+        if (peers.isEmpty()) return
+        receipts.expect(text.id, peers)
+        val links = deliver(ctx, text.frame, "text", peers, textId = text.id)
+        if (links.isNotEmpty()) EhLog.w("clip: queued text over ${links.joinToString(" and ")}")
     }
 
     /**
      * Sends a frame to the given devices (null: every device not excluded) over the clipboard's method: text and small
      * control messages over Bluetooth LE and Wi-Fi, images over Wi-Fi. Returns the links used.
      */
-    fun deliver(ctx: Context, frame: ByteArray, kind: String, only: Set<String>?): List<String> {
+    fun deliver(ctx: Context, frame: ByteArray, kind: String, only: Set<String>?, textId: String? = null): List<String> {
         val p = prefs(ctx)
         val name = p.getString("name", "phone") ?: "phone"
-        val mode = method(ctx)
-        val skip = excluded(ctx)
+        val deviceControl = ClipRoute.isDeviceControl(kind)
+        val mode = if (deviceControl) "both" else method(ctx)
+        val skip = if (deviceControl) emptySet() else excluded(ctx)
         fun wanted(d: String) = d != name && (only?.contains(d) ?: (d !in skip))
         val links = ArrayList<String>()
         val now = System.currentTimeMillis()
         val g = gatt
-        val bleNow = EhState.bleDevices.filter { now - it.value.second < 60_000 && g != null && g.health.usable(it.key, now) }
         val wifiNow = (EhState.peers.keys + EhState.bleDevices.keys).filter { EhState.wifiHostsOf(it).isNotEmpty() }.toSet()
+        val quickRetry = kind in setOf("text", "ack", "clip-stale", "clip-ping", "clip-pong")
+        val bleNow = EhState.bleDevices.filter { now - it.value.second < 60_000 && g != null &&
+            g.health.usable(it.key, now, quickRetry) }
         val wantedSet = (EhState.bleDevices.keys + wifiNow + EhState.peers.keys).filter { wanted(it) }.toSet()
         val (viaBle, viaWifi) = ClipRoute.plan(kind, frame.size, mode, wantedSet, bleNow.keys, wifiNow, ClipGatt.MAX_FRAME)
         if (viaBle.isNotEmpty() && g != null) {
-            // Bluetooth first; a device it cannot reach gets the same frame over Wi-Fi (the copies are recognised by id).
-            g.send(frame, viaBle.mapNotNull { d -> bleNow[d]?.let { Pair(d, it.first) } }, kind == "text" || kind == "link", kind) { d ->
-                if (mode != "ble") EhState.wifiHostsOf(d).forEach { tcp?.send(frame, it) }
+            fun needed(dev: String): Boolean {
+                if (textId == null) return true
+                val pending = pendingText?.takeIf { it.id == textId } ?: manualText.find(textId) ?: return false
+                return pending.needs(dev) && enabled(ctx) && !paused(ctx) &&
+                    (!pending.sensitive || syncSensitive(ctx)) && dev !in excluded(ctx) &&
+                    System.currentTimeMillis() - pending.created < ClipCodec.MAX_AGE_MS
+            }
+            g.send(frame, viaBle.mapNotNull { d -> bleNow[d]?.let { Pair(d, it.first) } },
+                quickRetry || kind == "link" || kind == "airpods-release", kind, quickRetry, textId, ::needed) { d ->
+                if (mode != "ble" && needed(d)) EhState.wifiHostsOf(d).forEach { tcp?.send(frame, it) }
             }
             links += "Bluetooth"
         }
@@ -561,13 +664,14 @@ object ClipSync {
     fun needsPairing(): List<String> = EhState.bleDevices.keys.filter { gatt?.health?.needsPairing(it) == true }
 
     /** A control message (receipt or diagnostics) to one device, or to all when [to] is null. */
-    fun sendControl(ctx: Context, kind: String, data: ByteArray, to: String?) {
+    fun sendControl(ctx: Context, kind: String, data: ByteArray, to: String?, wifiOnly: Boolean = false) {
         val p = prefs(ctx)
         val id = (1..8).joinToString("") { "%02x".format(java.util.Random().nextInt(256)) }
         val item = ClipItem(id, p.getString("name", "phone") ?: "phone", kind, "application/octet-stream", System.currentTimeMillis(), data, to ?: "")
         val frame = ClipCodec.encode(item, p.getString("secret", "") ?: "") ?: return
         remember(id)
-        Thread { deliver(ctx, frame, kind, to?.let { setOf(it) }) }.start()
+        if (wifiOnly && to != null) EhState.wifiHostsOf(to).forEach { tcp?.send(frame, it) }
+        else Thread { deliver(ctx, frame, kind, to?.let { setOf(it) }) }.start()
     }
 
     /** An incoming file stream: checks the header like a clip, saves the file in Downloads and confirms it. */
@@ -579,18 +683,53 @@ object ClipSync {
         val h = ByteArray(hl); inp.readFully(h)
         val item = ClipCodec.decode(h, secret) ?: return
         val self = p.getString("name", "phone")
-        if (item.kind != "file" || item.dev == self || (item.to.isNotEmpty() && item.to != self)) return
+        if (item.kind !in setOf("file", "clip-file") || !DeviceNames.valid(item.dev) || item.id.isEmpty() ||
+            item.dev == self || (item.to.isNotEmpty() && item.to != self)) return
         if (!enabled(ctx) || !receiving(ctx) || paused(ctx)) return
+        if (item.kind == "clip-file" && (!syncFiles(ctx) || runCatching { UUID.fromString(item.after) }.isFailure)) return
         if (!ClockGuard.shared.fresh(item.dev, item.ts, System.currentTimeMillis(), ClipCodec.MAX_AGE_MS)) return
-        val saved = FileShare.receive(ctx, item, inp, secret)
-        if (saved == null) { EhLog.w("file: a file from ${item.dev} broke off"); return }
-        EhLog.w("file: received $saved from ${item.dev}")
-        sendControl(ctx, "ack", item.id.toByteArray(), item.dev)
+        val saved = FileShare.receive(ctx, item, inp, secret) ?: return
         addRecent(ctx, Recent(System.currentTimeMillis(), false, item.dev, "file", saved, 0, item.id))
-        event("Received $saved from ${item.dev}")
+        event(if (item.kind == "clip-file") "File copied to clipboard" else "Received $saved from ${item.dev}")
     }
 
-    /** Records a sent file or link for the recent list and its receipts. */
+    fun publishFileCopy(ctx: Context, uri: Uri, batch: String): Boolean {
+        val publish = java.util.concurrent.FutureTask {
+            if (!enabled(ctx) || !receiving(ctx) || !syncFiles(ctx) || paused(ctx)) return@FutureTask false
+            val previous = publishedFileCopy?.takeIf { it.first == batch }
+            if (previous != null && previous.second != clipboardRevision.get()) return@FutureTask false
+            val uris = previous?.third.orEmpty() + uri
+            val clip = ClipData.newUri(ctx.contentResolver, "EarHop files", uris.first())
+            for (extra in uris.drop(1)) clip.addItem(ctx.contentResolver, ClipData.Item(extra))
+            ownWriteAt = System.currentTimeMillis()
+            ctx.getSystemService(ClipboardManager::class.java).setPrimaryClip(clip)
+            keyboardPrivateCopy()
+            publishedFileCopy = Triple(batch, clipboardRevision.get(), uris)
+            true
+        }
+        if (!main.post(publish)) return false
+        val published = runCatching { publish.get() }.getOrDefault(false)
+        if (published) {
+            val cutoff = System.currentTimeMillis() - 86_400_000
+            val active = publishedFileCopy?.third.orEmpty().map { it.pathSegments.first() }.toSet()
+            FileShare.clipboardDir(ctx).listFiles()?.forEach {
+                if (it.name !in active && it.lastModified() < cutoff) it.deleteRecursively()
+            }
+        }
+        return published
+    }
+
+    fun confirmFile(ctx: Context, item: ClipItem) {
+        if (receiptDue("${item.dev}:${item.id}")) sendControl(ctx, "ack", item.id.toByteArray(), item.dev, wifiOnly = true)
+    }
+
+    @Synchronized fun recordSentFile(ctx: Context, row: FileDelivery) {
+        addRecent(ctx, Recent(System.currentTimeMillis(), true, row.peer, "file", row.name, row.name.length, row.id).also {
+            it.receipt = "Delivered to ${pretty(row.peer)}"
+        })
+    }
+
+    /** Records a sent link for the recent list and its receipts. */
     fun trackSent(ctx: Context, id: String, targets: Set<String>, kind: String, text: String) {
         val now = System.currentTimeMillis()
         receipts.track(id, targets, now)
@@ -638,7 +777,8 @@ object ClipSync {
 
     /**
      * How copies on this device are noticed: "root" (system log watch as root), "helper" (the shell-user helper, started
-     * by Shizuku or a computer) or "accessibility" (copy confirmations, ClipAccessibilityService). Only the chosen one
+     * by Shizuku or a computer), "accessibility" (copy confirmations, ClipAccessibilityService) or "keyboard" (EarHop
+     * Keyboard as the default input method hands over every copy, ClipKeyboardProvider). Only the chosen one
      * runs. Without a choice: root when it was granted, else the helper.
      */
     fun autoMethod(ctx: Context): String {
@@ -704,6 +844,99 @@ object ClipSync {
         }
         main.post { sendClip(app, ClipData.newPlainText("copy", text), auto = true) }
     }
+
+    // ---------- EarHop Keyboard (a separate GPL app, signed with the same key) ----------
+
+    /** When EarHop Keyboard last handed over a copy. */
+    private var keyboardCopy: Pair<Int, Long>? = null
+    @Volatile var keyboardAt = 0L
+        private set
+
+    /**
+     * A copy from EarHop Keyboard, through ClipKeyboardProvider, which checked the signature permission. The keyboard
+     * is the default input method, so Android lets it read the clipboard in the background. [label] lets the echo
+     * guard recognize EarHop's own writes.
+     * "copy" is automatic (only with the keyboard method), "send" is the user's Send again on a clip.
+     */
+    fun keyboardAuto(ctx: Context) = enabled(ctx) && EhState.running && !paused(ctx) &&
+        autoRoot(ctx) && autoMethod(ctx) == "keyboard" && keyboardDefault(ctx)
+
+    fun onKeyboardContent(app: Context, asset: android.content.res.AssetFileDescriptor, mime: String?, name: String?, sensitive: Boolean, batch: String?): String {
+        val image = mime?.startsWith("image/") == true
+        val canSend = { keyboardAuto(app) && (!sensitive || syncSensitive(app)) && (if (image) images(app) else syncFiles(app)) }
+        if (!canSend()) {
+            asset.close()
+            return "Clipboard copy is filtered"
+        }
+        keyboardPrivateCopy()
+        if (image) {
+            Thread {
+                asset.use {
+                    if (canSend()) sendImage(app, mime ?: "image/png", { it.createInputStream() }, sensitive, canSend)
+                }
+            }.start()
+            return "Image noticed"
+        }
+        val targets = clipboardFileTargets(app)
+        if (targets.isEmpty()) {
+            asset.close()
+            return "No paired device in reach"
+        }
+        val group = runCatching { UUID.fromString(batch).toString() }.getOrNull() ?: UUID.randomUUID().toString()
+        FileShare.enqueueClipboard(app, asset, name, targets, group, canSend)
+        return "File queued"
+    }
+
+    fun onKeyboard(app: Context, method: String, text: String?, label: String?, sensitive: Boolean = false): String {
+        if (!enabled(app)) return "Clipboard sync is off"
+        if (!EhState.running) return "Start EarHop first"
+        if (paused(app)) return "Clipboard sync is paused"
+        if (text.isNullOrEmpty()) return "Nothing to send"
+        if (text.length > MAX_TEXT || text.toByteArray().size > MAX_TEXT) return "Text exceeds 1 MiB"
+        if (method == "send") return send(app, "text", "text/plain", text.toByteArray(), manual = true, keyboard = true)
+        if (!keyboardAuto(app)) return "Keyboard sync is off"
+        keyboardAt = System.currentTimeMillis()
+        main.post {
+            if (sensitive && !syncSensitive(app)) {
+                keyboardPrivateCopy()
+                return@post
+            }
+            val now = android.os.SystemClock.elapsedRealtime()
+            val hash = text.hashCode()
+            if (keyboardCopy?.let { it.first == hash && now - it.second < 250 } == true) return@post
+            keyboardCopy = hash to now
+            clipboardRevision.incrementAndGet()
+            val copy = ClipData.newPlainText(label ?: "copy", text)
+            if (sensitive) copy.description.extras = android.os.PersistableBundle().apply {
+                putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
+            }
+            val result = sendClip(app, copy, auto = true, fromKeyboard = true)
+            if (result != "Text queued" && label?.startsWith("EarHop") != true) keyboardPrivateCopy()
+        }
+        return "Copy noticed"
+    }
+
+    @Synchronized fun keyboardPrivateCopy() {
+        clipboardRevision.incrementAndGet()
+        pendingText = null
+        textInbox.localCopy(System.currentTimeMillis())
+        keyboardLatest = null
+    }
+
+    fun keyboardDeliveryStatus(ctx: Context): String = when {
+        !enabled(ctx) -> "Clipboard sync is off"
+        !EhState.running -> "Start EarHop first"
+        paused(ctx) -> "Clipboard sync is paused"
+        else -> keyboardLatest?.let { receipts.keyboardStatus(it, System.currentTimeMillis(), ::pretty) }
+            ?.takeIf { it.isNotBlank() }
+            ?: if (autoMethod(ctx) == "keyboard" && autoRoot(ctx) && keyboardDefault(ctx)) "Ready to sync text" else "Automatic keyboard sync is off"
+    }
+
+    /** Whether EarHop Keyboard is the default input method now (only then may it read the clipboard). */
+    fun keyboardDefault(ctx: Context) = android.provider.Settings.Secure.getString(ctx.contentResolver,
+        android.provider.Settings.Secure.DEFAULT_INPUT_METHOD)?.startsWith("$KEYBOARD_PACKAGE/") == true
+    fun keyboardInstalled(ctx: Context) = try { ctx.packageManager.getPackageInfo(KEYBOARD_PACKAGE, 0); true } catch (e: Exception) { false }
+    const val KEYBOARD_PACKAGE = "com.earhop.keyboard"
 
     fun autoRoot(ctx: Context) = prefs(ctx).getBoolean("clipAutoRoot", true)
     fun accessibilityCopyTrigger(ctx: Context) = autoMethod(ctx) == "accessibility"
@@ -833,13 +1066,17 @@ object ClipSync {
         recent.clear()
         main.removeCallbacks(helperWatch)
         main.removeCallbacks(retryTick)
+        retryApp = null
+        pendingText = null
+        manualText.clear()
+        keyboardLatest = null
         stopRootWatch()
         try { listener?.let { (ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager).removePrimaryClipChangedListener(it) } } catch (e: Exception) { }
         tcp?.stop(); gatt?.stop(); tcp = null; gatt = null
     }
 
     /** Reads the clip (call while EarHop has focus or background access) and sends it. */
-    fun sendClip(ctx: Context, clip: ClipData, auto: Boolean = false, source: String? = null): String {
+    fun sendClip(ctx: Context, clip: ClipData, auto: Boolean = false, source: String? = null, fromKeyboard: Boolean = false): String {
         if (clip.itemCount == 0) return "The clipboard is empty"
         // Copies noticed in an excluded app stay here (the app is known when the accessibility trigger saw the copy).
         if (auto && source != null && source in excludedApps(ctx)) { EhLog.w("clip: not sent, copied in an excluded app"); return "Not sent: excluded app" }
@@ -847,46 +1084,104 @@ object ClipSync {
         val desc = clip.description
         // Automatic sends never pass on what EarHop itself just put on the clipboard (a clip that arrived): Android shows
         // its clipboard preview for that too, which the copy triggers take for a new copy, and it would bounce back.
-        if (EchoGuard.skip(auto, desc.label?.toString(), System.currentTimeMillis(), ownWriteAt, null, lastReceivedHash, lastSentHash)) return "Already synced"
-        // Android 13 and later: apps mark passwords and similar as sensitive. Never send those.
-        if (Build.VERSION.SDK_INT >= 33 && desc.extras?.getBoolean(ClipDescription.EXTRA_IS_SENSITIVE) == true) {
+        if (auto && desc.label?.startsWith("EarHop") == true) return "Already synced"
+        if (!fromKeyboard && EchoGuard.skip(auto, null, System.currentTimeMillis(), ownWriteAt, null, lastReceivedHash, lastSentHash)) return "Already synced"
+        val sensitive = desc.extras?.getBoolean(ClipDescription.EXTRA_IS_SENSITIVE) == true
+        if (sensitive && !syncSensitive(ctx)) {
             EhLog.w("clip: skipped a sensitive item"); return "Not sent: marked as sensitive"
         }
         val item = clip.getItemAt(0)
         val uri = item.uri
-        if (uri != null && (desc.hasMimeType("image/*"))) {
+        if (uri?.scheme == "content" && clip.itemCount == 1 && desc.hasMimeType("image/*")) {
             if (!images(ctx)) return "Image sending is off"
-            val bytes = try { ctx.contentResolver.openInputStream(uri)?.use { it.readBytes() } } catch (e: Exception) { null }
-                ?: return "Could not read the image"
-            if (bytes.size > MAX_IMAGE) return "Image too large (${bytes.size / 1024} KB)"
-            if (EchoGuard.skip(auto, null, 0, Long.MIN_VALUE / 2, bytes.contentHashCode(), lastReceivedHash, lastSentHash)) return "Already synced"
-            return send(ctx, "image", ctx.contentResolver.getType(uri) ?: "image/png", bytes)
+            val mime = runCatching { ctx.contentResolver.getType(uri) }.getOrNull() ?: "image/png"
+            return sendImage(ctx, mime, { ctx.contentResolver.openInputStream(uri) }, sensitive)
         }
+        val uris = (0 until clip.itemCount).mapNotNull { index ->
+            clip.getItemAt(index).let { if (it.text == null) it.uri?.takeIf { u -> u.scheme == "content" } else null }
+        }
+        if (uris.isNotEmpty()) {
+            if (auto && !syncFiles(ctx)) return "Copied file sending is off"
+            val targets = clipboardFileTargets(ctx)
+            if (targets.isEmpty()) return "No paired device in reach"
+            FileShare.enqueue(ctx.applicationContext, uris, targets, clipboard = true, prepared = {}, finished = {})
+            return "Files queued"
+        }
+        if (item.text == null && uri != null) return "Unsupported clipboard URI"
         val text = item.coerceToText(ctx)?.toString() ?: return "Nothing to send"
         if (text.isEmpty()) return "The clipboard is empty"
         val b = text.toByteArray()
         // Automatic sends skip what just arrived from another device or was already sent.
-        if (EchoGuard.skip(auto, null, 0, Long.MIN_VALUE / 2, b.contentHashCode(), lastReceivedHash, lastSentHash)) return "Already synced"
-        if (auto && skipPasswords(ctx) && PasswordLike.looks(text)) {
+        if (!fromKeyboard && EchoGuard.skip(auto, null, 0, Long.MIN_VALUE / 2, b.contentHashCode(), lastReceivedHash, lastSentHash)) return "Already synced"
+        if (auto && !syncSensitive(ctx) && skipPasswords(ctx) && PasswordLike.looks(text)) {
             EhLog.w("clip: skipped text that looks like a password (Skip password-like text is on)")
             return "Not sent: looks like a password"
         }
         if (b.size > MAX_TEXT) return "Text too large"
-        return send(ctx, "text", "text/plain", b)
+        return send(ctx, "text", "text/plain", b, keyboard = fromKeyboard, sensitive = sensitive)
     }
 
-    private fun send(ctx: Context, kind: String, mime: String, data: ByteArray): String {
+    private fun clipboardFileTargets(ctx: Context): List<String> =
+        ((EhState.peers.keys + EhState.bleDevices.keys) - excluded(ctx) -
+            (prefs(ctx).getString("name", "phone") ?: "phone")).sorted()
+
+    private fun sendImage(ctx: Context, mime: String, open: () -> InputStream?, sensitive: Boolean,
+                          canSend: () -> Boolean = { true }): String {
+        val bytes = runCatching {
+            open()?.use { input ->
+                val output = java.io.ByteArrayOutputStream()
+                val buffer = ByteArray(32 * 1024)
+                while (true) {
+                    val count = input.read(buffer)
+                    if (count < 0) break
+                    if (output.size() + count > MAX_IMAGE) return "Image too large"
+                    output.write(buffer, 0, count)
+                }
+                output.toByteArray()
+            }
+        }.getOrNull() ?: return "Could not read the image"
+        if (bytes.isEmpty() || !canSend()) return "Image was not sent"
+        return send(ctx, "image", mime, bytes, sensitive = sensitive)
+    }
+
+    @Synchronized private fun send(ctx: Context, kind: String, mime: String, data: ByteArray,
+                                    manual: Boolean = false, keyboard: Boolean = false, sensitive: Boolean = false): String {
+        if (sensitive && !syncSensitive(ctx)) return "Sensitive copy is filtered"
         val hash = data.contentHashCode()
         val p = prefs(ctx)
         val id = (1..8).joinToString("") { "%02x".format(java.util.Random().nextInt(256)) }
         val name = p.getString("name", "phone") ?: "phone"
-        val frame = ClipCodec.encode(ClipItem(id, name, kind, mime, System.currentTimeMillis(), data), p.getString("secret", "") ?: "") ?: return "Could not encrypt"
+        val now = System.currentTimeMillis()
+        val stamp = if (kind == "text") maxOf(now, lastOutgoingStamp + 1) else now
+        val after = if (kind == "text") textInbox.lastIncomingId else ""
+        val item = ClipItem(id, name, kind, mime, stamp, data, after = after)
+        val frame = ClipCodec.encode(item, p.getString("secret", "") ?: "") ?: return "Could not encrypt"
         remember(id)
         lastSentHash = hash
         val skip = excluded(ctx)
-        val now = System.currentTimeMillis()
         val targets = (EhState.bleDevices.filter { now - it.value.second < 60_000 }.keys + EhState.peers.keys)
             .filter { it != name && it !in skip }.toSet()
+        if (kind == "text") {
+            val text = TextDelivery(id, frame, now, sensitive)
+            val peers = if (manual) reachableTextPeers(ctx, now) else targets
+            if (manual) {
+                if (!manualText.add(text, peers)) return "Clipboard send queue is full"
+            } else {
+                textInbox.localCopy(stamp, id)
+                pendingText = text
+            }
+            lastOutgoingStamp = stamp
+            if (keyboard) keyboardLatest = id
+            receipts.track(id, peers, now, ClipCodec.MAX_AGE_MS)
+            addRecent(ctx, Recent(now, true, "", kind,
+                if (!sensitive && data.size <= 100_000) String(data, Charsets.UTF_8) else null, data.size, id).also {
+                    it.receipt = "Waiting for confirmation"
+                })
+            event("Text queued")
+            flushText(ctx)
+            return if (manual) "Queued" else "Text queued"
+        }
+        pendingText = null
         val links = deliver(ctx, frame, kind, null)
         val what = if (kind == "text") "text (${data.size} bytes)" else "image (${data.size / 1024} KB)"
         return if (links.isEmpty()) {
@@ -897,7 +1192,7 @@ object ClipSync {
             EhLog.w("clip: sent $what over ${links.joinToString(" and ")}")
             event("Sent ${if (kind == "text") "text" else "an image"}")
             receipts.track(id, targets, now)
-            outbox[id] = Pair(frame, kind)
+            if (!sensitive) outbox[id] = Pair(frame, kind)
             addRecent(ctx, Recent(now, true, "", kind,
                 if (kind == "text" && data.size <= 100_000) String(data, Charsets.UTF_8) else null, data.size, id).also {
                     if (targets.isNotEmpty()) it.receipt = "Sending to " + targets.sorted().joinToString(", ") { t -> pretty(t) }
@@ -935,6 +1230,10 @@ object ClipSync {
         if (content && (!enabled(ctx) || !receiving(ctx) || paused(ctx))) return
         // Within 5 minutes by the sender's own clock (its offset is learned from its status), so clocks may differ.
         if (!ClockGuard.shared.fresh(item.dev, item.ts, System.currentTimeMillis(), ClipCodec.MAX_AGE_MS)) return
+        if (item.kind == "text") {
+            main.post { receiveText(ctx, item, via) }
+            return
+        }
         // Checked and recorded in one step: the copies over Bluetooth LE and Wi-Fi can arrive at the same moment.
         if (!firstTime(item.id)) {
             // A second copy (the other link, or a retry because the receipt was lost) is confirmed again, but at most once
@@ -944,13 +1243,16 @@ object ClipSync {
             return
         }
         when (item.kind) {
-            "ack" -> {
+            "ack", "clip-stale" -> {
                 val id = String(item.data, Charsets.UTF_8)
-                if (receipts.ack(id, item.dev)) {
-                    val w = receipts.words(id, System.currentTimeMillis(), ::pretty)
-                    recent.firstOrNull { it.clipId == id }?.receipt = w
-                }
+                val applied = item.kind == "ack"
+                if (applied) FileShare.acknowledge(id, item.dev)
+                (pendingText?.takeIf { it.id == id } ?: manualText.find(id))?.ack(item.dev)
+                if (applied) receipts.ack(id, item.dev) else receipts.stale(id, item.dev)
+                val words = receipts.words(id, System.currentTimeMillis(), ::pretty)
+                if (words.isNotEmpty()) recent.firstOrNull { it.clipId == id }?.receipt = words
             }
+            "clip-ping", "clip-pong" -> ClipboardProbe.receive(ctx, item, via)
             "diag-req" -> {
                 EhLog.w("diag: ${item.dev} asked for diagnostics")
                 sendControl(ctx, "diag", diagnosticsPart(ctx).toByteArray(), item.dev)
@@ -962,32 +1264,51 @@ object ClipSync {
                 sendControl(ctx, "ack", item.id.toByteArray(), item.dev)
                 addRecent(ctx, Recent(System.currentTimeMillis(), false, item.dev, "link", url, url.length, item.id))
             }
-            "text", "image" -> main.post { apply(ctx, item, via) }
+            "image" -> main.post { apply(ctx, item, via) }
             else -> onControl?.invoke(ctx, item)
         }
     }
 
-    private fun apply(ctx: Context, item: ClipItem, via: String) {
+    @Synchronized private fun receiveText(ctx: Context, item: ClipItem, via: String) {
+        if (item.data.isEmpty() || !enabled(ctx) || !receiving(ctx) || paused(ctx)) return
+        val now = System.currentTimeMillis()
+        val offset = ClockGuard.shared.offset(item.dev)
+        when (textInbox.check(item, offset, now)) {
+            TextInbox.Decision.APPLY -> {
+                if (apply(ctx, item, via)) textInbox.didApply(item, offset, now)
+            }
+            TextInbox.Decision.REPEAT -> if (receiptDue(item.id)) sendControl(ctx, "ack", item.id.toByteArray(), item.dev)
+            TextInbox.Decision.STALE -> if (receiptDue(item.id)) sendControl(ctx, "clip-stale", item.id.toByteArray(), item.dev)
+        }
+    }
+
+    private fun apply(ctx: Context, item: ClipItem, via: String): Boolean {
         val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         val clip = when (item.kind) {
-            "text" -> ClipData.newPlainText("EarHop", String(item.data, Charsets.UTF_8))
+            "text" -> ClipData.newPlainText("EarHop from ${item.dev}", String(item.data, Charsets.UTF_8)) // the keyboard shows the device
             "image" -> {
-                if (!images(ctx)) return
+                if (!images(ctx)) return false
                 val dir = File(ctx.cacheDir, "clip").apply { mkdirs() }
                 dir.listFiles()?.forEach { if (System.currentTimeMillis() - it.lastModified() > 3_600_000) it.delete() }
-                val f = File(dir, "${item.id}.png").apply { writeBytes(item.data) }
+                val ext = android.webkit.MimeTypeMap.getSingleton().getExtensionFromMimeType(item.mime)
+                    ?.takeIf { item.mime.startsWith("image/") } ?: "png"
+                val f = File(dir, "${UUID.randomUUID()}.$ext")
+                try { f.writeBytes(item.data) } catch (e: Exception) { f.delete(); return false }
                 ClipData.newUri(ctx.contentResolver, "EarHop image", Uri.parse("content://${ctx.packageName}.clip/${f.name}"))
             }
-            else -> return
+            else -> return false
         }
         ownWriteAt = System.currentTimeMillis()
+        try { cm.setPrimaryClip(clip) } catch (e: Exception) { EhLog.w("clip: could not set the clipboard"); return false }
+        clipboardRevision.incrementAndGet()
+        pendingText = null
         lastReceivedHash = if (item.kind == "text") String(item.data, Charsets.UTF_8).toByteArray().contentHashCode() else item.data.contentHashCode()
-        try { cm.setPrimaryClip(clip) } catch (e: Exception) { EhLog.w("clip: could not set the clipboard: ${e.message}"); return }
         EhLog.w("clip: received ${item.kind} from ${item.dev} over $via")
-        sendControl(ctx, "ack", item.id.toByteArray(), item.dev)
+        if (receiptDue(item.id)) sendControl(ctx, "ack", item.id.toByteArray(), item.dev)
         event("Received ${if (item.kind == "text") "text" else "an image"} from ${item.dev}")
         addRecent(ctx, Recent(System.currentTimeMillis(), false, item.dev, item.kind,
             if (item.kind == "text" && item.data.size <= 100_000) String(item.data, Charsets.UTF_8) else null, item.data.size))
+        return true
     }
 }
 

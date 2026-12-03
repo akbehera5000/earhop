@@ -7,7 +7,7 @@ namespace EarHop;
 
 /// <summary>One clip or control message. Kinds: text, image, link, file (clips); ack, diag-req, diag, batt, vol,
 /// settings (control). `To` names the one device it is for, or "" for every device.</summary>
-public sealed record ClipItem(string Id, string Dev, string Kind, string Mime, long Ts, byte[] Data, string To = "");
+public sealed record ClipItem(string Id, string Dev, string Kind, string Mime, long Ts, byte[] Data, string To = "", string After = "");
 
 /// <summary>The encrypted frame, identical on the Mac and Android: "EHC1" | nonce (12) | AES-256-GCM ciphertext | tag (16),
 /// "EHC1" as associated data. Plaintext: header length (2, big endian) | header JSON | data.
@@ -56,6 +56,7 @@ public static class ClipCodec
             ["dev"] = item.Dev, ["id"] = item.Id, ["kind"] = item.Kind, ["mime"] = item.Mime, ["ts"] = item.Ts, ["v"] = 1,
         };
         if (item.To.Length > 0) header["to"] = item.To;
+        if (item.After.Length > 0) header["after"] = item.After;
         var h = JsonSerializer.SerializeToUtf8Bytes(header);
         if (h.Length >= 65536) return null;
         var plain = new byte[2 + h.Length + item.Data.Length];
@@ -76,11 +77,12 @@ public static class ClipCodec
         {
             using var doc = JsonDocument.Parse(p.AsMemory(2, hl));
             var o = doc.RootElement;
+            if (o.ValueKind != JsonValueKind.Object) return null;
             string S(string k) => o.TryGetProperty(k, out var e) && e.ValueKind == JsonValueKind.String ? e.GetString() ?? "" : "";
-            if (!o.TryGetProperty("ts", out var tsE) || !tsE.TryGetInt64(out long ts)) return null;
+            if (!o.TryGetProperty("ts", out var tsE) || tsE.ValueKind != JsonValueKind.Number || !tsE.TryGetInt64(out long ts)) return null;
             foreach (var k in new[] { "id", "dev", "kind", "mime" })
                 if (!o.TryGetProperty(k, out var e) || e.ValueKind != JsonValueKind.String) return null;
-            return new ClipItem(S("id"), S("dev"), S("kind"), S("mime"), ts, p[(2 + hl)..], S("to"));
+            return new ClipItem(S("id"), S("dev"), S("kind"), S("mime"), ts, p[(2 + hl)..], S("to"), S("after"));
         }
         catch (JsonException) { return null; }
     }
@@ -111,8 +113,13 @@ public static class FileCrypt
         s = s[(s.LastIndexOf('/') + 1)..];
         foreach (var c in Path.GetInvalidFileNameChars().Concat(new[] { ':', '*', '?', '"', '<', '>', '|' })) s = s.Replace(c, '-');
         s = s.TrimStart('.').TrimEnd(' ', '.');
-        if (s.Length == 0) s = "file";
-        return s.Length > 120 ? s[..120] : s;
+        if (s.Length > 120) s = s[..120].TrimEnd(' ', '.');
+        if (s.Length == 0) return "file";
+        // Windows reserves these basenames even with an extension.
+        var stem = s.Split('.')[0].TrimEnd(' ').ToUpperInvariant();
+        bool numberedDevice = stem.Length == 4 && (stem.StartsWith("COM") || stem.StartsWith("LPT")) &&
+            "123456789¹²³".Contains(stem[3]);
+        return stem is "CON" or "PRN" or "AUX" or "NUL" or "CONIN$" or "CONOUT$" || numberedDevice ? "_" + s : s;
     }
 
     /// <summary>A free path in dir for name ("photo.jpg", then "photo 2.jpg", ...).</summary>
@@ -120,7 +127,7 @@ public static class FileCrypt
     {
         string b = Path.GetFileNameWithoutExtension(name), ext = Path.GetExtension(name);
         string p = Path.Combine(dir, name);
-        for (int n = 2; File.Exists(p); n++) p = Path.Combine(dir, $"{b} {n}{ext}");
+        for (int n = 2; File.Exists(p) || Directory.Exists(p); n++) p = Path.Combine(dir, $"{b} {n}{ext}");
         return p;
     }
 }

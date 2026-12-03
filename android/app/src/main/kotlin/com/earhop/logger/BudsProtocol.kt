@@ -12,7 +12,10 @@ object BudsProtocol {
     const val ID_EXTENDED_STATUS = 0x61
     const val SERVICE_UUID = "2e73a4ad-332d-41fc-90e2-16bef06523f2"
 
-    class Msg(val id: Int, val payload: ByteArray)
+    class Msg(val id: Int, val payload: ByteArray, val verified: Boolean = false) {
+        val reportsPlacement get() = (id == ID_STATUS && payload.size > 6) ||
+            (id == ID_EXTENDED_STATUS && payload.size > 12)
+    }
     class Status(val left: Int, val right: Int, val batteryLeft: Int, val batteryRight: Int, val batteryCase: Int) {
         val wearing get() = (if (left == 1) 1 else 0) + (if (right == 1) 1 else 0)
         val ear get() = when (wearing) { 2 -> "both"; 1 -> "one"; else -> "none" }
@@ -53,15 +56,16 @@ object BudsProtocol {
             if ((buf[total - 1].toInt() and 0xFF) != EOM) { buf.removeAt(0); continue }
             val id = buf[3].toInt() and 0xFF
             val payload = ByteArray(size - 3) { buf[4 + it] }
+            val verified = crcOk(id, payload, buf[total - 3].toInt() and 0xFF, buf[total - 2].toInt() and 0xFF)
             if (crc != null) {
-                if (crcOk(id, payload, buf[total - 3].toInt() and 0xFF, buf[total - 2].toInt() and 0xFF)) crc.good++
+                if (verified) crc.good++
                 else {
                     crc.bad++
                     if (crc.enforcing) { buf.removeAt(0); continue }
                 }
             }
             repeat(total) { buf.removeAt(0) }
-            out.add(Msg(id, payload))
+            out.add(Msg(id, payload, verified))
         }
         return out
     }
@@ -123,7 +127,6 @@ object BudsProtocol {
     fun eqCommand(preset: String) = encode(ID_EQUALIZER, byteArrayOf(EQ_PRESETS.indexOf(preset).coerceAtLeast(0).toByte()))
     /** Quick connect is inverted on the wire: 0 means on. */
     fun seamlessCommand(on: Boolean) = encode(ID_SEAMLESS, byteArrayOf(if (on) 0 else 1))
-    fun muteCommand(left: Boolean, right: Boolean) = encode(ID_MUTE, byteArrayOf(if (left) 1 else 0, if (right) 1 else 0))
 
     /** Touch on or off. Re-sends the gesture bits last read so turning it back on restores them. */
     fun touchCommand(on: Boolean, s: State): ByteArray {
@@ -177,7 +180,7 @@ object BudsProtocol {
                 s.revision = u(p, 0)
                 s.battL = battery(u(p, 2)); s.battR = battery(u(p, 3))
                 s.placeL = place(u(p, 6) shr 4); s.placeR = place(u(p, 6) and 15)
-                s.battCase = battery(u(p, 7))
+                battery(u(p, 7)).let { if (it >= 0) s.battCase = it } // a closed case reports 0: keep the last level
                 s.eq = EQ_PRESETS.getOrNull(u(p, 9)) ?: if (u(p, 9) == 6) "custom" else "unknown"
                 val t = u(p, 10)
                 s.touchOn = t and 0x80 != 0
@@ -190,7 +193,7 @@ object BudsProtocol {
             ID_STATUS -> if (p.size > 6) {
                 s.battL = battery(u(p, 1)); s.battR = battery(u(p, 2))
                 s.placeL = place(u(p, 5) shr 4); s.placeR = place(u(p, 5) and 15)
-                s.battCase = battery(u(p, 6))
+                battery(u(p, 6)).let { if (it >= 0) s.battCase = it }
                 if (p.size > 7) {
                     val c = u(p, 7)
                     s.chargeL = c and 0x10 != 0; s.chargeR = c and 0x04 != 0; s.chargeCase = c and 0x01 != 0
@@ -220,17 +223,12 @@ object BudsProtocol {
     private fun snapshot(s: State) = listOf(s.battL, s.battR, s.battCase, s.placeL, s.placeR, s.chargeL, s.chargeR, s.chargeCase,
         s.noise, s.eq, s.spatial, s.touchOn, s.seamless, s.muteL, s.muteR, s.findEnded)
 
-    // ---- find my earbuds safety, same rules as the project: never ring a bud that may be in an ear ----
-    private val OUT_OF_EAR = setOf("idle", "case", "disconnected")
+    private val OUT_OF_EAR = setOf("idle", "case")
 
-    /** Per side: true when that bud may be in an ear and so must not ring. */
-    fun findMustMute(s: State) = Pair(s.placeL !in OUT_OF_EAR, s.placeR !in OUT_OF_EAR)
-
-    /** Reason a search may not start, or null. */
-    fun findRefusal(s: State): String? {
-        val (l, r) = findMustMute(s)
-        if (l && r) return if (s.placeL == "wearing" && s.placeR == "wearing") "Both Buds are in your ears" else "Buds position unknown, take them out first"
-        if (!(!l && s.placeL != "disconnected") && !(!r && s.placeR != "disconnected")) return "Neither bud can ring"
-        return null
+    fun findRefusal(s: State): String? = when {
+        s.wearing != 0 -> "Take both Buds out of your ears"
+        s.placeL !in OUT_OF_EAR || s.placeR !in OUT_OF_EAR -> "Couldn’t confirm both Buds are out of your ears"
+        s.placeL != "idle" && s.placeR != "idle" -> "Take at least one bud out of the case"
+        else -> null
     }
 }

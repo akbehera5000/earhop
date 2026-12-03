@@ -48,74 +48,143 @@ enum FileStream {
     }
 }
 
+enum FileDestination { case save(URL), discard }
+
 extension ClipTcp {
-    /// Sends one file as a stream; `done` reports whether all of it was handed to the network.
-    func sendFile(_ url: URL, header: Data, id: String, secret: String, to host: String, done: @escaping (Bool) -> Void) {
-        guard let fh = try? FileHandle(forReadingFrom: url) else { done(false); return }
+    func sendFile(_ url: URL, header: Data, id: String, secret: String, to host: String,
+                  progress: @escaping (Int64) -> Void, done: @escaping (Bool) -> Void) -> () -> Void {
         let c = NWConnection(host: NWEndpoint.Host(host), port: NWEndpoint.Port(rawValue: port)!, using: .tcp)
         let q = DispatchQueue(label: "earhop.file.send")
-        var finished = false
-        func finish(_ ok: Bool) { if finished { return }; finished = true; try? fh.close(); c.cancel(); done(ok) }
-        c.stateUpdateHandler = { st in if case .failed = st { finish(false) } }
-        c.start(queue: q)
-        var index: UInt32 = 0
-        func next() {
-            let data = (try? fh.read(upToCount: FileStream.chunk)) ?? nil
-            guard let data, !data.isEmpty else {
-                c.send(content: FileStream.be32(0), completion: .contentProcessed { err in finish(err == nil) })
-                return
+        q.async {
+            guard let fh = try? FileHandle(forReadingFrom: url) else { done(false); return }
+            var finished = false
+            var connected = false
+            var lastWrite = DispatchTime.now()
+            var lastProgress = DispatchTime.now()
+            var bytes: Int64 = 0
+            var index: UInt32 = 0
+            func finish(_ ok: Bool) {
+                guard !finished else { return }
+                finished = true
+                c.stateUpdateHandler = nil
+                try? fh.close()
+                c.cancel()
+                done(ok)
             }
-            guard let sealed = FileStream.seal(data, secret: secret, id: id, index: index) else { finish(false); return }
-            index += 1
-            c.send(content: FileStream.be32(sealed.count) + sealed, completion: .contentProcessed { err in
-                if err != nil { finish(false) } else { next() }
-            })
+            func watchWrite() {
+                q.asyncAfter(deadline: lastWrite + 30) {
+                    guard !finished else { return }
+                    if DispatchTime.now() >= lastWrite + 30 { finish(false) } else { watchWrite() }
+                }
+            }
+            func next() {
+                guard !finished else { return }
+                do {
+                    guard let data = try fh.read(upToCount: FileStream.chunk), !data.isEmpty else {
+                        c.send(content: FileStream.be32(0), completion: .contentProcessed { finish($0 == nil) })
+                        return
+                    }
+                    guard let sealed = FileStream.seal(data, secret: secret, id: id, index: index) else { finish(false); return }
+                    index &+= 1
+                    c.send(content: FileStream.be32(sealed.count) + sealed, completion: .contentProcessed { error in
+                        guard !finished else { return }
+                        guard error == nil else { finish(false); return }
+                        lastWrite = .now()
+                        bytes += Int64(data.count)
+                        if lastWrite >= lastProgress + .milliseconds(500) {
+                            lastProgress = lastWrite
+                            progress(bytes)
+                        }
+                        next()
+                    })
+                } catch { finish(false) }
+            }
+            c.stateUpdateHandler = { state in
+                switch state {
+                case .ready where !connected:
+                    connected = true
+                    lastWrite = .now()
+                    watchWrite()
+                    c.send(content: FileStream.magic + FileStream.be32(header.count) + header, completion: .contentProcessed {
+                        if $0 == nil { lastWrite = .now(); next() } else { finish(false) }
+                    })
+                case .failed, .cancelled: finish(false)
+                default: break
+                }
+            }
+            c.start(queue: q)
+            q.asyncAfter(deadline: .now() + 5) { if !connected { finish(false) } }
         }
-        c.send(content: FileStream.magic + FileStream.be32(header.count) + header, completion: .contentProcessed { err in
-            if err != nil { finish(false) } else { next() }
-        })
+        return { q.async { c.cancel() } }
     }
 
-    /// Receives a file stream after its "EHF1" was read. `accept` checks the header and returns where to write (nil
-    /// refuses it); `done` gets the item and the written file, or nil when the stream broke off.
-    func serveFile(_ c: NWConnection, secret: String, accept: @escaping (ClipItem) -> URL?, done: @escaping (ClipItem, URL?) -> Void) {
-        final class Progress { var at = Date() }
-        let progress = Progress()
-        // Nothing for 30 s ends the transfer; a large file may take as long as it needs while data flows.
+    func serveFile(_ c: NWConnection, secret: String, accept: @escaping (ClipItem, String, Int64) -> FileDestination?,
+                   progress: @escaping (ClipItem, Int64) -> Void, done: @escaping (ClipItem, String, FileDestination, Bool) -> Void) {
+        var lastRead = DispatchTime.now()
+        var lastProgress = lastRead
         func watch() {
-            DispatchQueue.global().asyncAfter(deadline: .now() + 10) {
+            queue.asyncAfter(deadline: lastRead + 30) {
                 if c.state == .cancelled { return }
-                if Date().timeIntervalSince(progress.at) > 30 { c.cancel() } else { watch() }
+                if DispatchTime.now() >= lastRead + 30 { c.cancel() } else { watch() }
             }
         }
         watch()
         func exactly(_ n: Int, _ then: @escaping (Data?) -> Void) {
-            c.receive(minimumIncompleteLength: n, maximumLength: n) { d, _, _, err in
-                progress.at = Date()
-                then(err == nil && d?.count == n ? d : nil)
+            var buf = Data()
+            func read() {
+                c.receive(minimumIncompleteLength: 1, maximumLength: min(n - buf.count, 65536)) { data, _, eof, error in
+                    if let data, !data.isEmpty { buf.append(data); lastRead = .now() }
+                    if error == nil, buf.count == n { then(buf) }
+                    else if error != nil || eof { then(nil) }
+                    else { read() }
+                }
             }
+            read()
         }
         exactly(4) { lenData in
             guard let lenData else { c.cancel(); return }
             let hl = FileStream.int(lenData)
             guard hl > 0, hl < 65536 else { c.cancel(); return }
             exactly(hl) { h in
-                guard let h, let item = ClipCodec.decode(h, secret: secret), item.kind == "file", let dest = accept(item),
-                      FileManager.default.createFile(atPath: dest.path, contents: nil), let out = try? FileHandle(forWritingTo: dest) else {
-                    c.cancel(); return
+                guard let h, let item = ClipCodec.decode(h, secret: secret), ["file", "clip-file"].contains(item.kind),
+                      let meta = (try? JSONSerialization.jsonObject(with: item.data)) as? [String: Any] else { c.cancel(); return }
+                let name = FileStream.safeName(meta["name"] as? String ?? "file")
+                guard let size = (meta["size"] as? NSNumber)?.int64Value, size >= 0,
+                      let dest = accept(item, name, size) else { c.cancel(); return }
+                let out: FileHandle?
+                switch dest {
+                case .discard: out = nil
+                case .save(let url):
+                    guard FileManager.default.createFile(atPath: url.path, contents: nil),
+                          let handle = try? FileHandle(forWritingTo: url) else {
+                        c.cancel(); done(item, name, dest, false); return
+                    }
+                    out = handle
                 }
                 var index: UInt32 = 0
-                func fail() { try? out.close(); try? FileManager.default.removeItem(at: dest); c.cancel(); done(item, nil) }
+                var bytes: Int64 = 0
+                func finish(_ valid: Bool) {
+                    var saved = valid
+                    do { try out?.close() } catch { saved = false }
+                    c.cancel()
+                    done(item, name, dest, saved)
+                }
                 func record() {
                     exactly(4) { l in
-                        guard let l else { fail(); return }
+                        guard let l else { finish(false); return }
                         let n = FileStream.int(l)
-                        if n == 0 { try? out.close(); c.cancel(); done(item, dest); return }
-                        guard n <= FileStream.chunk + 64 else { fail(); return }
+                        if n == 0 { finish(bytes == size); return }
+                        guard n >= 28, n <= FileStream.chunk + 64 else { finish(false); return }
                         exactly(n) { r in
-                            guard let r, let plain = FileStream.open(r, secret: secret, id: item.id, index: index) else { fail(); return }
-                            index += 1
-                            out.write(plain)
+                            guard let r, let plain = FileStream.open(r, secret: secret, id: item.id, index: index) else { finish(false); return }
+                            index &+= 1
+                            bytes += Int64(plain.count)
+                            guard bytes <= size else { finish(false); return }
+                            do { try out?.write(contentsOf: plain) } catch { finish(false); return }
+                            if out != nil, lastRead >= lastProgress + .milliseconds(500) {
+                                lastProgress = lastRead
+                                progress(item, bytes)
+                            }
                             record()
                         }
                     }

@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Sockets;
+using System.Text.Json;
 
 namespace EarHop;
 
@@ -79,28 +80,46 @@ public sealed class ClipTcp : IDisposable
         int hl = FileCrypt.Int(l);
         if (hl <= 0 || hl >= 65536) return;
         var h = await Exactly(s, hl, idle);
-        if (h == null || ClipCodec.Decode(h, Secret) is not ClipItem item || item.Kind != "file" || AcceptFile?.Invoke(item) is not string dest) return;
-        bool ok = false;
+        if (h == null || ClipCodec.Decode(h, Secret) is not ClipItem item || item.Kind is not ("file" or "clip-file") ||
+            (item.Kind == "clip-file" && !Guid.TryParseExact(item.After, "D", out _)) ||
+            FileSize(item.Data) is not long expected || AcceptFile?.Invoke(item) is not string dest) return;
+        bool ok = false, created = false;
+        long bytes = 0;
+        var secret = Secret;
         try
         {
-            using (var output = File.Create(dest))
+            using (var output = new FileStream(dest, FileMode.CreateNew, FileAccess.Write, FileShare.None, 65536, true))
             {
+                created = true;
                 for (uint index = 0; ; index++)
                 {
                     var rl = await Exactly(s, 4, idle);
                     if (rl == null) break;
                     int n = FileCrypt.Int(rl);
-                    if (n == 0) { ok = true; break; }
-                    if (n > FileCrypt.Chunk + 64) break;
+                    if (n == 0) { ok = bytes == expected; break; }
+                    if (n < 0 || n > FileCrypt.Chunk + 64) break;
                     var r = await Exactly(s, n, idle);
-                    if (r == null || FileCrypt.Open(r, Secret, item.Id, index) is not byte[] plain) break;
+                    if (r == null || FileCrypt.Open(r, secret, item.Id, index) is not byte[] plain || plain.Length > expected - bytes) break;
                     await output.WriteAsync(plain);
+                    bytes += plain.Length;
                 }
             }
         }
         catch (Exception e) when (e is IOException or OperationCanceledException or UnauthorizedAccessException) { Log.Write($"file: {e.Message}"); }
-        if (!ok) { try { File.Delete(dest); } catch { } }
+        if (!ok && created) { try { File.Delete(dest); } catch { } }
         OnFile?.Invoke(item, ok ? dest : null);
+    }
+
+    private static long? FileSize(byte[] metadata)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(metadata);
+            return doc.RootElement.ValueKind == JsonValueKind.Object &&
+                doc.RootElement.TryGetProperty("size", out var size) && size.ValueKind == JsonValueKind.Number &&
+                size.TryGetInt64(out var value) && value >= 0 ? value : null;
+        }
+        catch (JsonException) { return null; }
     }
 
     public async Task<bool> Send(byte[] frame, IPAddress host)
@@ -118,29 +137,44 @@ public sealed class ClipTcp : IDisposable
         catch (Exception e) { Log.Write($"clip: Wi-Fi send to {host} failed: {e.Message}"); return false; }
     }
 
-    public async Task<bool> SendFile(string path, byte[] header, string id, IPAddress host)
+    public async Task<bool> SendFile(string path, byte[] header, string id, IPAddress host,
+        Action<long>? progress = null, CancellationToken cancellation = default)
     {
         try
         {
+            var secret = Secret;
             using var c = new TcpClient(host.AddressFamily);
-            using (var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10))) await c.ConnectAsync(host, Port, cts.Token);
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
+            timeout.CancelAfter(TimeSpan.FromSeconds(10));
+            await c.ConnectAsync(host, Port, timeout.Token);
             var s = c.GetStream();
-            await s.WriteAsync(FileCrypt.Magic.Concat(FileCrypt.Be32(header.Length)).Concat(header).ToArray());
+            async Task Write(byte[] data)
+            {
+                timeout.CancelAfter(TimeSpan.FromSeconds(30));
+                await s.WriteAsync(data, timeout.Token);
+            }
+
             using var f = File.OpenRead(path);
+            await Write(FileCrypt.Magic.Concat(FileCrypt.Be32(header.Length)).Concat(header).ToArray());
             var buf = new byte[FileCrypt.Chunk];
+            long bytes = 0;
             for (uint index = 0; ; index++)
             {
-                int n = 0, r;
-                while (n < buf.Length && (r = await f.ReadAsync(buf.AsMemory(n))) > 0) n += r;
+                timeout.CancelAfter(TimeSpan.FromSeconds(30));
+                int n = await f.ReadAtLeastAsync(buf, buf.Length, false, timeout.Token);
                 if (n == 0) break;
-                var sealedRec = FileCrypt.Seal(buf[..n], Secret, id, index);
-                await s.WriteAsync(FileCrypt.Be32(sealedRec.Length).Concat(sealedRec).ToArray());
+                var sealedRec = FileCrypt.Seal(buf[..n], secret, id, index);
+                await Write(FileCrypt.Be32(sealedRec.Length).Concat(sealedRec).ToArray());
+                progress?.Invoke(bytes += n);
             }
-            await s.WriteAsync(FileCrypt.Be32(0));
-            await s.FlushAsync();
+            await Write(FileCrypt.Be32(0));
             return true;
         }
-        catch (Exception e) { Log.Write($"file: send to {host} failed: {e.Message}"); return false; }
+        catch (Exception e) when (e is IOException or SocketException or UnauthorizedAccessException or OperationCanceledException)
+        {
+            if (!cancellation.IsCancellationRequested) Log.Write($"file: Wi-Fi stream failed: {e.GetType().Name}");
+            return false;
+        }
     }
 
     public void Dispose() { Listening = false; listener?.Stop(); }

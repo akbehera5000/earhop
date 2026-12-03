@@ -10,9 +10,9 @@ Your **AirPods Pro 2** or **Galaxy Buds2 Pro** jump to whichever device starts p
 Copy on your phone, paste on your PC. Send a photo from your Mac to your Android in a tap.
 **Free, open source, no cloud, no account.**
 
-[![Download for Mac](https://img.shields.io/badge/Download-Mac-9466FF?style=for-the-badge&logo=apple&logoColor=white)](https://github.com/akbehera5000/earhop/releases/latest/download/EarHop-Mac-1.4.1.dmg)
-[![Download for Windows](https://img.shields.io/badge/Download-Windows-4D9EFF?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/akbehera5000/earhop/releases/latest/download/EarHop-Windows-Setup-1.4.5.exe)
-[![Download for Android](https://img.shields.io/badge/Download-Android-30D158?style=for-the-badge&logo=android&logoColor=white)](https://github.com/akbehera5000/earhop/releases/latest/download/EarHop-Android-1.4.1.apk)
+[![Download for Mac](https://img.shields.io/badge/Download-Mac-9466FF?style=for-the-badge&logo=apple&logoColor=white)](https://github.com/akbehera5000/earhop/releases/latest/download/EarHop-Mac-1.4.2.dmg)
+[![Download for Windows](https://img.shields.io/badge/Download-Windows-4D9EFF?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/akbehera5000/earhop/releases/latest/download/EarHop-Setup-1.4.6.exe)
+[![Download for Android](https://img.shields.io/badge/Download-Android-30D158?style=for-the-badge&logo=android&logoColor=white)](https://github.com/akbehera5000/earhop/releases/latest/download/EarHop-Android-1.4.3.apk)
 
 [![Latest release](https://img.shields.io/github/v/release/akbehera5000/earhop?label=latest&color=9466FF)](https://github.com/akbehera5000/earhop/releases/latest)
 ![Platforms](https://img.shields.io/badge/macOS%20%7C%20Windows%20%7C%20Android-supported-4D9EFF)
@@ -110,6 +110,7 @@ troubleshooting.
 
 ## How switching works
 
+* **Shared earbuds selection.** Choose AirPods, Galaxy Buds, or Automatic in EarHop on any linked device. Your choice follows to the other devices when they reconnect. Pair each set of earbuds in each device’s Bluetooth settings first.
 * **Newest playback wins.** When a device starts playing, it takes the earbuds. Device priority only breaks a near tie (both started within 2.5 s).
 * **The old owner pauses, then lets go.** EarHop sends one explicit Pause, never a second toggle, so music never restarts on the speakers.
 * **No grabbing back.** A device that let go or lost the earbuds waits until its own audio has really stopped before it can take them again.
@@ -181,7 +182,13 @@ All tests at once: `bash tests/run.sh`.
 
 ## Windows
 
-**EarHop-Windows-Setup-1.4.5.exe** from the [latest release](https://github.com/akbehera5000/earhop/releases/latest)
+On Windows 1.4.6, open **Transfers** to send files, track progress or resend a failed transfer. Files sent through
+Transfers are saved in your received-files folder. Files you copy through File Explorer go to the receiving device's
+clipboard when **Include copied files** is enabled. In **Earbuds → Playback**, enable **One player at a time** to
+pause the prior app when you start or resume another app that exposes Windows media controls.
+
+
+**EarHop-Setup-1.4.6.exe** from the [latest release](https://github.com/akbehera5000/earhop/releases/latest)
 installs EarHop for your Windows account (no administrator rights, no .NET needed) in
 `%LOCALAPPDATA%\Programs\EarHop`, with a Start menu entry, an entry in Settings, Apps, Installed apps (Uninstall) and
 start at sign-in. Running a newer setup updates it and keeps your settings.
@@ -249,7 +256,7 @@ notification button or Share. Passwords marked as secret by a password manager a
 * **Battery:** the device with the earbuds tells the others the levels, so every device shows them (and the Mac menu
   bar). Low battery alerts at 20 % and 10 % for each bud and the case, on every device (can be switched off).
 * **Same volume:** when the earbuds move, the new device takes the volume the previous one used.
-* **Galaxy Buds per device:** noise control and equalizer chosen on a device are applied whenever the Buds connect to it.
+* **Galaxy Buds:** the Buds keep their current noise mode during handoff. The equalizer can be saved separately on each device.
 * **Sleep timer:** pause and let go of the earbuds after 15 to 90 minutes (Mac popover, Android Home).
 * **Shared settings:** switching, clipboard, battery, speaker and sleep timer settings changed on one device change on all.
 

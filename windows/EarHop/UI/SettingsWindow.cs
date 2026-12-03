@@ -51,6 +51,7 @@ sealed class SettingsWindow : Window
         ("Devices", "", WpfColor.FromRgb(0x4D, 0x9E, 0xFF), WpfColor.FromRgb(0x2E, 0x6E, 0xE0)),
         ("Earbuds", "", WpfColor.FromRgb(0xA8, 0x85, 0xFF), WpfColor.FromRgb(0x7A, 0x52, 0xE8)),
         ("Switching", "", WpfColor.FromRgb(0xFF, 0xA6, 0x4D), WpfColor.FromRgb(0xE8, 0x7A, 0x1F)),
+        ("Transfers", "\uE8B5", WpfColor.FromRgb(0x55, 0x7D, 0xA8), WpfColor.FromRgb(0x42, 0x61, 0x80)),
         ("Clipboard", "", WpfColor.FromRgb(0x3C, 0xC8, 0xC0), WpfColor.FromRgb(0x1C, 0x9A, 0x94)),
         ("Pairing", "", WpfColor.FromRgb(0x4C, 0xD0, 0x7D), WpfColor.FromRgb(0x24, 0xA0, 0x55)),
         ("Connection", "", WpfColor.FromRgb(0x7C, 0x83, 0xFF), WpfColor.FromRgb(0x55, 0x5C, 0xE0)),
@@ -100,11 +101,12 @@ sealed class SettingsWindow : Window
             labels.Add(label);
             row.Children.Add(label);
             var r = new WpfRadio { Style = Kit.S("Nav"), GroupName = "nav", Content = row, Tag = p.Name, ToolTip = p.Name };
+            System.Windows.Automation.AutomationProperties.SetName(r, p.Name);
             r.Checked += (_, _) => { Show((string)r.Tag); glyph.SetResourceReference(TextBlock.ForegroundProperty, "AccentText"); };
             r.Unchecked += (_, _) => glyph.SetResourceReference(TextBlock.ForegroundProperty, "Text1");
             nav.Children.Add(r);
         }
-        pane.Children.Add(nav);
+        pane.Children.Add(new ScrollViewer { Content = nav, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled, Focusable = false });
         grid.Children.Add(pane);
 
         // Content.
@@ -134,7 +136,7 @@ sealed class SettingsWindow : Window
     /// margins shrink, so the setting cards keep their room.</summary>
     private void Adapt()
     {
-        bool c = ActualWidth < 880;
+        bool c = ActualWidth < 760;
         if (c == compact) return;
         compact = c;
         paneColumn.Width = new GridLength(c ? 64 : 280);
@@ -179,12 +181,14 @@ sealed class SettingsWindow : Window
             case "Earbuds": Earbuds(); break;
             case "Switching": Switching(); break;
             case "Clipboard": Clipboard(); break;
+            case "Transfers": Transfers(); break;
             case "Pairing": Pairing(); break;
             case "Connection": Connection(); break;
             case "History": History(); break;
             default: LogPage(); break;
         }
         scroller.ScrollToTop();
+        if (!SystemParameters.ClientAreaAnimation) return;
         page.Opacity = 0;
         var t = new TranslateTransform(0, 16);
         page.RenderTransform = t;
@@ -211,17 +215,10 @@ sealed class SettingsWindow : Window
         var cfg = app.Cfg;
         Add(Kit.Row("", "Start EarHop when I sign in", "EarHop runs in the notification area and starts quietly.",
             Kit.Toggle(cfg.StartAtLogin, v => app.Update(c => c.StartAtLogin = v))));
-        Add(Kit.Row("", "Appearance", "EarHop follows the light or dark mode set in Windows Settings, Personalization, Colors.",
-            Kit.Button("Open Colors", () => Open("ms-settings:colors"))));
-        var folder = Kit.Text(app.Clip.DownloadDir, 12, "Text2");
-        folder.MaxWidth = 320;
-        var folderRow = new StackPanel { Orientation = WpfOrientation.Horizontal };
-        folderRow.Children.Add(Kit.Button("Change", () =>
-        {
-            using var d = new FolderBrowserDialog { Description = "Where EarHop saves received files", UseDescriptionForTitle = true, SelectedPath = app.Clip.DownloadDir };
-            if (d.ShowDialog() == System.Windows.Forms.DialogResult.OK) { app.Update(c => c.DownloadFolder = d.SelectedPath); folder.Text = d.SelectedPath; }
-        }));
-        Add(Kit.Row("", "Received files", app.Clip.DownloadDir, folderRow));
+        string[] themes = ["system", "light", "dark"];
+        Add(Kit.Row("\uE790", "Appearance", "Follow Windows or choose a theme for EarHop.",
+            Kit.Segmented(["System", "Light", "Dark"], Math.Max(0, Array.IndexOf(themes, cfg.Theme)),
+                i => app.Update(c => c.Theme = themes[i]))));
         Head("About");
         Add(Kit.Row("", $"EarHop {TrayApp.Version}", "Your earbuds follow whichever device starts playing. Clipboard, files and links travel between your devices. Local network and Bluetooth only, no cloud and no account.", null));
         Add(Kit.Row("", "Send to menu", "Right click a file in File Explorer, Send to, EarHop, to send it to a device.", null));
@@ -286,13 +283,13 @@ sealed class SettingsWindow : Window
         hero.Margin = new Thickness(0, 0, 0, 4);
         Add(hero);
         art.Show(cfg.IsBuds, app.Owner);
-        int Idx() => app.Cfg.EarbudsMode == "auto" ? 0 : app.Cfg.IsBuds ? 1 : 2;
+        int Idx() => app.Cfg.EarbudsChoice switch { "auto" => 0, "buds" => 1, _ => 2 };
         var seg = Kit.Segmented(new[] { "Automatic", "Galaxy Buds2 Pro", "AirPods Pro" }, Idx(), i =>
         {
-            if (i == 0) app.SetEarbudsMode("auto"); else app.SetEarbuds(i == 1 ? "buds" : "airpods");
+            app.SetEarbuds(i == 0 ? "auto" : i == 1 ? "buds" : "airpods");
             Rebuild();
         });
-        Add(Kit.Row("\uE7F6", "Earbuds", "Automatic follows the pair connected to this PC, or the pair your other device reports.", seg));
+        Add(Kit.Row("\uE7F6", "Earbuds", "Your choice syncs across linked devices. Automatic follows the pair in use.", seg));
         Head("This pair on this PC");
         var nameBox = Kit.Input(cfg.EarbudsName, 200);
         nameBox.LostFocus += (_, _) =>
@@ -308,7 +305,12 @@ sealed class SettingsWindow : Window
         Add(Kit.Row("\uE702", "Paired with this PC", "Pair them once in Windows Bluetooth settings. EarHop then connects and releases them by itself.", known));
         Add(Kit.Row("\uE7F6", "Connected here", null, conn));
         if (cfg.IsBuds) Add(Kit.Row("\uE9E9", "Buds controls channel", "Battery, which bud is in an ear, noise control and equalizer, while the Buds are connected here.", chan));
-        else Add(Kit.Row("\uE9E9", "Ear detection", "Read from the AirPods' own Bluetooth signal, like on the Mac. Needs Bluetooth on and the AirPods nearby.", chan));
+        else
+        {
+            Add(Kit.Row("\uE9E9", "Ear detection", "Read from nearby AirPods Bluetooth beacons when the hardware supplies them.", chan));
+            Add(Kit.Row("\uE707", "Find AirPods", "Locate your AirPods through your Apple account.",
+                Kit.Button("Open Find My", () => Open("https://www.icloud.com/find"))));
+        }
         var bt = Kit.Button("Bluetooth settings", () => Open("ms-settings:bluetooth"));
         bt.HorizontalAlignment = WpfHA.Left;
         bt.Margin = new Thickness(0, 8, 0, 0);
@@ -331,6 +333,9 @@ sealed class SettingsWindow : Window
             controlsPanel.Children.Add(Kit.Row("\uE815", "Touch controls", "Tap and hold on the earbuds.", touch));
             Add(controlsPanel);
         }
+        Head("Playback");
+        Add(Kit.Row("\uE768", "One player at a time", "Starting or resuming a player pauses the previous app when both expose Windows media controls.",
+            Kit.Toggle(cfg.OnePlayerAtATime, v => app.Update(c => c.OnePlayerAtATime = v))));
         Head("When an earbud comes out");
         Add(Kit.Row("\uE769", "Pause when an earbud comes out", "Galaxy Buds: from the Buds' controls channel while they are connected here. AirPods: from their Bluetooth signal. Play resumes when it goes back in within the time below.",
             Kit.Toggle(cfg.PauseWhenOneOut, v => app.Update(c => c.PauseWhenOneOut = v))));
@@ -339,6 +344,8 @@ sealed class SettingsWindow : Window
         Add(Kit.Row("\uE768", "Resume when it goes back in within", null, resume));
         live = () =>
         {
+            if (app.Cfg.IsBuds != cfg.IsBuds) { Rebuild(); return; }
+            Kit.SetSegment(seg, Idx());
             bool k = app.EarbudsKnown, c = app.Owner;
             known.Content = StatusText(k ? "Paired" : "Not paired", k);
             conn.Content = StatusText(c ? "Connected" : "Not connected", c);
@@ -422,18 +429,17 @@ sealed class SettingsWindow : Window
         Head("Behaviour");
         Add(Kit.Row("", "Send copies automatically", "Everything you copy goes to the other devices. Off: only Send now.",
             Kit.Toggle(cfg.ClipAuto, v => app.Update(c => c.ClipAuto = v))));
-        Add(Kit.Row("", "Receive clips and files", "Copies from the other devices land on this PC's clipboard; files go to the Received files folder.",
+        Add(Kit.Row("", "Receive clips and files", "Copies go to the clipboard. Files shared through Transfers go to your received files folder.",
             Kit.Toggle(cfg.ClipReceive, v => app.Update(c => c.ClipReceive = v))));
         Add(Kit.Row("", "Include images", null, Kit.Toggle(cfg.ClipImages, v => app.Update(c => c.ClipImages = v))));
+        Add(Kit.Row("\uE8B7", "Include copied files", "Copy files in File Explorer to make them available to paste on your paired devices over Wi-Fi.", Kit.Toggle(cfg.ClipFiles, v => app.Update(c => c.ClipFiles = v))));
+        Add(Kit.Row("\uE72E", "Sync sensitive copies", "Allows items marked private by the copying app to sync to paired devices.", Kit.Toggle(cfg.ClipSensitive, v => app.Update(c => c.ClipSensitive = v))));
         Add(Kit.Row("", "Notify me when a clip arrives", null, Kit.Toggle(cfg.ClipNotify, v => app.Update(c => c.ClipNotify = v))));
         Add(Kit.Row("", "Skip password-like text", "Text that looks like a password stays on this PC.",
             Kit.Toggle(cfg.ClipSkipPasswords, v => app.Update(c => c.ClipSkipPasswords = v))));
         Head("Send");
         var send = new StackPanel { Orientation = WpfOrientation.Horizontal };
         send.Children.Add(Kit.Button("Send clipboard now", () => app.Clip.SendNow(), accent: true));
-        var files = Kit.Button("Send files", () => app.ChooseFiles());
-        files.Margin = new Thickness(8, 0, 0, 0);
-        send.Children.Add(files);
         var reach = Kit.Text("", 12, "Text2");
         Add(Kit.Row("", "Send", null, send));
         Add(reach);
@@ -445,6 +451,102 @@ sealed class SettingsWindow : Window
             reach.Text = w.Count + b.Count == 0 ? "No other device is in reach right now, over Wi-Fi or Bluetooth LE."
                        : $"Bluetooth LE: {(b.Count == 0 ? "none" : string.Join(", ", b.Select(DeviceNames.Pretty)))}. Wi-Fi: {(w.Count == 0 ? "none" : string.Join(", ", w.Select(DeviceNames.Pretty)))}."
                          + (app.Clip.Ble.ServiceUp ? "" : " This PC's Bluetooth clipboard service is not up.") + (app.LastClipEvent is string e ? $" Last: {e}" : "");
+        };
+        live();
+    }
+
+    private void Transfers()
+    {
+        var choose = Kit.Button("Choose files", () => app.ChooseFiles(), accent: true);
+        Add(Kit.Row("\uE8B5", "Send files", "Share with a paired device over Wi-Fi.", choose));
+        Add(Kit.Row("\uE8B7", "Received files", app.Clip.DownloadDir,
+            Kit.Button("Change folder", () =>
+            {
+                using var dialog = new FolderBrowserDialog { Description = "Where EarHop saves received files",
+                    UseDescriptionForTitle = true, SelectedPath = app.Clip.DownloadDir };
+                if (dialog.ShowDialog() != System.Windows.Forms.DialogResult.OK) return;
+                app.Update(c => c.DownloadFolder = dialog.SelectedPath);
+                Rebuild();
+            })));
+        var active = new StackPanel();
+        var history = new StackPanel();
+        string? key = null;
+        Head("In progress");
+        Add(active);
+        Head("History");
+        var clear = Kit.Button("Clear history", () => app.Clip.ClearFileHistory());
+        clear.HorizontalAlignment = WpfHA.Left;
+        clear.Margin = new Thickness(0, 0, 0, 8);
+        Add(clear);
+        Add(history);
+
+        live = () =>
+        {
+            var rows = app.Clip.Transfers.ToArray();
+            bool reachable = app.Clip.WifiDevices().Count > 0;
+            choose.IsEnabled = reachable;
+            var next = string.Join("|", rows.Select(r => (r.Id, r.State)));
+            if (key != next)
+            {
+                key = next;
+                active.Children.Clear();
+                history.Children.Clear();
+                clear.IsEnabled = rows.Any(t => !t.Active);
+                foreach (var row in rows.Where(r => r.Active).Concat(rows.Where(r => !r.Active).Reverse()))
+                {
+                    var panel = row.Active ? active : history;
+                    var action = row.Active ? Kit.Button("Cancel", () => app.Clip.CancelFile(row))
+                        : row.CanResend ? Kit.Button("Resend", () => app.Clip.ResendFile(row))
+                        : row.State == ClipSync.FileState.Received ? Kit.Button("Show file", () =>
+                        {
+                            if (File.Exists(row.Path)) Process.Start(new ProcessStartInfo("explorer.exe", $"/select,\"{row.Path}\"") { UseShellExecute = true });
+                        }) : null;
+                    var status = Kit.Text("", 12, "Text2", wrap: true);
+                    var progress = new System.Windows.Controls.ProgressBar { Height = 4, Maximum = 100,
+                        Margin = new Thickness(0, 8, 0, 0),
+                        Visibility = row.Active ? Visibility.Visible : Visibility.Collapsed };
+                    progress.SetResourceReference(System.Windows.Controls.ProgressBar.ForegroundProperty, "Accent");
+                    System.Windows.Automation.AutomationProperties.SetName(progress, $"Progress for {row.Name}");
+                    var body = new StackPanel();
+                    var titleRow = new DockPanel { Margin = new Thickness(0, 0, 0, 4) };
+                    if (action != null)
+                    {
+                        action.Margin = new Thickness(12, 0, 0, 0);
+                        DockPanel.SetDock(action, Dock.Right);
+                        titleRow.Children.Add(action);
+                    }
+                    var fileName = Kit.Text(row.Name, 14, "Text1", FontWeights.SemiBold, wrap: true);
+                    fileName.VerticalAlignment = WpfVA.Center;
+                    titleRow.Children.Add(fileName);
+                    body.Children.Add(titleRow);
+                    body.Children.Add(status);
+                    body.Children.Add(progress);
+                    var card = Kit.Card(body, new Thickness(14, 10, 14, 10));
+                    card.Margin = new Thickness(0, 0, 0, 8);
+                    card.Tag = (row, status, progress);
+                    panel.Children.Add(card);
+                }
+                if (history.Children.Count == 0) history.Children.Add(Kit.Text("No transfer history yet.", 14, "Text2"));
+            }
+            if (!rows.Any(t => t.Active))
+            {
+                active.Children.Clear();
+                active.Children.Add(Kit.Text(reachable ? "No active transfers." : "No paired device is reachable over Wi-Fi.", 14, "Text2", wrap: true));
+            }
+            foreach (var card in active.Children.OfType<Border>().Concat(history.Children.OfType<Border>()))
+            {
+                if (card.Tag is not ValueTuple<ClipSync.Transfer, TextBlock, System.Windows.Controls.ProgressBar> entry) continue;
+                var (row, label, progress) = entry;
+                double percent = row.Size <= 0 ? 0 : Math.Min(100, 100d * row.Bytes / row.Size);
+                string state = row.State switch
+                {
+                    ClipSync.FileState.Sending => $"Sending · {percent:0}%",
+                    ClipSync.FileState.Confirming => "Waiting for confirmation",
+                    _ => row.State.ToString()
+                };
+                label.Text = $"{state} · {DeviceNames.Pretty(row.Peer)}";
+                progress.Value = row.State == ClipSync.FileState.Confirming ? 100 : percent;
+            }
         };
         live();
     }

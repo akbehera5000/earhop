@@ -10,7 +10,7 @@ import javax.crypto.spec.SecretKeySpec
  * One item travelling between devices. kind "text" and "image" are clips; "ack" (delivery receipt, data = clip id),
  * "diag-req" and "diag" (diagnostics) are control messages. [to] is the one device it is for, or "" for all.
  */
-data class ClipItem(val id: String, val dev: String, val kind: String, val mime: String, val ts: Long, val data: ByteArray, val to: String = "")
+data class ClipItem(val id: String, val dev: String, val kind: String, val mime: String, val ts: Long, val data: ByteArray, val to: String = "", val after: String = "")
 
 /**
  * The encrypted clipboard frame, identical to ClipCodec in Clipboard.swift on the Mac:
@@ -38,7 +38,8 @@ object ClipCodec {
 
     fun encode(item: ClipItem, secret: String, nonce: ByteArray? = null): ByteArray? = try {
         val header = "{\"dev\":\"${esc(item.dev)}\",\"id\":\"${esc(item.id)}\",\"kind\":\"${esc(item.kind)}\"," +
-            "\"mime\":\"${esc(item.mime)}\"," + (if (item.to.isNotEmpty()) "\"to\":\"${esc(item.to)}\"," else "") + "\"ts\":${item.ts},\"v\":1}"
+            "\"mime\":\"${esc(item.mime)}\"," + (if (item.to.isNotEmpty()) "\"to\":\"${esc(item.to)}\"," else "") +
+            (if (item.after.isNotEmpty()) "\"after\":\"${esc(item.after)}\"," else "") + "\"ts\":${item.ts},\"v\":1}"
         val h = header.toByteArray()
         val plain = byteArrayOf((h.size shr 8).toByte(), (h.size and 0xFF).toByte()) + h + item.data
         val n = nonce ?: ByteArray(12).also { java.security.SecureRandom().nextBytes(it) }
@@ -57,7 +58,7 @@ object ClipCodec {
             val p = c.doFinal(frame, 16, frame.size - 16)
             val hl = ((p[0].toInt() and 0xFF) shl 8) or (p[1].toInt() and 0xFF)
             val o = parseFlat(String(p, 2, hl, Charsets.UTF_8))
-            ClipItem(o["id"]!!, o["dev"]!!, o["kind"]!!, o["mime"]!!, o["ts"]!!.toLong(), p.copyOfRange(2 + hl, p.size), o["to"] ?: "")
+            ClipItem(o["id"]!!, o["dev"]!!, o["kind"]!!, o["mime"]!!, o["ts"]!!.toLong(), p.copyOfRange(2 + hl, p.size), o["to"] ?: "", o["after"] ?: "")
         }
     } catch (e: Exception) { null }
 
@@ -104,6 +105,7 @@ object ClipCodec {
  * Each chunk: tag (4 bytes) | index (2) | count (2) | payload.
  */
 object ClipChunks {
+    const val MAX_FRAME = 1024 * 1024 + 1024
     fun split(frame: ByteArray, payload: Int, tag: Int): List<ByteArray> {
         val size = maxOf(1, payload)
         val count = (frame.size + size - 1) / size
@@ -116,19 +118,22 @@ object ClipChunks {
     }
 
     class Assembler {
-        private class Entry(val count: Int, val got: HashMap<Int, ByteArray>, var at: Long)
+        private class Entry(val count: Int, val got: HashMap<Int, ByteArray>, var at: Long, var bytes: Int = 0)
         private val parts = HashMap<String, Entry>()
 
         /** Adds one chunk from a sender; returns the whole frame once every chunk has arrived. */
         @Synchronized
         fun add(chunk: ByteArray, from: String, now: Long = System.currentTimeMillis()): ByteArray? {
             parts.entries.removeIf { now - it.value.at > 30_000 }
-            if (chunk.size < 8) return null
+            if (chunk.size <= 8) return null
             val tag = "$from/${chunk[0]}.${chunk[1]}.${chunk[2]}.${chunk[3]}"
             val index = ((chunk[4].toInt() and 0xFF) shl 8) or (chunk[5].toInt() and 0xFF)
             val count = ((chunk[6].toInt() and 0xFF) shl 8) or (chunk[7].toInt() and 0xFF)
             if (count <= 0 || index >= count) return null
+            if (tag !in parts && parts.size >= 8) return null
             val e = parts.getOrPut(tag) { Entry(count, HashMap(), now) }
+            e.bytes += chunk.size - 8 - (e.got[index]?.size ?: 0)
+            if (e.count != count || e.bytes > MAX_FRAME) { parts.remove(tag); return null }
             e.got[index] = chunk.copyOfRange(8, chunk.size)
             e.at = now
             if (e.got.size < e.count) return null
@@ -203,26 +208,49 @@ class AddressBook<A : Any> {
  * delivered. Pure, unit tested.
  */
 class Receipts {
-    class Entry(val targets: Set<String>, val sentAt: Long) { val delivered = HashSet<String>(); var retries = 0 }
+    class Entry(var targets: Set<String>, val sentAt: Long, val lifetime: Long) { val delivered = HashSet<String>(); val stale = HashSet<String>(); var retries = 0 }
     private val entries = java.util.concurrent.ConcurrentHashMap<String, Entry>()
     companion object { val RETRY_AFTER = longArrayOf(5_000, 15_000); const val GIVE_UP = 60_000L }
 
-    fun track(id: String, targets: Set<String>, now: Long) {
+    fun track(id: String, targets: Set<String>, now: Long, lifetime: Long = GIVE_UP) {
         entries.entries.removeIf { now - it.value.sentAt > 600_000 }
-        entries[id] = Entry(targets, now)
+        entries[id] = Entry(targets, now, lifetime)
+    }
+
+    @Synchronized fun expect(id: String, peers: Set<String>) {
+        entries[id]?.let { it.targets = it.targets + peers }
     }
 
     /** Records a receipt; true when it was new. */
     @Synchronized fun ack(id: String, dev: String): Boolean {
         val e = entries[id] ?: return false
         if (dev !in e.targets || dev in e.delivered) return false
+        e.stale.remove(dev)
         e.delivered += dev
         return true
     }
 
+    @Synchronized fun stale(id: String, dev: String) {
+        entries[id]?.let { if (dev in it.targets && dev !in it.delivered) it.stale.add(dev) }
+    }
+
+    @Synchronized fun keyboardStatus(id: String, now: Long, pretty: (String) -> String): String {
+        val e = entries[id] ?: return ""
+        val pending = (e.targets - e.delivered - e.stale).sorted()
+        val parts = listOfNotNull(
+            e.delivered.sorted().takeIf { it.isNotEmpty() }?.let { "Sent to " + it.joinToString(", ", transform = pretty) },
+            e.stale.sorted().takeIf { it.isNotEmpty() }?.let { "Newer clipboard on " + it.joinToString(", ", transform = pretty) },
+            if (now - e.sentAt >= e.lifetime && (pending.isNotEmpty() || e.targets.isEmpty())) "Couldn’t send"
+            else if (pending.isNotEmpty()) "Waiting for " + pending.joinToString(", ", transform = pretty)
+            else if (e.targets.isEmpty()) "Waiting for a device"
+            else null
+        )
+        return parts.joinToString(" · ")
+    }
+
     /** Clips to send again now, and to whom. */
     @Synchronized fun due(now: Long): List<Pair<String, List<String>>> = entries.mapNotNull { (id, e) ->
-        val waiting = e.targets - e.delivered
+        val waiting = e.targets - e.delivered - e.stale
         if (waiting.isEmpty() || e.retries >= RETRY_AFTER.size || now - e.sentAt < RETRY_AFTER[e.retries]) null
         else { e.retries++; Pair(id, waiting.sorted()) }
     }
@@ -232,10 +260,11 @@ class Receipts {
     /** "Delivered to Mac ✓, Tablet ✓", plus who is still waited for or did not answer. */
     @Synchronized fun words(id: String, now: Long, pretty: (String) -> String): String {
         val e = entries[id] ?: return ""
-        val rest = (e.targets - e.delivered).sorted()
-        val over = now - e.sentAt >= GIVE_UP
+        val rest = (e.targets - e.delivered - e.stale).sorted()
+        val over = now - e.sentAt >= e.lifetime
         val parts = ArrayList<String>()
         if (e.delivered.isNotEmpty()) parts += "Delivered to " + e.delivered.sorted().joinToString(", ") { pretty(it) + " ✓" }
+        if (e.stale.isNotEmpty()) parts += "newer clipboard on " + e.stale.sorted().joinToString(", ", transform = pretty)
         if (rest.isNotEmpty()) parts += (if (over) "not delivered to " else "sending to ") + rest.joinToString(", ") { pretty(it) }
         if (parts.isEmpty()) return ""
         parts[0] = parts[0].replaceFirstChar { it.uppercase() }
@@ -251,8 +280,9 @@ class Receipts {
  */
 object ClipRoute {
     private val large = setOf("image", "diag")
+    fun isDeviceControl(kind: String) = kind == "airpods-case" || kind == "airpods-release" || kind == EarbudSelection.KIND
     fun plan(kind: String, size: Int, mode: String, wanted: Set<String>, ble: Set<String>, wifi: Set<String>, maxBle: Int): Pair<Set<String>, Set<String>> {
-        val fits = size <= maxBle
+        val fits = size <= maxBle || kind == "text" && size <= ClipChunks.MAX_FRAME
         val b = wanted intersect ble
         val w = wanted intersect wifi
         return when {
@@ -260,6 +290,7 @@ object ClipRoute {
             kind in large && mode == "ble" -> if (fits && b.isNotEmpty()) Pair(b, emptySet()) else Pair(emptySet(), w)
             kind in large -> Pair(if (fits) b - w else emptySet(), w)
             !fits -> Pair(emptySet(), w)
+            isDeviceControl(kind) && mode == "both" -> Pair(b, w)
             mode == "ble" -> Pair(b, if (b.isEmpty()) w else emptySet())
             else -> Pair(b, w - b)
         }
@@ -275,18 +306,24 @@ class BleHealth {
     private val until = HashMap<String, Long>()
     private val fails = HashMap<String, Int>()
     private val auth = HashSet<String>()
-    @Synchronized fun usable(dev: String, now: Long) = now >= (until[dev] ?: 0L)
+    private val failedAt = HashMap<String, Long>()
+    @Synchronized fun usable(dev: String, now: Long, offlineText: Boolean = false): Boolean {
+        if (offlineText && dev !in auth) failedAt[dev]?.let { return now - it >= 4_000 }
+        return now >= (until[dev] ?: 0L)
+    }
     @Synchronized fun needsPairing(dev: String) = dev in auth
     /** Records a result; returns a line for the log when the state of that device changed. */
     @Synchronized fun report(dev: String, ok: Boolean, pairing: Boolean, now: Long): String? {
         if (ok) {
-            val was = until.remove(dev) != null || (fails.remove(dev) ?: 0) >= 2 || auth.remove(dev)
+            val was = dev in until || (fails[dev] ?: 0) >= 2 || dev in auth
+            paired(dev)
             return if (was) "clip: Bluetooth to $dev works again" else null
         }
         if (pairing) {
             auth += dev; until[dev] = now + 6 * 3600_000L
             return "clip: Bluetooth to $dev needs pairing again (remove each from the other's Bluetooth list, then pair); no Bluetooth tries to it for 6 hours, Wi-Fi carries its clips"
         }
+        failedAt[dev] = now
         val n = (fails[dev] ?: 0) + 1
         fails[dev] = n
         if (n < 2) return null
@@ -295,10 +332,30 @@ class BleHealth {
         return "clip: Bluetooth to $dev failed $n times in a row; next try in ${wait / 60_000} min, Wi-Fi carries its clips"
     }
     /** Pairing finished (Android's bond state), so try again at once. */
-    @Synchronized fun paired(dev: String) { until.remove(dev); fails.remove(dev); auth.remove(dev) }
+    @Synchronized fun paired(dev: String) { until.remove(dev); fails.remove(dev); failedAt.remove(dev); auth.remove(dev) }
 }
 
 object ClipRules {
     /** Android clears the clipboard one hour after the last copy; a "copy" seen right then is that clear. Pure, tested. */
     fun isAutoClear(now: Long, lastChange: Long) = lastChange > 0 && now - lastChange in 3_590_000L..3_630_000L
+}
+
+/** The current text remains eligible for delivery while a peer reconnects. A newer clipboard item replaces it. */
+internal class TextDelivery(val id: String, val frame: ByteArray, val created: Long, val sensitive: Boolean = false) {
+    private val resolved = HashSet<String>()
+    private val tried = HashMap<String, Long>()
+
+    @Synchronized fun due(reachable: Set<String>, now: Long): Set<String> {
+        val ready = (reachable - resolved).filterTo(linkedSetOf()) { peer ->
+            tried[peer]?.let { now - it >= 5_000 } ?: true
+        }
+        for (peer in ready) tried[peer] = now
+        return ready
+    }
+
+    @Synchronized fun ack(peer: String) {
+        if (peer in tried) resolved.add(peer)
+    }
+
+    @Synchronized fun needs(peer: String) = peer !in resolved
 }

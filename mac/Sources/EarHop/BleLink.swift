@@ -13,7 +13,8 @@ final class BleLink: NSObject, CBPeripheralManagerDelegate {
     /// only every 30 s (a state change still goes out at once).
     private(set) var lastPeerAt = Date.distantPast
     private var activatedAt = Date.distantPast
-    private var lastAdvert: [UInt8] = []
+    private var advertisedOwnerProfile: String?
+    private var ownershipBurstUntil = Date.distantPast
     private var lastAdvertAt = Date.distantPast
     private(set) var active = false
     var onStatus: ((Status) -> Void)?
@@ -40,7 +41,12 @@ final class BleLink: NSObject, CBPeripheralManagerDelegate {
         guard on != active else { return }
         active = on
         if on { activatedAt = Date() }
-        if !on { manager.stopAdvertising(); lastAdvert = []; lastFlagsKey = [] }
+        if !on {
+            manager.stopAdvertising()
+            lastFlagsKey = []
+            advertisedOwnerProfile = nil
+            ownershipBurstUntil = .distantPast
+        }
     }
 
     private var lowPower = false
@@ -48,7 +54,7 @@ final class BleLink: NSObject, CBPeripheralManagerDelegate {
 
     /// Advertises the status with the same sequence number Wi-Fi uses (low 16 bits), so receivers can tell which copy
     /// is newer. The advertisement is restarted when the state changes, otherwise every 5 s (30 s in low power).
-    func advertise(_ s: Status) {
+    func advertise(_ s: Status, announceOwnership: Bool = false) {
         guard active, supported, manager.state == .poweredOn else { return }
         var st = s
         st.seq = s.seq & 0xFFFF
@@ -56,13 +62,20 @@ final class BleLink: NSObject, CBPeripheralManagerDelegate {
         let key = [probe[1], probe[2], probe[5]]
         let quiet = Date().timeIntervalSince(max(lastPeerAt, activatedAt)) > 60
         if quiet != lowPower { lowPower = quiet; Log.write("ble: \(quiet ? "no device heard for a minute, low power" : "device heard, normal rate")") }
-        if key == lastFlagsKey && Date().timeIntervalSince(lastAdvertAt) < (lowPower ? 30 : 5) { return }
-        let bytes = probe
+        let now = Date()
+        let ownerProfile = s.owner && !s.prof.isEmpty ? s.prof : nil
+        if (!s.owner && advertisedOwnerProfile == s.prof) ||
+            (announceOwnership && s.owner && ownerProfile != advertisedOwnerProfile) {
+            ownershipBurstUntil = now.addingTimeInterval(3)
+        }
+        advertisedOwnerProfile = ownerProfile
+        // Refresh the edge briefly if the receiver missed the first advertisement during the change.
+        let refresh: TimeInterval = now < ownershipBurstUntil ? 1 : (lowPower ? 30 : 5)
+        if key == lastFlagsKey && now.timeIntervalSince(lastAdvertAt) < refresh { return }
         lastFlagsKey = key
-        lastAdvert = bytes
-        lastAdvertAt = Date()
+        lastAdvertAt = now
         manager.stopAdvertising()
-        manager.startAdvertising([CBAdvertisementDataServiceUUIDsKey: [CBUUID(data: Data(bytes))]])
+        manager.startAdvertising([CBAdvertisementDataServiceUUIDsKey: [CBUUID(data: Data(probe))]])
 
     }
 

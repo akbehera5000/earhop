@@ -10,15 +10,26 @@ final class AppState: ObservableObject {
             onConfigChange?(cfg)
         }
     }
+    func chooseEarbuds(_ choice: String) {
+        guard EarbudSelection.choices.contains(choice), cfg.sharedEarbuds?.choice != choice else { return }
+        cfg.sharedEarbuds = EarbudSelection(choice: choice, stamp: max(Proto.nowMs(), (cfg.sharedEarbuds?.stamp ?? 0) + 1))
+    }
+
     @Published var playing = false
+    /// True while the menu bar popover is open. Animations in it run only then (a hidden popover stays loaded).
+    @Published var popoverShown = false
     @Published var ear: Ear = .unknown
+    @Published var wornAirPod: Beacon.Side?
+    @Published var airPodsInCase: Set<Beacon.Side> = []
     @Published var owner = false
     @Published var peers: [Controller.PeerInfo] = []
-    @Published var logLines: [String] = []
+    /// Not published: a log line every few milliseconds redrew the popover and Settings each time. The Activity page
+    /// reads it on its own refresh.
+    var logLines: [String] = []
     @Published var history: [HandoffEvent] = []
     @Published var safeMode = false
     @Published var phase: HandoffPhase = .idle
-    @Published var stage: String?
+    @Published var stage: HandoffStage?
     @Published var holdReason: String?
     @Published var lastFailure: String?
     @Published var earReading = EarReading.unknown
@@ -32,10 +43,18 @@ final class AppState: ObservableObject {
     /// True while EarHop has moved the sound to the Mac's speakers because the earbuds are out (speaker fallback).
     @Published var onSpeaker = false
     @Published var playingApps: [String] = []
+    @Published var airPodsConnected = false
     @Published var battery: (Int, Int)?
+    var visibleAirPodsBattery: (Int, Int)? { airPodsConnected ? battery : nil }
     @Published var caseBattery: Int?
+    /// AirPods connected to this Mac: exact battery from macOS (AirPodsControl).
+    @Published var pods: AirPodsControl.State?
     /// Earbud battery levels shared by the device that holds the earbuds (a "batt" message), for the picture here.
     @Published var remoteBattery: RemoteBattery?
+    var visibleRemoteBattery: RemoteBattery? {
+        guard let r = remoteBattery, r.fresh, r.profile == cfg.earbuds, r.dev == holder else { return nil }
+        return r
+    }
     @Published var budsStatus = "off"
     @Published var keysAllowed = true
     @Published var buds = BudsProtocol.State()
@@ -50,9 +69,12 @@ final class AppState: ObservableObject {
     @Published var bleLive = false
     /// The last clipboard event ("Sent text", "Received an image from phone") and when.
     @Published var clipStatus = ""
+    @Published var clipProbeStatus = "Ready to test"
+    var onClipProbe: (() -> Void)?
     @Published var clipAt = Date.distantPast
     var onClipSend: (() -> Void)?
     /// Recent clips sent and received, newest first. Memory only: never written to disk, gone when EarHop quits.
+    let fileQueue = FileQueue()
     @Published var clipRecent: [ClipRecent] = []
     /// Clipboard sync paused until then (not saved; a restart resumes it).
     @Published var clipPausedUntil = Date.distantPast
@@ -71,6 +93,7 @@ final class AppState: ObservableObject {
     var onSendLink: ((String, String) -> Void)?
     @Published var clipBlePeers = 0
     @Published var clipWifiPeers = 0
+    @Published var fileDestinations: [String] = []
     var onClipRecopy: ((ClipRecent) -> Void)?
     var onClipPause: ((Date) -> Void)?
     var clipPaused: Bool { clipPausedUntil > Date() }
@@ -96,6 +119,7 @@ final class AppState: ObservableObject {
         }
     }
 
+    @Published var playbackFocusNote: String?
     var onConfigChange: ((Config) -> Void)?
     /// Sleep timer: when it pauses and releases (distant past when off). onSleep(minutes), 0 cancels.
     @Published var sleepUntil = Date.distantPast
@@ -180,6 +204,7 @@ struct RemoteBattery {
     var l: Int, r: Int, c: Int, cl: Bool, cr: Bool, cc: Bool
     var dev: String
     var at: Date
+    var profile: String
     /// Fresh enough to show: from the last 10 minutes.
     var fresh: Bool { Date().timeIntervalSince(at) < 600 }
 }

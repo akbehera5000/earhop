@@ -98,6 +98,9 @@ class BudsProtocolTest {
         assertEquals(true, s.seamless)
         assertEquals(true, s.spatial)
         assertEquals(false, BudsProtocol.apply(m, s)) // same message again changes nothing
+        val closed = extFull(noise = 2, eq = 3, touch = 0x8F, place = 0x12).also { it[7] = 0 }
+        BudsProtocol.apply(BudsProtocol.Msg(0x61, closed), s)
+        assertEquals(55, s.battCase) // a closed case reports 0: keep the last level
     }
 
     @Test fun ackAndNoiseUpdate() {
@@ -128,19 +131,27 @@ class BudsProtocolTest {
         assertEquals(1, on[1].toInt()) // no gestures known, so all are enabled
     }
 
+    @Test fun locatorStopRequiresTheStopEvent() {
+        val state = BudsProtocol.State()
+        BudsProtocol.apply(BudsProtocol.Msg(BudsProtocol.ID_ACK, byteArrayOf(BudsProtocol.ID_FIND_STOP.toByte(), 0)), state)
+        assertEquals(false, state.findEnded)
+        BudsProtocol.apply(BudsProtocol.Msg(BudsProtocol.ID_FIND_STOP, byteArrayOf()), state)
+        assertEquals(true, state.findEnded)
+    }
+
     @Test fun findSafety() {
-        val s = BudsProtocol.State()
-        s.placeL = "wearing"; s.placeR = "wearing"
-        assertEquals("Both Buds are in your ears", BudsProtocol.findRefusal(s))
-        s.placeL = "unknown"; s.placeR = "wearing"
-        assertEquals(true, BudsProtocol.findRefusal(s) != null)
-        s.placeL = "case"; s.placeR = "case"
-        assertNull(BudsProtocol.findRefusal(s))
-        s.placeL = "case"; s.placeR = "wearing"
-        assertNull(BudsProtocol.findRefusal(s)) // left rings, right is muted
-        assertEquals(Pair(false, true), BudsProtocol.findMustMute(s))
-        s.placeL = "disconnected"; s.placeR = "wearing"
-        assertEquals("Neither bud can ring", BudsProtocol.findRefusal(s))
+        for (left in listOf("wearing", "unknown", "disconnected", "case", "idle")) {
+            for (right in listOf("wearing", "unknown", "disconnected", "case", "idle")) {
+                val s = BudsProtocol.State().apply { placeL = left; placeR = right }
+                val allowed = (left == "idle" && right in listOf("case", "idle")) ||
+                    (right == "idle" && left == "case")
+                assertEquals("left=$left right=$right", allowed, BudsProtocol.findRefusal(s) == null)
+            }
+        }
+        val report = BudsProtocol.extract(goodFrame(BudsProtocol.ID_EXTENDED_STATUS, extFull(0, 0, 0, 0x22))).single()
+        assertEquals(true, report.verified && report.reportsPlacement)
+        val truncated = BudsProtocol.extract(goodFrame(BudsProtocol.ID_EXTENDED_STATUS, ext(0x22).take(7).toByteArray())).single()
+        assertEquals(false, truncated.reportsPlacement)
     }
 
     // ---- checksum and malformed frame fixtures (synthetic frames built with the documented layout) ----

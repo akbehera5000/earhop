@@ -184,3 +184,76 @@ class ClipHelperProvider : android.content.ContentProvider() {
     override fun delete(u: android.net.Uri, s: String?, a: Array<out String>?) = 0
     override fun update(u: android.net.Uri, v: android.content.ContentValues?, s: String?, a: Array<out String>?) = 0
 }
+
+/**
+ * EarHop Keyboard hands copies over here. Only apps holding the signature permission com.earhop.permission.CLIP (signed
+ * with EarHop's key) may call; call() is not covered by the manifest's android:permission, so it is checked here.
+ * Never logs the text.
+ */
+class ClipKeyboardProvider : android.content.ContentProvider() {
+    override fun onCreate() = true
+    override fun call(method: String, arg: String?, extras: android.os.Bundle?): android.os.Bundle? {
+        val ctx = context ?: return null
+        if (ctx.checkCallingPermission(PERMISSION) != android.content.pm.PackageManager.PERMISSION_GRANTED)
+            throw SecurityException("only EarHop Keyboard may call this")
+        val app = ctx.applicationContext
+        val sensitive = extras?.getBoolean("sensitive") == true
+        val result = when (method) {
+            "policy" -> ""
+            "content" -> {
+                @Suppress("DEPRECATION")
+                val asset = extras?.getParcelable<android.content.res.AssetFileDescriptor>("asset")
+                    ?: return null
+                ClipSync.onKeyboardContent(app, asset, extras.getString("mime"), extras.getString("name"), sensitive, extras.getString("batch"))
+            }
+            "copy", "send" -> {
+                @Suppress("DEPRECATION")
+                val descriptor = extras?.getParcelable<android.os.ParcelFileDescriptor>("textFd")
+                if (sensitive && !ClipSync.syncSensitive(app)) {
+                    descriptor?.close()
+                    if (ClipSync.keyboardAuto(app)) ClipSync.keyboardPrivateCopy()
+                    return null
+                }
+                val text = if (extras?.containsKey("textFd") == true) descriptor?.let(::readText) else arg
+                ClipSync.onKeyboard(app, method, text, extras?.getString("label"), sensitive)
+            }
+            "state" -> if (ClipSync.autoMethod(ctx) == "keyboard") "keyboard" else "other"
+            "status" -> ClipSync.keyboardDeliveryStatus(app)
+            "test" -> ClipboardProbe.start(app)
+            "private_copy" -> {
+                if (ClipSync.keyboardDefault(app) && ClipSync.autoMethod(app) == "keyboard") ClipSync.keyboardPrivateCopy()
+                ""
+            }
+            else -> "unknown"
+        }
+        return android.os.Bundle().apply {
+            putString("result", result)
+            if (method == "policy") putBoolean("sensitive", ClipSync.keyboardAuto(app) && ClipSync.syncSensitive(app))
+            if (method == "send") putBoolean("queued", result == "Queued")
+            if (method == "status") putString("probe", ClipboardProbe.status())
+        }
+    }
+
+    private fun readText(descriptor: android.os.ParcelFileDescriptor): String? = try {
+        android.os.ParcelFileDescriptor.AutoCloseInputStream(descriptor).use { input ->
+            val length = descriptor.statSize
+            if (length !in 1L..ClipSync.MAX_TEXT.toLong()) return@use null
+            val data = ByteArray(length.toInt())
+            var offset = 0
+            while (offset < data.size) {
+                val n = input.read(data, offset, data.size - offset)
+                if (n <= 0) return@use null
+                offset += n
+            }
+            if (input.read() != -1) return@use null
+            Charsets.UTF_8.newDecoder().decode(java.nio.ByteBuffer.wrap(data)).toString()
+        }
+    } catch (e: Exception) { null }
+
+    override fun query(u: android.net.Uri, p: Array<out String>?, s: String?, a: Array<out String>?, o: String?): android.database.Cursor? = null
+    override fun getType(u: android.net.Uri): String? = null
+    override fun insert(u: android.net.Uri, v: android.content.ContentValues?): android.net.Uri? = null
+    override fun delete(u: android.net.Uri, s: String?, a: Array<out String>?) = 0
+    override fun update(u: android.net.Uri, v: android.content.ContentValues?, s: String?, a: Array<out String>?) = 0
+    companion object { const val PERMISSION = "com.earhop.permission.CLIP" }
+}

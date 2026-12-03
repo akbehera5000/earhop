@@ -23,6 +23,7 @@ object SettingsSync {
         "volumeHandover" to ("volumeHandover" to true), "pauseWhenOneOut" to ("pauseOnOne" to true),
         "transport" to ("transport" to "both"), "clipSync" to ("clipSync" to true), "clipImages" to ("clipImages" to true),
         "clipReceive" to ("clipReceive" to true), "clipTransport" to ("clipTransport" to "both"),
+        "clipSyncSensitive" to ("clipSyncSensitive" to false), "clipSyncFiles" to ("clipSyncFiles" to false),
         "clipSkipPasswords" to ("clipSkipPasswords" to false), "sleepMinutes" to ("sleepMinutes" to 30),
     )
 
@@ -89,19 +90,41 @@ class Extras(private val ctx: Context) {
     private val prefs = ctx.getSharedPreferences("earhop", Context.MODE_PRIVATE)
     private val alerts = BatteryAlerts()
     private var lastBattKey = ""; private var lastBattAt = 0L; private var checkedAt = 0L
+    private var lastCaseKey: Pair<Int, Boolean>? = null
+    private var lastCaseSentAt = 0L
     private var remoteVol: Triple<String, Float, Long>? = null
-    private var lastVolSent = -1f; private var lastVolAt = 0L; private var wasOwner = false; private var ownerAt = 0L
+    private var lastVolSent = -1f; private var lastVolAt = 0L; private var wasOwner = false
+    @Volatile private var ownerAt = 0L
     private var lastShared: Map<String, String> = emptyMap(); private var sharedAt = 0L; private var sharedPeers = setOf<String>()
+    private var lastSentEarbuds: EarbudSelection? = null
+    private var earbudsSentAt = 0L
     @Volatile private var remoteBattAt = 0L
 
     /** Messages from other devices. */
     fun onControl(item: ClipItem) {
         val text = String(item.data, Charsets.UTF_8)
         when (item.kind) {
+            EarbudSelection.KIND -> {
+                val selection = EarbudSelection.decode(text, System.currentTimeMillis()) ?: return
+                if (EarbudSelection.receive(ctx, selection)) EhLog.w("earbuds: shared selection ${selection.choice} received from ${item.dev}")
+            }
+            "airpods-case" -> CaseBattery.decode(text, System.currentTimeMillis())?.let(EhState::rememberAirPodsCase)
             "batt" -> {
                 val p = text.split(",")
-                if (p.size < 6 || localBattery() != null) return
-                EhState.batA = p[0].toIntOrNull() ?: -1; EhState.batB = p[1].toIntOrNull() ?: -1; EhState.batCase = p[2].toIntOrNull() ?: -1
+                val active = if (Earbuds.isBuds(ctx)) "buds" else "airpods"
+                val profile = p.getOrNull(6) ?: EhState.peers[item.dev]?.prof
+                if (p.size < 6 || profile != active || localBattery() != null) return
+                val now = System.currentTimeMillis()
+                val senderOwnsAirPods = EhState.peers[item.dev]?.let {
+                    it.owner && it.prof == "airpods" && now - it.seenAt < 10_000
+                } == true
+                if (EhState.owner && (active != "airpods" || !senderOwnsAirPods)) return
+                val l = p[0].toIntOrNull()?.takeIf { it in 0..100 } ?: -1
+                val r = p[1].toIntOrNull()?.takeIf { it in 0..100 } ?: -1
+                if (active == "airpods" && l < 0 && r < 0) return
+                EhState.batDev = item.dev; EhState.batProfile = active
+                EhState.batA = l; EhState.batB = r
+                if (active == "buds") p[2].toIntOrNull()?.takeIf { it >= 0 }?.let { EhState.batCase = it }
                 EhState.batAt = System.currentTimeMillis(); remoteBattAt = EhState.batAt
                 remoteCharging = Triple(p[3] == "1", p[4] == "1", p[5] == "1")
             }
@@ -134,8 +157,11 @@ class Extras(private val ctx: Context) {
             if (s.battL < 0 && s.battR < 0) return null
             return listOf(s.battL, s.battR, s.battCase, s.chargeL, s.chargeR, s.chargeCase)
         }
-        if (System.currentTimeMillis() - EhState.beaconAt > 30_000 || EhState.batAt == remoteBattAt) return null
-        return listOf(EhState.batA, EhState.batB, EhState.batCase, false, false, false)
+        val direct = EhState.aacpClient?.takeIf { it.connected }?.battery
+        val case = EhState.caseLevel(false)
+        if (direct != null) return listOf(direct.left, direct.right, case, direct.chargingLeft, direct.chargingRight, direct.chargingCase)
+        if (!EhState.owner || (EhState.batA < 0 && EhState.batB < 0) || EhState.batProfile != "airpods" || System.currentTimeMillis() - EhState.beaconAt > 30_000 || EhState.batDev != null) return null
+        return listOf(EhState.batA, EhState.batB, case, false, false, false)
     }
 
     private fun channel(id: String, name: String) {
@@ -157,14 +183,23 @@ class Extras(private val ctx: Context) {
         val now = System.currentTimeMillis()
         if (now - checkedAt < 2000) return
         checkedAt = now
+        if (EhState.airPodsConnected(now)) EhState.airPodsCase?.let { reading ->
+            val key = reading.level to reading.exact
+            if (key != lastCaseKey || now - lastCaseSentAt >= 60_000) {
+                lastCaseKey = key
+                lastCaseSentAt = now
+                ClipSync.sendControl(ctx, "airpods-case", reading.encode().toByteArray(), null)
+            }
+        } else lastCaseKey = null
         val local = localBattery()
         val l: Int; val r: Int; val c: Int; val ch: Triple<Boolean, Boolean, Boolean>
         if (local != null) {
             l = local[0] as Int; r = local[1] as Int; c = local[2] as Int; ch = Triple(local[3] as Boolean, local[4] as Boolean, local[5] as Boolean)
-            val key = "$l,$r,$c,${if (ch.first) 1 else 0},${if (ch.second) 1 else 0},${if (ch.third) 1 else 0}"
+            val profile = if (Earbuds.isBuds(ctx)) "buds" else "airpods"
+            val key = "$l,$r,$c,${if (ch.first) 1 else 0},${if (ch.second) 1 else 0},${if (ch.third) 1 else 0},$profile"
             if (key != lastBattKey || now - lastBattAt > 60_000) { lastBattKey = key; lastBattAt = now; ClipSync.sendControl(ctx, "batt", key.toByteArray(), null) }
-        } else if (now - remoteBattAt < 600_000) {
-            l = EhState.batA; r = EhState.batB; c = EhState.batCase; ch = remoteCharging
+        } else if (now - remoteBattAt < 600_000 && EhState.showEarbudBattery(Earbuds.isBuds(ctx), now)) {
+            l = EhState.batA; r = EhState.batB; c = EhState.caseLevel(Earbuds.isBuds(ctx)); ch = remoteCharging
         } else return
         if (!prefs.getBoolean("lowBatteryAlerts", true)) return
         val buds = if (Earbuds.isBuds(ctx)) "Galaxy Buds" else "AirPods"
@@ -191,7 +226,13 @@ class Extras(private val ctx: Context) {
         if (owner && !wasOwner) ownerAt = now0
         if (owner && !wasOwner && prefs.getBoolean("volumeHandover", true) && !prefs.getBoolean("volumeOn", false) &&
             rv != null && now0 - rv.third < 600_000) {
+            val session = ownerAt
+            val controller = EhState.controller
+            val filter = controller?.filter
             android.os.Handler(ctx.mainLooper).postDelayed({
+                if (!EhState.running || !EhState.owner || ownerAt != session ||
+                    controller !== EhState.controller || controller == null || filter == null ||
+                    controller.filter != filter || !controller.claimer.isActiveMediaDevice(filter)) return@postDelayed
                 try { am.setStreamVolume(AudioManager.STREAM_MUSIC, Math.round(rv.second * max), 0) } catch (e: Exception) { }
                 EhLog.w("volume: set to ${(rv.second * 100).toInt()} %, as on ${rv.first}")
             }, 1500)
@@ -210,15 +251,22 @@ class Extras(private val ctx: Context) {
     fun settingsTick() {
         val now = System.currentTimeMillis()
         val vals = SettingsSync.values(ctx).mapValues { it.value.toString() }
-        if (lastShared.isEmpty()) { lastShared = vals; return }
+        if (lastShared.isEmpty()) lastShared = vals
         var changed = false
         val e = prefs.edit()
         for ((k, v) in vals) if (lastShared[k] != v) { e.putLong("stamp_$k", now); changed = true }
         e.apply()
         lastShared = vals
-        val peersNow = EhState.peers.keys.toSet()
+        val peersNow = EhState.peers.filterValues { now - it.seenAt < 15_000 }.keys
         val newPeer = (peersNow - sharedPeers).isNotEmpty()
         sharedPeers = peersNow
+        EarbudSelection.read(ctx)?.let { selection ->
+            if (peersNow.isNotEmpty() && (newPeer || selection != lastSentEarbuds || now - earbudsSentAt >= 30_000)) {
+                lastSentEarbuds = selection
+                earbudsSentAt = now
+                ClipSync.sendControl(ctx, EarbudSelection.KIND, selection.encode().toByteArray(), null)
+            }
+        }
         if (changed || newPeer || now - sharedAt > 300_000) { sharedAt = now; ClipSync.sendControl(ctx, "settings", SettingsSync.encode(ctx), null) }
         // Tell the others what this device is (phone or tablet): at start, when a device joins, and every 10 minutes.
         if (newPeer || now - helloAt > 600_000) {

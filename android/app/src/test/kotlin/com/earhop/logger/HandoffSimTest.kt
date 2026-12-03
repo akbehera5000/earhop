@@ -16,6 +16,17 @@ object SimTiming { var connectMs = 1500L; var disconnectMs = 500L }
 open class HandoffSimTest {
     @org.junit.Before open fun timing() { SimTiming.connectMs = 1500L; SimTiming.disconnectMs = 500L }
 
+    @Test fun changingActivePairDoesNotPauseForLostOwnership() {
+        val core = HandoffCore(HandoffSettings(deviceName = "phone"))
+        val now = 1_700_000_000_000L
+        val ear = EarReading("both", "sim", "high")
+        core.tick(HandoffInput(now, true, ear, true, false, emptyList(), null))
+        core.earbudsChanged()
+        val actions = core.tick(HandoffInput(now + 250, true, ear, false, false, emptyList(), null))
+        assertFalse(actions.any { it is HandoffAction.Pause })
+        assertFalse(core.claimBlocked)
+    }
+
     class Dev(val name: String, val toggle: Boolean, settings: HandoffSettings) {
         val core = HandoffCore(settings)
         var playerOn = false
@@ -273,6 +284,20 @@ open class HandoffSimTest {
         w.holder = "mac"; w.play(mac); w.run(5.0)
         repeat(20) { w.play(phone); w.run(0.5); phone.playerOn = false; phone.staleUntil = 0L; w.run(0.5) }
         assertEquals("mac", w.holder); assertEquals(0, mac.releases)
+    }
+
+    /** Own reading unknown, the owner reports the same earbuds in both ears: that counts (same as SimTests.swift). */
+    @Test fun ownerEarReadingCountsWhenOwnIsUnknown() {
+        val w = World(); val mac = w.add("mac", true) { it.requireEar = true }; val phone = w.add("phone")
+        mac.ear = EarReading("unknown", "none", "low")
+        w.holder = "phone"; w.play(phone); w.run(5.0)
+        w.play(mac); w.run(15.0)
+        assertEquals("mac", w.holder); assertEquals(1, phone.pauses)
+        val w2 = World(); val mac2 = w2.add("mac", true) { it.requireEar = true }; val phone2 = w2.add("phone")
+        mac2.ear = EarReading("unknown", "none", "low"); phone2.ear = EarReading("unknown", "none", "low")
+        w2.holder = "phone"; w2.play(phone2); w2.run(5.0)
+        w2.play(mac2); w2.run(10.0)
+        assertEquals(0, mac2.claims); assertTrue(w2.holder != "mac")
     }
 
     @Test fun priorityBreaksNearTie() {

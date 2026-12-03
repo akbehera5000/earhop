@@ -1,5 +1,7 @@
 package com.earhop.logger
 
+import android.os.SystemClock
+
 import android.annotation.SuppressLint
 import android.app.Notification
 import android.app.NotificationChannel
@@ -40,6 +42,9 @@ class EarService : Service() {
     @Volatile private var useBuds = false
     @Volatile private var filter = ""
     private var lastEarbudCheck = 0L
+    private var pendingPair: Pair<Boolean, Long>? = null
+    private var ownerFilter = OwnerFilter()
+    private var pairSwitchedAt = 0L
     private val speaker = SpeakerPolicy()
     private var speakerRoute: SpeakerRoute? = null
     private val speakerWorker = java.util.concurrent.Executors.newSingleThreadExecutor()
@@ -130,7 +135,7 @@ class EarService : Service() {
 
         try {
             val bm = getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
-            controller = HandoffController(this, name, Claimer(this, bm.adapter, { a2dp }) { headset }, filter) { isOwner(filter) }
+            controller = HandoffController(this, name, Claimer(this, bm.adapter, { a2dp }) { headset }, filter, { f -> isOwner(f) }) { isOwner(filter) }
             speakerRoute = SpeakerRoute(this, bm.adapter) { a2dp }
         } catch (e: Exception) { EhLog.w("controller failed: ${e.message}") }
 
@@ -142,7 +147,11 @@ class EarService : Service() {
         getSharedPreferences("earhop", MODE_PRIVATE).let { p ->
             if (p.getBoolean("rootGranted", false) && p.getBoolean("useRoot", false)) Thread { RootShell.btHelperWorks(this) }.start()
         }
-        extras = Extras(this).also { x -> ClipSync.onControl = { _, item -> x.onControl(item) } }
+        extras = Extras(this).also { x ->
+            ClipSync.onControl = { _, item ->
+                if (item.kind == "airpods-release") receiveAirPodsRelease(item, secret) else x.onControl(item)
+            }
+        }
         ble?.onRecovered = { ClipSync.restartGatt() }
 
         // When Android's Bluetooth is switched off and on (or its process restarts), every scan and the clipboard
@@ -150,7 +159,11 @@ class EarService : Service() {
         try {
             val r = object : android.content.BroadcastReceiver() {
                 override fun onReceive(c: Context, i: Intent) {
-                    if (i.action == Intent.ACTION_USER_PRESENT) { unlockedAt = System.currentTimeMillis(); return }
+                    if (i.action == Intent.ACTION_USER_PRESENT) {
+                        unlockedAt = System.currentTimeMillis()
+                        ClipboardProbe.start(applicationContext, quiet = true)
+                        return
+                    }
                     val st = i.getIntExtra(android.bluetooth.BluetoothAdapter.EXTRA_STATE, -1)
                     if (st == android.bluetooth.BluetoothAdapter.STATE_ON) {
                         EhLog.w("bluetooth: on again, setting up scans and the clipboard service")
@@ -182,46 +195,68 @@ class EarService : Service() {
             var lastKey = ""
             var lastSendAt = 0L
             var lastLogAt = 0L
-            var commSince = 0L
             val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            val audioPrefs = getSharedPreferences("earhop", MODE_PRIVATE)
+            var lastVolumeRecovery = 0L
+            var airPodsWereConnected = false
             while (running) {
                 try {
-                    val playing = AppRules.effectivePlaying(this, am.isMusicActive)
+                    val audioNow = System.currentTimeMillis()
+                    if (audioNow - lastVolumeRecovery >= 1000) {
+                        lastVolumeRecovery = audioNow
+                        AirPodsLocator.recoverVolume(audioPrefs, am)
+                    }
+                    // Apply a newer explicit selection before the tick can start a handoff for the old pair.
+                    val selectionChanged = Earbuds.choice(this) != audioPrefs.getString("earbudsMode", "auto")
+                    if (audioNow - lastEarbudCheck >= 2000 || controller?.autoClaimedPair != null ||
+                        (selectionChanged && controller?.handoffPending() != true)) {
+                        lastEarbudCheck = audioNow
+                        detectEarbuds()
+                        ShareTargets.publish(this, EhState.peers.keys.filter { it != name }.sorted())
+                    }
                     val reading = if (useBuds) (buds?.reading() ?: EarReading.UNKNOWN) else (ears?.reading ?: EarReading.UNKNOWN)
                     val ear = reading.ear
                     EhState.earReading = reading
-                    val owner = isOwner(filter)
+                    EhState.wornAirPod = if (!useBuds && ear == "one") ears?.wornSide else null
+                    val profile = if (useBuds) "buds" else "airpods"
+                    val owner = ownerFilter.update(isOwner(filter), audioNow, controller?.letGoAt ?: 0L,
+                        EhState.peers.values.any { it.owner && (it.prof.isEmpty() || it.prof == profile) && audioNow - it.seenAt < 5000 })
                     val mode = am.mode
-                    // Ringing and phone calls count at once. Voice chat mode is also used by apps for voice messages,
-                    // so it only counts as a call after it has lasted 2 seconds.
-                    val tNow = System.currentTimeMillis()
-                    if (mode == AudioManager.MODE_IN_COMMUNICATION) { if (commSince == 0L) commSince = tNow } else commSince = 0L
-                    val call = mode == AudioManager.MODE_RINGTONE || mode == AudioManager.MODE_IN_CALL ||
-                        (commSince != 0L && tNow - commSince >= 2000)
+                    val call = AppRules.isCall(mode, EarMediaListener.hasActiveCall)
+                    val voiceInput = !owner && !call && (mode == AudioManager.MODE_IN_COMMUNICATION ||
+                        runCatching { am.activeRecordingConfigurations.isNotEmpty() }.getOrDefault(false))
+                    val media = AppRules.handoffPlaying(this, am, audioNow, suppress = voiceInput)
+                    val playing = !AirPodsLocator.isActive && AppRules.effectivePlaying(this, media)
                     ears?.setGentle(getSharedPreferences("earhop", MODE_PRIVATE).getBoolean("gentle", false) && owner && playing)
                     if (owner != EhState.owner && EhState.running) EhLog.w("owner: ${EhState.owner} -> $owner")
                     EhState.playing = playing; EhState.ear = ear; EhState.owner = owner; EhState.call = call
+                    EhState.airPodsOwner = !useBuds && owner
+                    val airPodsConnected = EhState.airPodsConnected()
+                    if (airPodsConnected && !airPodsWereConnected) EhState.airPodsHandoffUntil = 0
+                    airPodsWereConnected = airPodsConnected
+                    EhState.airPodsInCase = if (EhState.airPodsOwner) ears?.inCase.orEmpty() else emptySet()
                     // Send at once when something changed, otherwise once a second as a heartbeat.
                     // Stale audio right after letting go is not announced as playing (see HandoffCore.advertisedPlaying).
                     val shown = controller?.core?.advertisedPlaying(playing) ?: playing
                     val key = "$shown|$ear|$owner|$call|$useBuds|${attention()}"
                     val now = System.currentTimeMillis()
-                    if (key != lastKey || now - lastSendAt >= 1000) {
+                    val released = !useBuds && !owner && controller?.airPodsReleasedForHandoff == true
+                    if (released || key != lastKey || now - lastSendAt >= 1000) {
                         lastKey = key
                         lastSendAt = now
                         seq++
                         val st = Status(name, now, seq, shown, ear, owner, call, if (useBuds) "buds" else "airpods", att = attention())
                         sendStatus(st)
+                        if (released) {
+                            controller?.airPodsReleasedForHandoff = false
+                            ClipSync.sendControl(this, "airpods-release", Proto.encode(st, secret), null)
+                        }
                     }
                     extras?.let { x -> x.batteryTick(); x.volumeTick(owner); x.settingsTick(); x.sleepTick(owner, controller) }
                     controller?.onSpeaker = speaker.onSpeaker
                     controller?.attention = attention()
                     controller?.tick(playing, reading, owner, call, EhState.peers.values, AppRules.preferredPlaying(this))
                     speakerTick(playing, reading, owner, call)
-                    if (now - lastEarbudCheck >= 2000) {
-                        lastEarbudCheck = now; detectEarbuds()
-                        ShareTargets.publish(this, EhState.peers.keys.filter { it != name }.sorted())
-                    }
                     updateNotification()
                     // Only when it changes (and once every 10 minutes): a line every 5 s used up the log quota on phones
                     // that rate limit app logs, and the lines that matter were dropped.
@@ -319,13 +354,11 @@ class EarService : Service() {
             try {
                 buds = BudsClient(this, { Earbuds.filter(this) }) { isOwner(filter) }.also { c ->
                     val p = getSharedPreferences("earhop", MODE_PRIVATE)
-                    // Separate noise control and equalizer per device: what is chosen here is applied when the Buds connect here.
-                    c.onUserChoice = { kind, value ->
-                        if (p.getBoolean("ownBudsSettings", true)) p.edit().putString(if (kind == "noise") "budsNoise" else "budsEq", value).apply()
+                    c.onEqualizerChoice = { value ->
+                        if (p.getBoolean("ownBudsSettings", true)) p.edit().putString("budsEq", value).apply()
                     }
-                    c.ownSettings = {
-                        if (!p.getBoolean("ownBudsSettings", true)) Pair(null, null)
-                        else Pair(p.getString("budsNoise", null), p.getString("budsEq", null))
+                    c.ownEqualizer = {
+                        if (p.getBoolean("ownBudsSettings", true)) p.getString("budsEq", null) else null
                     }
                     c.start()
                 }
@@ -333,7 +366,7 @@ class EarService : Service() {
         } else {
             try { ears = EarScanner(this, -75, false).also { it.start() } } catch (e: Exception) { EhLog.w("ear scan failed: ${e.message}") }
             try {
-                aacp = AacpClient(this, filter, { isOwner(filter) }) { e -> ears?.setAacp(e) }.also { it.start() }
+                aacp = AacpClient(this, filter, { isOwner(filter) }) { e -> ears?.setAacp(e) }.also { it.start(); EhState.aacpClient = it }
             } catch (e: Exception) { EhLog.w("aacp init failed: ${e.message}") }
         }
     }
@@ -342,7 +375,7 @@ class EarService : Service() {
         try { buds?.stop() } catch (e: Exception) { }
         try { aacp?.stop() } catch (e: Exception) { }
         try { ears?.stop() } catch (e: Exception) { }
-        buds = null; aacp = null; ears = null
+        buds = null; aacp = null; ears = null; EhState.aacpClient = null
     }
 
     /**
@@ -352,28 +385,64 @@ class EarService : Service() {
     @SuppressLint("MissingPermission")
     private fun detectEarbuds() {
         val p = getSharedPreferences("earhop", MODE_PRIVATE)
+        if (EhState.owner && !Earbuds.automatic(this)) controller?.claimer?.makeActive(filter)
         // Earbud names edited on the Buds page apply at once.
         Earbuds.filter(this).let { if (it != filter && Earbuds.isBuds(this) == useBuds) { filter = it; controller?.filter = it } }
-        val want: Boolean = when (p.getString("earbudsMode", "auto")) {
+        val mode = Earbuds.choice(this)
+        // Let an in-flight handoff finish with its original pair.
+        if (controller?.handoffPending() == true) {
+            pendingPair = null
+            return
+        }
+        if (p.getString("earbudsMode", "auto") != mode && (mode == "auto" || useBuds == (mode == "buds"))) {
+            pendingPair = null
+            p.edit().putString("earbudsMode", mode).apply()
+        }
+        val confirmedPair = controller?.takeAutoClaimedPair()?.takeIf { mode == "auto" }
+            ?.takeIf { isOwner(Earbuds.otherFilter(this)) }
+        val want: Boolean = when (mode) {
             "airpods" -> false
             "buds" -> true
-            else -> {
+            else -> if (confirmedPair != null) {
+                confirmedPair == "buds"
+            } else {
                 val names = try { a2dp?.connectedDevices?.mapNotNull { it.name } ?: emptyList() } catch (e: Exception) { emptyList() }
                 val budsName = p.getString("filterBuds", "Buds2 Pro") ?: "Buds2 Pro"
                 val podsName = p.getString("filter", "AirPods") ?: "AirPods"
-                val holder = EhState.peers.values.firstOrNull { it.owner && it.prof.isNotEmpty() && System.currentTimeMillis() - it.seenAt < 5000 }
-                when {
-                    names.any { it.contains(budsName, ignoreCase = true) } -> true
-                    names.any { it.contains(podsName, ignoreCase = true) } -> false
-                    holder != null -> holder.prof == "buds"
-                    else -> return
-                }
+                val now = System.currentTimeMillis()
+                val owners = EhState.peers.values.filter { it.owner && now - it.seenAt < 5000 }
+                val holder = owners.filter { it.prof == "buds" || it.prof == "airpods" }
+                    .maxWithOrNull(compareBy({ it.seenAt }, { it.name }))
+                // This device's own reading covers only the active pair (its Buds channel or AirPods scanner runs).
+                val r = EhState.earReading
+                val worn = r.trusted && (r.ear == "both" || r.ear == "one")
+                val out = r.trusted && r.ear == "none"
+                Earbuds.autoPick(useBuds, names.any { it.contains(budsName, ignoreCase = true) }, names.any { it.contains(podsName, ignoreCase = true) },
+                    holder?.prof, budsWorn = useBuds && worn, airpodsWorn = !useBuds && worn,
+                    holderWorn = holder != null && (holder.ear == "both" || holder.ear == "one"),
+                    nobodyHolds = owners.isEmpty(),
+                    budsOut = useBuds && out, airpodsOut = !useBuds && out) ?: useBuds
             }
         }
-        if (want == useBuds) return
-        EhLog.w("earbuds: switching to ${if (want) "Galaxy Buds2 Pro" else "AirPods"} (${p.getString("earbudsMode", "auto")})")
-        Earbuds.setBuds(this, want)
+        // Switch only when the new pick holds for 3.5 s, and not within 10 s of the last switch: one odd reading must
+        // never change the pair (each change used to pause and resume the audio).
+        val now = System.currentTimeMillis()
+        if (want == useBuds) { pendingPair = null; return }
+        if (mode == "auto" && confirmedPair == null) {
+            val pend = pendingPair
+            if (pend == null || pend.first != want) { pendingPair = want to now; return }
+            if (now - pend.second < 3500 || now - pairSwitchedAt < 10_000) return
+        }
+        pendingPair = null; pairSwitchedAt = now
+        controller?.earbudsChanged()
+        ownerFilter = OwnerFilter()
+        EhState.owner = false
+        controller?.airPodsReleasedForHandoff = false
+        EhState.airPodsHandoffUntil = 0
+        controller?.letGoAt = now
+        EhLog.w("earbuds: switching to ${if (want) "Galaxy Buds2 Pro" else "AirPods"} ($mode)")
         stopEarbudParts()
+        p.edit().putString("earbudsMode", mode).putString("earbuds", if (want) "buds" else "airpods").apply()
         useBuds = want
         filter = Earbuds.filter(this)
         controller?.filter = filter
@@ -397,7 +466,7 @@ class EarService : Service() {
         // Wi-Fi also runs when the handoff uses Bluetooth only but clipboard sync is on: its packets tell the other
         // devices this one's current address (clips go to it directly). Their handoff ignores them in that mode.
         if (mode != "ble" || clipNeedsWifi()) link?.send(st)
-        if (b != null && b.active) try { b.advertise(st) } catch (e: Exception) { EhLog.w("ble advertise failed: ${e.message}") }
+        if (b != null && b.active) try { b.advertise(st, announceOwnership = Earbuds.automatic(this)) } catch (e: Exception) { EhLog.w("ble advertise failed: ${e.message}") }
         // Which links actually bring news from other devices right now.
         val now = System.currentTimeMillis()
         val viaBle = b != null && b.active && now - b.lastPeerAt < 10000
@@ -415,6 +484,19 @@ class EarService : Service() {
 
     /** Images and long text always travel over Wi-Fi, so the clipboard needs current Wi-Fi addresses whenever it is on. */
     private fun clipNeedsWifi(): Boolean = getSharedPreferences("earhop", MODE_PRIVATE).getBoolean("clipSync", true)
+
+    @Synchronized
+    private fun receiveAirPodsRelease(item: ClipItem, secret: String) {
+        val now = System.currentTimeMillis()
+        val status = Proto.decode(item.data, item.data.size, secret, now) ?: return
+        if (status.dev != item.dev || status.v != 4 || status.owner || status.prof != "airpods" ||
+            !ClockGuard.shared.fresh(item.dev, status.ts, now, 5000)) return
+        onPeer(status, "handoff")
+        val peer = EhState.peers[item.dev] ?: return
+        if (!peer.owner && peer.ts == status.ts && !EhState.airPodsConnected(now)) {
+            EhState.airPodsHandoffUntil = SystemClock.elapsedRealtime() + 15_000
+        }
+    }
 
     @Synchronized
     private fun onPeer(s: Status, via: String) {
@@ -474,14 +556,14 @@ class EarService : Service() {
             try { (getSystemService(NOTIFICATION_SERVICE) as NotificationManager).notify(1, NotifUi.build(this)) } catch (e: Exception) { }
         }
         val holder = EhState.peers.values.firstOrNull { it.owner && System.currentTimeMillis() - it.seenAt < 5000 }?.name
-        val text = EhState.stage ?: when {
+        val text = EhState.stage?.text ?: when {
             EhState.safeMode -> "Safe mode: automatic switching paused"
             EhState.owner -> "${Earbuds.label(this)} on this device \u00B7 ${EhState.phase.label}"
             holder != null -> "${Earbuds.label(this)} on $holder \u00B7 ready to switch"
             else -> "Ready \u00B7 ${EhState.transport}"
         }
         if (text != lastWidget) { lastWidget = text; EarWidget.push(this, text) }
-        val tileKey = "${EhState.owner}|${EhState.budsClient?.takeIf { it.connected }?.snapshot()?.noise}|${getSharedPreferences("earhop", MODE_PRIVATE).getBoolean("auto", true)}"
+        val tileKey = "${EhState.owner}|${EhState.budsClient?.takeIf { it.connected }?.snapshot()?.noise}|${EhState.aacpClient?.takeIf { it.connected }?.noise()}|${getSharedPreferences("earhop", MODE_PRIVATE).getBoolean("auto", true)}"
         if (tileKey != lastTileKey) { lastTileKey = tileKey; Tiles.refreshAll(this) }
     }
 
@@ -505,6 +587,7 @@ class EarService : Service() {
         if (speaker.onSpeaker) speakerRoute?.let { r -> Thread { try { r.toEarbuds(filter) } catch (e: Exception) { } }.start() }
         running = false
         EhState.running = false
+        EhState.airPodsHandoffUntil = 0
         EhState.peers.clear()
         thread?.interrupt()
         try { wake?.release() } catch (e: Exception) { }

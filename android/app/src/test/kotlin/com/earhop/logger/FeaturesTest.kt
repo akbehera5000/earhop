@@ -2,6 +2,7 @@ package com.earhop.logger
 
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -44,6 +45,36 @@ class FeaturesTest {
         assertNull(a.update("left", 12, true)); assertEquals(20, a.update("left", 18, false))
         val b = BatteryAlerts()
         assertEquals(10, b.update("case", 8, false)); assertNull(b.update("case", -1, false))
+    }
+
+    @Test fun sharedEarbudChoiceConverges() {
+        val buds = EarbudSelection("buds", 1000)
+        val auto = EarbudSelection("auto", 2000)
+        assertEquals(buds, EarbudSelection.decode(buds.encode(), 2000))
+        assertNull(EarbudSelection.decode("other,2000", 2000))
+        assertNull(EarbudSelection.decode("buds,90000", 2000))
+        assertTrue(auto.newerThan(buds))
+        assertFalse(buds.newerThan(auto))
+        assertFalse(auto.newerThan(auto))
+        assertTrue(buds.newerThan(EarbudSelection("airpods", 1000)))
+        val peers = setOf("mac")
+        assertEquals(peers to peers, ClipRoute.plan(EarbudSelection.KIND, 180, "both", peers, peers, peers, 65536))
+    }
+
+    @Test fun supersededClaimCanStartAgainWithoutAFailure() {
+        val core = HandoffCore(HandoffSettings(deviceName = "phone"))
+        assertTrue(core.manualClaim(1000).isNotEmpty())
+        core.claimCancelled()
+        assertNull(core.pending)
+        assertEquals(0, core.failures)
+        assertTrue(core.manualClaim(1100).isNotEmpty())
+    }
+
+    @Test fun releaseStatusUsesBothLinksAndOldOwnerCannotOverwriteIt() {
+        val peers = setOf("mac")
+        assertEquals(peers to peers, ClipRoute.plan("airpods-release", 320, "both", peers, peers, peers, 65536))
+        assertFalse(PeerOrder.accept(41, 40, true, 2000, 2400).first)
+        assertTrue(PeerOrder.accept(41, 42, true, 2000, 2400).first)
     }
 
     @Test fun sharedSettingsNewestWins() {

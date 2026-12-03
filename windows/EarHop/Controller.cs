@@ -80,16 +80,18 @@ sealed class Controller
     {
         lock (gate)
             return peers.Values.Select(p => new HandoffPeer(p.Status.Dev, p.Status.Playing, p.Status.Ear, p.Status.Owner, p.Status.Call,
-                                                            p.SeenAt, p.PlayingSince, p.LastPlayingAt, p.Status.Att)).ToList();
+                                                            p.SeenAt, p.PlayingSince, p.LastPlayingAt, p.Status.Att,
+                                                            p.Status.Prof == "" || p.Status.Prof == (cfg.IsBuds ? "buds" : "airpods"))).ToList();
     }
 
     /// <summary>Which earbuds the device that holds them reports (its "prof"), for the Automatic earbuds choice.</summary>
-    public string? OwnerProfile()
+    public string? OwnerProfile(string? profile = null)
     {
         lock (gate)
         {
             var now = DateTime.UtcNow;
-            var p = peers.Values.FirstOrDefault(p => p.Status.Owner && (now - p.SeenAt).TotalSeconds < 10 && p.Status.Prof is "buds" or "airpods");
+            var p = peers.Values.FirstOrDefault(p => p.Status.Owner && (now - p.SeenAt).TotalSeconds < 10 &&
+                p.Status.Prof is "buds" or "airpods" && (profile == null || p.Status.Prof == profile));
             return p?.Status.Prof;
         }
     }

@@ -62,6 +62,7 @@ public static class ClipRoute
 {
     public const int MaxBle = 64 * 1024;
     private static readonly HashSet<string> Large = new() { "image", "diag" };
+    public static bool IsDeviceControl(string kind) => kind is "airpods-case" or EarbudSelection.Kind;
 
     public static (HashSet<string> Ble, HashSet<string> Wifi) Plan(string kind, int size, string mode, IEnumerable<string> wanted,
                                                                     IEnumerable<string> ble, IEnumerable<string> wifi, int maxBle = MaxBle)
@@ -77,6 +78,7 @@ public static class ClipRoute
             return (fits ? b.Except(w).ToHashSet() : new(), w);
         }
         if (!fits) return (new(), w);
+        if (IsDeviceControl(kind) && mode == "both") return (b, w);
         if (mode == "ble") return (b, b.Count == 0 ? w : new());
         return (b, w.Except(b).ToHashSet());
     }

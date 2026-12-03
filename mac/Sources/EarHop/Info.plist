@@ -17,6 +17,8 @@
         <key>CFBundleURLName</key><string>EarHop commands</string>
         <key>CFBundleURLSchemes</key><array><string>earhop</string></array>
     </dict></array>
+    <key>NSAppleEventsUsageDescription</key>
+    <string>EarHop can resume Kaset after a call and pause Kaset, Chrome or Helium when One Player at a Time is on.</string>
     <key>NSAppleScriptEnabled</key><true/>
     <key>OSAScriptingDefinition</key><string>EarHop.sdef</string>
     <key>NSBonjourServices</key>

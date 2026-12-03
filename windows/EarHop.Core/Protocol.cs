@@ -307,6 +307,13 @@ public static class PeerOrder
     {
         if (lastSeq is not int last) return (true, seq);
         int full = ble ? Widen(seq, last) : seq;
+        if (ts >= 0 && ts != long.MaxValue && lastTs >= 0)
+        {
+            // BLE rounds timestamps to seconds. A newer timestamp beyond that overlap identifies a quick restart.
+            var delta = ts - lastTs;
+            if (delta <= -1000) return (false, full);
+            if (delta >= 1000 && full <= last) return (true, seq);
+        }
         if (full > last) return (true, full);
         if (last - full > RestartGap && ts > lastTs) return (true, seq);
         return (false, full);

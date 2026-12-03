@@ -19,8 +19,8 @@ android {
         applicationId = "com.earhop.logger"
         minSdk = 26
         targetSdk = 34
-        versionCode = 16
-        versionName = "1.4.1"
+        versionCode = 18
+        versionName = "1.4.3"
     }
 
     signingConfigs {
@@ -61,5 +61,8 @@ dependencies {
     // The scanner calls androidx.core (ContextCompat) but does not bring it along; without it the camera screen crashed
     // on opening (NoClassDefFoundError, 2026-11-13). Its BarcodeEncoder also draws this device's pairing QR code.
     implementation("androidx.core:core:1.12.0")
+    // AndroidHiddenApiBypass (Apache-2.0, LSPosed): opens the AirPods' classic L2CAP control channel (PSM 0x1001), whose
+    // socket constructor is hidden. The public createL2capChannel opens Bluetooth LE channels only.
+    implementation("org.lsposed.hiddenapibypass:hiddenapibypass:4.3")
     testImplementation("junit:junit:4.13.2")
 }

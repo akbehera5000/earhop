@@ -12,7 +12,7 @@ final class EarMonitor: NSObject, CBCentralManagerDelegate {
     private let knownModels: Set<UInt16>
     private var lastRejectLog = Date.distantPast
     /// One entry per broadcasting address: in-ear count, smoothed signal strength, battery.
-    private struct Source { var count: Int; var rssi: Double; var at: Date; var budA: Int?; var budB: Int?; var cas: Int?; var casAt: Date? }
+    private struct Source { var count: Int; var rssi: Double; var at: Date; var wornSide: Beacon.Side?; var inCase: Set<Beacon.Side> = []; var leftBattery: Int?; var rightBattery: Int?; var cas: Int?; var casAt: Date? }
     private var sources: [UUID: Source] = [:]
     var onServiceUUIDs: (([CBUUID], UUID) -> Void)?
     private var lastRawLog = Date.distantPast
@@ -29,10 +29,16 @@ final class EarMonitor: NSObject, CBCentralManagerDelegate {
     private var gentle = false
     private var dutyTimer: Timer?
 
+    private var smoother = BeaconSmoother()
+
+    private(set) var wornSide: Beacon.Side?
+
     var ear: Ear {
         let fresh = sources.values.filter { Date().timeIntervalSince($0.at) < (gentle ? 6 : 2.5) }
-        guard let n = Beacon.pick(fresh.map { ($0.count, $0.rssi) }) else { return .unknown }
-        return n == 2 ? .both : (n == 1 ? .one : .none)
+        let raw = Beacon.pick(fresh.map { ($0.count, $0.rssi) }).map { n -> Ear in n == 2 ? .both : (n == 1 ? .one : .none) }
+        let shown = smoother.update(raw, now: Date())
+        wornSide = shown == .one && raw == .one ? Beacon.pickWornSide(fresh.map { ($0.wornSide, $0.rssi) }) : nil
+        return shown
     }
 
     /// The strongest recent source: your own AirPods, for battery.
@@ -46,16 +52,21 @@ final class EarMonitor: NSObject, CBCentralManagerDelegate {
         return e == .unknown ? .unknown : EarReading(ear: e, source: "airpods-beacon", confidence: .high)
     }
 
+    var inCase: Set<Beacon.Side> {
+        guard let b = strongest, Date().timeIntervalSince(b.at) < (gentle ? 6 : 2.5) else { return [] }
+        return b.inCase
+    }
+
     /// Battery of the two buds as percent, from your AirPods (the strongest recent beacon).
     var battery: (Int, Int)? {
-        guard let b = strongest, let x = b.budA, let y = b.budB else { return nil }
-        return (x * 10, y * 10)
+        guard let b = strongest, b.leftBattery != nil || b.rightBattery != nil else { return nil }
+        return (b.leftBattery.map { $0 * 10 } ?? -1, b.rightBattery.map { $0 * 10 } ?? -1)
     }
 
     /// Charging case battery as percent, when the case is reporting.
-    var caseBattery: Int? {
+    var caseBattery: CaseBattery? {
         guard let b = strongest, let c = b.cas, let at = b.casAt, Date().timeIntervalSince(at) < 60 else { return nil }
-        return c * 10
+        return CaseBattery(level: c * 10, measuredAt: Int64(at.timeIntervalSince1970 * 1000), exact: false)
     }
 
     private func startScan() {
@@ -120,12 +131,16 @@ final class EarMonitor: NSObject, CBCentralManagerDelegate {
             Log.write("ear: raw=\(md.map { String(format: "%02x", $0) }.joined()) rssi=\(rssi) model=\(String(format: "%04x", model)) state=\(ear.rawValue)")
         }
         // Each address keeps its own reading; the signal strength is smoothed so one weak packet does not move it.
+        // An unknown reading (a bud not reporting) keeps the address's last count.
         let count = ear == .both ? 2 : (ear == .one ? 1 : 0)
+        guard ear != .unknown || sources[p.identifier] != nil else { return }
         var s = sources[p.identifier] ?? Source(count: count, rssi: Double(rssi), at: Date())
-        s.count = count
+        if ear != .unknown { s.count = count }
+        s.wornSide = beacon.wornSide
         s.rssi = s.rssi * 0.7 + Double(rssi) * 0.3
         s.at = Date()
-        s.budA = beacon.budA; s.budB = beacon.budB
+        s.leftBattery = beacon.leftBattery; s.rightBattery = beacon.rightBattery
+        s.inCase = beacon.inCase
         if let c = beacon.caseLevel { s.cas = c; s.casAt = Date() }
         sources[p.identifier] = s
         sources = sources.filter { Date().timeIntervalSince($0.value.at) < 30 }

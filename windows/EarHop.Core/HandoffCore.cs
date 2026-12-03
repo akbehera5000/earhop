@@ -50,7 +50,8 @@ public abstract record HandoffAction
 }
 
 public sealed record HandoffPeer(string Name, bool Playing, Ear Ear, bool Owner, bool Call, DateTime SeenAt,
-                                 DateTime? PlayingSince, DateTime? LastPlayingAt, bool Att = false);
+                                 DateTime? PlayingSince, DateTime? LastPlayingAt, bool Att = false,
+                                 bool SameEarbuds = true);
 
 public sealed class HandoffSettings
 {
@@ -170,6 +171,10 @@ public sealed class HandoffCore
     private int Prio(string n) { int i = Settings.Priority.IndexOf(n); return i < 0 ? int.MaxValue : i; }
 
     private bool EarIn(EarReading r) => r.Ear == Ear.Both || r.Ear == Ear.One || (!Settings.RequireEar && r.Ear == Ear.Unknown);
+
+    // Worn, for taking the earbuds: with no reading here, the device holding the same earbuds knows (as in HandoffCore.swift).
+    private bool EarInForClaim(HandoffInput i, List<HandoffPeer> fresh) =>
+        EarIn(i.Ear) || (i.Ear.Ear == Ear.Unknown && fresh.Any(p => p.Owner && p.SameEarbuds && (p.Ear == Ear.Both || p.Ear == Ear.One)));
 
     private double CooldownNow => Settings.Cooldown * Math.Pow(2, Math.Min(Failures, 3));
 
@@ -298,7 +303,7 @@ public sealed class HandoffCore
             Ears.Clear();
             HoldReason = null;
             if (!i.Owner && (i.Playing || !Settings.CallNeedsPlaying) && cooled && Pending == null && !SafeMode && !ClaimBlocked
-                && i.Gate == null && EarIn(i.Ear))
+                && i.Gate == null && EarInForClaim(i, fresh))
                 output.AddRange(StartClaim("call here", false, now));
             return output;
         }
@@ -351,14 +356,14 @@ public sealed class HandoffCore
             else if (ClaimBlocked) HoldReason = "just let go, waiting for this device's audio to stop";
             else if (ownerBusy != null) HoldReason = $"{ownerBusy.Name} is still playing";
             else if (outranker != null) HoldReason = $"{outranker.Name} has priority";
-            else if (!EarIn(i.Ear)) HoldReason = "earbuds are not in your ears";
+            else if (!EarInForClaim(i, fresh)) HoldReason = "earbuds are not in your ears";
             else if (i.Gate != null) HoldReason = $"held: {i.Gate}";
             else if (!cooled) HoldReason = "cooling down after the last switch";
             else if (!playedLongEnough) HoldReason = "waiting for playback to settle";
         }
 
         if (!i.Owner && i.Playing && cooled && Pending == null && !SafeMode && !ClaimBlocked && ownerBusy == null && outranker == null
-            && EarIn(i.Ear) && playedLongEnough)
+            && EarInForClaim(i, fresh) && playedLongEnough)
         {
             if (i.Gate != null)
             {

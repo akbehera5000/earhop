@@ -22,13 +22,17 @@ enum AudioMonitor {
     }
 
     /// True when the default input device (a microphone) is in use, a sign of a call or dictation.
-    static func isMicInUse() -> Bool {
+    static func isMicInUse() -> Bool { inputIsRunning(on: nil) }
+
+    static func inputIsRunning(on address: String?, separateFromOutput: Bool = false) -> Bool {
         var dev = AudioDeviceID(0)
         var size = UInt32(MemoryLayout<AudioDeviceID>.size)
         var addr = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDefaultInputDevice,
                                               mScope: kAudioObjectPropertyScopeGlobal,
                                               mElement: kAudioObjectPropertyElementMain)
         guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size, &dev) == noErr else { return false }
+        if separateFromOutput, dev == OutputRoute.defaultOutput { return false }
+        if let address, !OutputRoute.matches(dev, address: address) { return false }
         var running: UInt32 = 0
         size = UInt32(MemoryLayout<UInt32>.size)
         addr = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyDeviceIsRunningSomewhere,
@@ -39,33 +43,54 @@ enum AudioMonitor {
     }
 
     /// Bundle ids of processes currently producing audio output, or nil if the API is unavailable.
-    static func outputApps() -> [String]? {
-        guard #available(macOS 14.2, *) else { return nil }
+    static func outputApps() -> [String]? { processActivity().apps }
+
+    static func processActivity(includeInput: Bool = false) -> (apps: [String]?, inputApps: [String]?) {
+        guard #available(macOS 14.2, *) else { return (nil, nil) }
         var addr = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyProcessObjectList,
                                               mScope: kAudioObjectPropertyScopeGlobal,
                                               mElement: kAudioObjectPropertyElementMain)
         var size: UInt32 = 0
-        guard AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size) == noErr, size > 0 else { return nil }
+        guard AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size) == noErr, size > 0 else { return (nil, nil) }
         var ids = [AudioObjectID](repeating: 0, count: Int(size) / MemoryLayout<AudioObjectID>.size)
-        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size, &ids) == noErr else { return nil }
+        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size, &ids) == noErr else { return (nil, nil) }
         var apps: [String] = []
+        var inputApps: [String] = []
         for id in ids {
             var running: UInt32 = 0
             var s = UInt32(MemoryLayout<UInt32>.size)
             var a = AudioObjectPropertyAddress(mSelector: kAudioProcessPropertyIsRunningOutput,
                                                mScope: kAudioObjectPropertyScopeGlobal,
                                                mElement: kAudioObjectPropertyElementMain)
-            guard AudioObjectGetPropertyData(id, &a, 0, nil, &s, &running) == noErr, running != 0 else { continue }
+            let output = AudioObjectGetPropertyData(id, &a, 0, nil, &s, &running) == noErr && running != 0
+            var input = false
+            if includeInput {
+                a.mSelector = kAudioProcessPropertyIsRunningInput
+                s = UInt32(MemoryLayout<UInt32>.size)
+                input = AudioObjectGetPropertyData(id, &a, 0, nil, &s, &running) == noErr && running != 0
+            }
+            if input {
+                // A system-audio tap can report active input with no recording device.
+                a.mSelector = kAudioProcessPropertyDevices
+                a.mScope = kAudioObjectPropertyScopeInput
+                var inputDeviceBytes: UInt32 = 0
+                input = AudioObjectGetPropertyDataSize(id, &a, 0, nil, &inputDeviceBytes) == noErr && inputDeviceBytes > 0
+                a.mScope = kAudioObjectPropertyScopeGlobal
+            }
+            guard output || input else { continue }
             var cf: Unmanaged<CFString>?
             var bs = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
             a.mSelector = kAudioProcessPropertyBundleID
+            let name: String
             if AudioObjectGetPropertyData(id, &a, 0, nil, &bs, &cf) == noErr, let b = cf?.takeRetainedValue() as String?, !b.isEmpty {
-                apps.append(b)
+                name = b
             } else {
-                apps.append("unknown")
+                name = "unknown"
             }
+            if output { apps.append(name) }
+            if input { inputApps.append(name) }
         }
-        return apps
+        return (apps, includeInput ? inputApps : nil)
     }
 
     /// Posting a media key needs the Accessibility permission. Rebuilding the app resets it, so check and ask.
@@ -138,15 +163,150 @@ enum MediaControl {
         return a.isEmpty ? "none" : a.map { $0.split(separator: ".").last.map(String.init) ?? $0 }.joined(separator: ",")
     }
 
-    static func pausePlayback() { command(pause, wantPlaying: false) }
-    static func resumePlayback() { command(play, wantPlaying: true) }
+    static func pausePlayback() { remember(paused: true); command(pause, wantPlaying: false) }
+    static func resumePlayback() { remember(paused: false); command(play, wantPlaying: true) }
 
-    private static func command(_ cmd: Int32, wantPlaying: Bool) {
+    static func pauseForAudioRouteChange() -> Int? {
+        guard command(pause, wantPlaying: false, explicitOnly: true) else { return nil }
+        remember(paused: true)
+        return generation
+    }
+
+    static func canResumeAfterAudioRouteChange(_ ticket: Int) -> Bool {
+        generation == ticket && lastMediaKeyAt <= pausedAt
+    }
+
+    static func resumeAfterAudioRouteChange(_ ticket: Int) -> Bool {
+        guard canResumeAfterAudioRouteChange(ticket),
+              command(play, wantPlaying: true, explicitOnly: true) else { return false }
+        remember(paused: false)
+        return true
+    }
+
+    static let kasetBundleIdentifier = "com.sertacozercan.Kaset"
+
+    static func resumeAfterCall(_ ticket: Int, kasetPID: pid_t?, routeReady: @escaping () -> Bool) -> Bool {
+        if let kasetPID, canResumeAfterAudioRouteChange(ticket) {
+            sendKasetCommand(0x706C6179, to: kasetPID, stillNeeded: { // play
+                canResumeAfterAudioRouteChange(ticket) && !isPlaying() && routeReady()
+            }) { status in
+                guard canResumeAfterAudioRouteChange(ticket) && routeReady() else { return }
+                if status == noErr {
+                    Log.write("media: sent Play directly to Kaset after call")
+                    generation += 1
+                    remember(paused: false)
+                } else if !isPlaying() {
+                    _ = resumeAfterAudioRouteChange(ticket)
+                }
+            }
+            return true
+        }
+        let sources = pausedApps
+        guard resumeAfterAudioRouteChange(ticket) else { return false }
+        let resumedGeneration = generation
+        let resumedAt = Date()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
+            guard generation == resumedGeneration, lastMediaKeyAt <= resumedAt,
+                  !isPlaying(), routeReady() else { return }
+            let current = SoundFilter.fixedPairPlayback(AudioMonitor.outputApps() ?? [])
+            guard !sources.isEmpty, !current.isEmpty,
+                  PausedApps.playing(current, paused: sources).isEmpty else { return }
+            Log.write("media: retrying Play after call on the same output source")
+            _ = command(play, wantPlaying: true, explicitOnly: true)
+        }
+        return true
+    }
+
+    static func kasetIsPlaying(_ finished: @escaping (Bool) -> Void) {
+        guard let player = NSRunningApplication.runningApplications(withBundleIdentifier: kasetBundleIdentifier).first else {
+            finished(false)
+            return
+        }
+        let pid = player.processIdentifier
+        DispatchQueue.global(qos: .userInitiated).async {
+            let target = NSAppleEventDescriptor(processIdentifier: pid)
+            let event = NSAppleEventDescriptor(eventClass: 0x4B617374, eventID: 0x696E666F, targetDescriptor: target,
+                                               returnID: AEReturnID(kAutoGenerateReturnID), transactionID: AETransactionID(kAnyTransactionID))
+            let reply = try? event.sendEvent(options: [.waitForReply, .neverInteract], timeout: 1)
+            let json = reply?.paramDescriptor(forKeyword: AEKeyword(keyDirectObject))?.stringValue?.data(using: .utf8)
+            let state = json.flatMap { (try? JSONSerialization.jsonObject(with: $0)) as? [String: Any] }
+            let playing = state?["isPlaying"] as? Bool == true
+            DispatchQueue.main.async { finished(playing) }
+        }
+    }
+
+    static func sendKasetCommand(_ eventID: AEEventID, to pid: pid_t, stillNeeded: @escaping () -> Bool,
+                                 finished: @escaping (OSStatus) -> Void) {
+        let eventClass: AEEventClass = 0x4B617374 // Kast
+        DispatchQueue.global(qos: .userInitiated).async {
+            let target = NSAppleEventDescriptor(processIdentifier: pid)
+            let permission = AEDeterminePermissionToAutomateTarget(target.aeDesc, eventClass, eventID, true)
+            DispatchQueue.main.async {
+                guard stillNeeded() else { return }
+                guard permission == noErr, NSRunningApplication(processIdentifier: pid)?.bundleIdentifier == kasetBundleIdentifier else {
+                    Log.write("media: Kaset automation unavailable (\(permission))")
+                    finished(permission == noErr ? OSStatus(procNotFound) : permission)
+                    return
+                }
+                let event = NSAppleEventDescriptor(eventClass: eventClass, eventID: eventID, targetDescriptor: target,
+                                                   returnID: AEReturnID(kAutoGenerateReturnID), transactionID: AETransactionID(kAnyTransactionID))
+                do {
+                    _ = try event.sendEvent(options: [.noReply, .neverInteract], timeout: 1)
+                    finished(noErr)
+                } catch {
+                    let code = (error as NSError).code
+                    Log.write("media: Kaset command failed (\(code))")
+                    finished(OSStatus(clamping: code))
+                }
+            }
+        }
+    }
+
+    /// The apps that were producing sound when EarHop paused them, and when. Browsers keep (and reopen) their output
+    /// after a pause without making a sound; that once counted as new playback and took the earbuds from the phone
+    /// (2026-11-30). See `PausedApps`.
+    private(set) static var pausedApps: Set<String> = []
+    private(set) static var pausedAt = Date.distantPast
+
+    private static func remember(paused: Bool) {
+        pausedApps = paused ? Set(AudioMonitor.outputApps() ?? []) : []
+        pausedAt = paused ? Date() : .distantPast
+    }
+
+    private static var lastActionSeen = Date.distantPast
+
+    private static var lastMediaKeyAt: Date {
+        let type = CGEventType(rawValue: 14) ?? .keyDown
+        return Date().addingTimeInterval(-CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: type))
+    }
+
+    /// Called every tick: a paused app is released when the user presses a media key, or presses a key or clicks while
+    /// that app is in front. Typing in another app (a chat, an editor) does not release it.
+    static func checkUserAction() {
+        guard !pausedApps.isEmpty else { return }
+        func ago(_ t: CGEventType) -> Date {
+            Date().addingTimeInterval(-CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: t))
+        }
+        let mediaKeyAt = lastMediaKeyAt
+        let actionAt = [ago(.keyDown), ago(.leftMouseDown), ago(.rightMouseDown), ago(.otherMouseDown)].max() ?? .distantPast
+        defer { lastActionSeen = max(actionAt, lastActionSeen) }
+        let front = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+        let mediaKey = mediaKeyAt > pausedAt
+        let actedInApp = actionAt > pausedAt && actionAt > lastActionSeen && PausedApps.belongs(front, to: pausedApps)
+        if mediaKey || actedInApp {
+            Log.write("media: \(mediaKey ? "media key" : "you used \(front ?? "the app")"), paused apps count as playing again")
+            pausedApps = []
+        }
+    }
+
+    @discardableResult
+    private static func command(_ cmd: Int32, wantPlaying: Bool, explicitOnly: Bool = false) -> Bool {
+        if explicitOnly && (useKeyOnly || send == nil) { return false }
         generation += 1
         guard !useKeyOnly, let send = send else {
             Log.write("media: Play/Pause key (\(wantPlaying ? "play" : "pause"))")
             AudioMonitor.sendPlayPause()
-            return
+            return true
         }
         let gen = generation
         let ok = send(cmd, nil)
@@ -156,22 +316,146 @@ enum MediaControl {
             guard gen == generation, isPlaying() != wantPlaying else { return }
             Log.write("media: output still \(wantPlaying ? "silent" : "open") 6 s after explicit \(wantPlaying ? "play" : "pause") (apps: \(appNames())); no key is sent")
         }
+        return ok
     }
 }
 
-/// Decides when microphone use is a real call. Dictation, voice tools and a meeting app with an idle open microphone
-/// use the microphone without sound coming out, so a call needs the microphone and the speaker busy together for 2 s.
-/// It ends once the microphone has been free for 2 s (a call can be silent for a moment, so output alone does not end it).
-struct CallDetector {
-    private var bothSince: Date?
-    private var micFreeSince: Date?
-    private(set) var inCall = false
+struct MicrophonePause {
+    private(set) var microphone: Bool?
+    private var microphoneQuietSince: TimeInterval?
+    private var lastPlayback = -Double.infinity
+    private var playbackSources: Set<String> = []
+    var resumeTicket: Int?
+    private var quietSince: TimeInterval?
+    private var stereo = MediaRouteHold()
 
-    mutating func update(now: Date, mic: Bool, output: Bool) -> Bool {
-        if mic && output { if bothSince == nil { bothSince = now } } else { bothSince = nil }
-        if mic { micFreeSince = nil } else if micFreeSince == nil { micFreeSince = now }
-        if !inCall, let s = bothSince, now.timeIntervalSince(s) >= 2 { inCall = true }
-        if inCall, let f = micFreeSince, now.timeIntervalSince(f) >= 2 { inCall = false }
-        return inCall
+    mutating func resumeIfReady(stereoReady: Bool, now: TimeInterval) -> Int? {
+        guard resumeTicket != nil else { return nil }
+        if microphone == false {
+            if quietSince == nil { quietSince = now }
+            if now - (quietSince ?? now) >= 5 { cancelResume(); return nil }
+        } else {
+            quietSince = nil
+        }
+        // Core Audio can report stereo before the AirPods finish switching profiles.
+        guard stereo.update(ready: microphone == false && stereoReady, now: now, interval: 0.85) else { return nil }
+        let ticket = resumeTicket
+        cancelResume()
+        return ticket
+    }
+
+    mutating func armResume(_ ticket: Int) {
+        cancelResume()
+        if !playbackSources.isEmpty { resumeTicket = ticket }
+    }
+
+    mutating func cancelResume() {
+        resumeTicket = nil
+        quietSince = nil
+        stereo = MediaRouteHold()
+    }
+
+    mutating func update(mic: Bool?, airPodsMedia: Bool, now: TimeInterval,
+                         outputApps: [String] = [], inputApps: [String] = []) -> Bool {
+        guard let mic else {
+            microphone = nil
+            microphoneQuietSince = nil
+            lastPlayback = -.infinity
+            playbackSources = []
+            return false
+        }
+        // Voice tools can briefly reopen their input while starting capture.
+        if mic || microphone != true { microphoneQuietSince = nil }
+        else if microphoneQuietSince == nil { microphoneQuietSince = now }
+        let capturing = mic || microphoneQuietSince.map { now - $0 < 0.5 } == true
+        defer { microphone = capturing }
+        let sources = Set(SoundFilter.fixedPairPlayback(outputApps).filter {
+            $0 != "unknown" && !SoundFilter.ignored($0, inputApps)
+        })
+        // shortcut: Core Audio sees audible sources, upgrade when macOS exposes the media session identity.
+        if resumeTicket != nil && !sources.isSubset(of: playbackSources) { cancelResume() }
+        // The audio route can briefly lose its output stream before capture becomes visible.
+        if airPodsMedia && (!capturing || microphone == false) {
+            lastPlayback = now
+            if resumeTicket == nil { playbackSources = sources }
+        }
+        guard capturing else { return false }
+        let shouldPause = microphone == false && now - lastPlayback <= 1.5
+        lastPlayback = -.infinity
+        return shouldPause
+    }
+}
+
+/// Call priority needs duplex activity from the same recognized call app.
+struct CallDetector {
+    private var callApp: String?
+    private var confirmedAt = Date.distantPast
+
+    mutating func update(now: Date, input: [String], output: [String], meetingApps: [String]) -> Bool {
+        if let app = meetingApps.first(where: {
+            let app = [$0]
+            return input.contains { SoundFilter.ignored($0, app) } && output.contains { SoundFilter.ignored($0, app) }
+        }) {
+            callApp = app
+            confirmedAt = now
+        } else if let callApp, now.timeIntervalSince(confirmedAt) < 2,
+                  input.contains(where: { SoundFilter.ignored($0, [callApp]) }) {
+            confirmedAt = now
+        }
+        return callApp != nil && now.timeIntervalSince(confirmedAt) < 2
+    }
+}
+
+/// Apps EarHop paused do not count as playing again, even with their output open, until the user presses a media key or
+/// uses that app (a key or a click while it is in front), or EarHop plays them itself. Pure, tested by the self test.
+enum PausedApps {
+    /// The apps with open output that count as playing: all except the ones EarHop paused and not yet released.
+    static func playing(_ apps: [String], paused: Set<String>) -> [String] {
+        apps.filter { !paused.contains($0) }
+    }
+
+    /// Whether the app in front is one of the paused apps or the app they belong to ("net.example.browser" for its
+    /// audio process "net.example.browser.helper").
+    static func belongs(_ front: String?, to paused: Set<String>) -> Bool {
+        guard let f = front, !f.isEmpty else { return false }
+        return paused.contains { $0 == f || $0.hasPrefix(f + ".") }
+    }
+}
+
+/// Processes whose sound never counts as playback. macOS plays alert and notification sounds through
+/// systemsoundserverd (each one switched the earbuds, 2026-11-30); an equalizer only carries other apps' sound, which
+/// those apps' own output already shows. Pure, tested by the self test.
+enum SoundFilter {
+    static let notPlayback: Set<String> = ["systemsoundserverd", "usernoted", "com.apple.UserNotificationCenter",
+                                           "com.apple.notificationcenterui", "com.andreypudov.coreeq"]
+    static func playback(_ apps: [String]) -> [String] { apps.filter { !notPlayback.contains($0) } }
+
+    private static let fixedPairSystemSounds: Set<String> = [
+        "com.apple.PowerChime", "com.apple.controlcenter", "com.apple.systemuiserver", "com.apple.universalaccessd"
+    ]
+
+    static func fixedPairPlayback(_ apps: [String]) -> [String] {
+        playback(apps).filter { !fixedPairSystemSounds.contains($0) }
+    }
+
+    /// Apps that never switch the earbuds (Settings, Switching). An app counts as ignored with its helper processes:
+    /// browsers play from "<app id>.helper" and the like, so an exact match never caught them (2026-12-01).
+    static func ignored(_ app: String, _ list: [String]) -> Bool {
+        list.contains { app == $0 || app.hasPrefix($0 + ".") }
+    }
+}
+
+struct FixedPairMediaGate {
+    private var since: TimeInterval?
+    private var known = false
+
+    mutating func update(output: Bool, apps: [String]?, now: TimeInterval) -> Bool {
+        guard output, apps?.isEmpty != true else {
+            since = nil
+            return false
+        }
+        let identified = apps?.contains { $0 != "unknown" } ?? false
+        if since == nil || identified != known { since = now; known = identified }
+        return now - (since ?? now) >= (identified ? 0.75 : 1.75)
     }
 }

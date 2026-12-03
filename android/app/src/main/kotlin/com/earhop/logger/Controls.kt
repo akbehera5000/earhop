@@ -24,10 +24,11 @@ object Motion {
     @SuppressLint("ClickableViewAccessibility")
     fun springy(v: View, depth: Float = 0.94f) {
         v.setOnTouchListener { view, e ->
+            if (!ValueAnimator.areAnimatorsEnabled()) return@setOnTouchListener false
             when (e.actionMasked) {
                 MotionEvent.ACTION_DOWN -> view.animate().scaleX(depth).scaleY(depth).setDuration(90).setInterpolator(DecelerateInterpolator()).start()
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL ->
-                    view.animate().scaleX(1f).scaleY(1f).setDuration(420).setInterpolator(OvershootInterpolator(4f)).start()
+                    view.animate().scaleX(1f).scaleY(1f).setDuration(260).setInterpolator(OvershootInterpolator(1.4f)).start()
             }
             false
         }
@@ -35,6 +36,7 @@ object Motion {
 
     /** A quick squash and stretch, for a choice that just landed. */
     fun jelly(v: View) {
+        if (!ValueAnimator.areAnimatorsEnabled()) return
         ValueAnimator.ofFloat(0f, 1f).apply {
             duration = 520
             addUpdateListener {
@@ -62,10 +64,20 @@ class ControlColors(val text: Int, val sub: Int, val fill: Int, val line: Int, v
  * Noise control as three round buttons on a line: Active Noise Canceling, Off, Ambient Sound. The white highlight
  * slides to the chosen one with a spring, glows under the finger and wobbles when it lands.
  */
-class NoiseSelector(ctx: Context, private val density: Float, private val c: ControlColors, private val onPick: (String) -> Unit) : View(ctx) {
-    val modes = listOf("anc", "off", "ambient")
-    private val labels = listOf(listOf("Active Noise", "Canceling"), listOf("Off"), listOf("Ambient", "Sound"))
-    private val words = listOf("Active noise canceling", "Off", "Ambient sound")
+class NoiseSelector(ctx: Context, private val density: Float, private val c: ControlColors,
+                    /** Galaxy Buds by default; AirPods pass ["off", "anc", "transparency", "adaptive"]. */
+                    val modes: List<String> = listOf("anc", "off", "ambient"),
+                    private val onPick: (String) -> Unit) : View(ctx) {
+    private val labels = modes.map {
+        when (it) {
+            "anc" -> if (modes.size > 3) listOf("Noise", "Cancellation") else listOf("Active Noise", "Canceling")
+            "ambient" -> listOf("Ambient", "Sound"); "transparency" -> listOf("Transpa-", "rency"); "adaptive" -> listOf("Adaptive")
+            else -> listOf("Off")
+        }
+    }
+    private val words = modes.map {
+        when (it) { "anc" -> "Noise cancellation"; "ambient" -> "Ambient sound"; "transparency" -> "Transparency"; "adaptive" -> "Adaptive"; else -> "Off" }
+    }
     private fun dp(v: Float) = v * density
     private val r get() = dp(28f)
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
@@ -75,6 +87,7 @@ class NoiseSelector(ctx: Context, private val density: Float, private val c: Con
         private set
     private var pos = -1f
     private var wobble = 0f
+    private var wobbleAnim: ValueAnimator? = null
     private var pressed = -1
     private var press = 0f
     private var anim: ValueAnimator? = null
@@ -95,19 +108,21 @@ class NoiseSelector(ctx: Context, private val density: Float, private val c: Con
         if (pos < 0 || !animate || !isShown) { pos = i.toFloat(); invalidate(); return }
         anim?.cancel()
         anim = Motion.spring(pos, i.toFloat()) { pos = it; invalidate() }
-        ValueAnimator.ofFloat(0f, 1f).apply { duration = 560; addUpdateListener { wobble = it.animatedValue as Float; invalidate() }; start() }
+        // One wobble at a time: a new one used to start beside the old one and the two fought (looked glitchy).
+        wobbleAnim?.cancel()
+        wobbleAnim = ValueAnimator.ofFloat(0f, 1f).apply { duration = 560; addUpdateListener { wobble = it.animatedValue as Float; invalidate() }; start() }
     }
 
     override fun onMeasure(w: Int, h: Int) = setMeasuredDimension(MeasureSpec.getSize(w), dp(132f).toInt())
 
-    private fun cx(i: Float) = width * (0.18f + 0.32f * i)
+    private fun cx(i: Float) = width * (0.18f + 0.64f * i / (modes.size - 1))
     private val cy get() = dp(36f)
 
     override fun onDraw(cv: Canvas) {
         // The line joining the three.
         paint.style = Paint.Style.STROKE; paint.strokeWidth = dp(2f); paint.color = c.line
-        cv.drawLine(cx(0f), cy, cx(2f), cy, paint)
-        for (i in 0..2) {
+        cv.drawLine(cx(0f), cy, cx((modes.size - 1).toFloat()), cy, paint)
+        for (i in modes.indices) {
             paint.style = Paint.Style.FILL; paint.color = c.fill
             val s = if (i == pressed) 1f - 0.08f * press else 1f
             cv.drawCircle(cx(i.toFloat()), cy, r * s, paint)
@@ -125,7 +140,7 @@ class NoiseSelector(ctx: Context, private val density: Float, private val c: Con
             cv.drawCircle(x, cy, r * (if (pressed == Math.round(pos)) 1f - 0.08f * press else 1f), paint)
             cv.restore()
         }
-        for (i in 0..2) {
+        for (i in modes.indices) {
             val near = pos >= 0 && Math.abs(pos - i) < 0.5f
             icon(cv, i, cx(i.toFloat()), cy, if (near) c.onSelected else c.text)
             label.color = if (enabledChoice) c.text else c.sub
@@ -135,9 +150,21 @@ class NoiseSelector(ctx: Context, private val density: Float, private val c: Con
 
     private fun icon(cv: Canvas, i: Int, x: Float, y: Float, color: Int) {
         paint.color = color; paint.strokeWidth = dp(2f)
-        when (i) {
-            0 -> { paint.style = Paint.Style.STROKE; cv.drawCircle(x, y, r * 0.42f, paint); paint.style = Paint.Style.FILL; cv.drawCircle(x, y, r * 0.17f, paint) }
-            1 -> { paint.style = Paint.Style.STROKE; cv.drawCircle(x, y, r * 0.32f, paint); paint.style = Paint.Style.FILL; cv.drawCircle(x, y, r * 0.13f, paint) }
+        when (modes[i]) {
+            "adaptive" -> {
+                paint.style = Paint.Style.STROKE; cv.drawCircle(x, y, r * 0.42f, paint)
+                paint.style = Paint.Style.FILL
+                for (k in 0 until 8) {
+                    val a = Math.PI * 2 * k / 8
+                    cv.drawCircle(x + (Math.cos(a) * r * 0.24).toFloat(), y + (Math.sin(a) * r * 0.24).toFloat(), dp(1.3f), paint)
+                }
+            }
+            "anc" -> { paint.style = Paint.Style.STROKE; cv.drawCircle(x, y, r * 0.42f, paint); paint.style = Paint.Style.FILL; cv.drawCircle(x, y, r * 0.17f, paint) }
+            // Off: an empty ring crossed by a slash, so it never looks like noise cancelling (ring and dot).
+            "off" -> {
+                paint.style = Paint.Style.STROKE; cv.drawCircle(x, y, r * 0.36f, paint)
+                cv.drawLine(x - r * 0.3f, y + r * 0.3f, x + r * 0.3f, y - r * 0.3f, paint)
+            }
             else -> {
                 paint.style = Paint.Style.FILL
                 for (k in 0 until 8) {
@@ -163,7 +190,7 @@ class NoiseSelector(ctx: Context, private val density: Float, private val c: Con
         if (!enabledChoice) return false
         when (e.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
-                pressed = (0..2).minByOrNull { Math.abs(e.x - cx(it.toFloat())) }!!
+                pressed = modes.indices.minByOrNull { Math.abs(e.x - cx(it.toFloat())) }!!
                 if (Math.abs(e.x - cx(pressed.toFloat())) > r * 1.6f) { pressed = -1; return false }
                 parent?.requestDisallowInterceptTouchEvent(true)
                 pressAnim(1f)
@@ -184,12 +211,17 @@ class NoiseSelector(ctx: Context, private val density: Float, private val c: Con
     // Accessibility: one action per mode.
     override fun onInitializeAccessibilityNodeInfo(info: AccessibilityNodeInfo) {
         super.onInitializeAccessibilityNodeInfo(info)
-        modes.forEachIndexed { i, _ -> info.addAction(AccessibilityNodeInfo.AccessibilityAction(1000 + i, words[i])) }
+        if (enabledChoice) modes.forEachIndexed { i, _ ->
+            info.addAction(AccessibilityNodeInfo.AccessibilityAction(1000 + i, words[i]))
+        }
     }
 
     override fun performAccessibilityAction(action: Int, args: Bundle?): Boolean {
-        if (action in 1000..1002 && enabledChoice) { val m = modes[action - 1000]; setMode(m); onPick(m); return true }
-        return super.performAccessibilityAction(action, args)
+        val mode = modes.getOrNull(action - 1000)
+        if (!enabledChoice || mode == null) return super.performAccessibilityAction(action, args)
+        setMode(mode)
+        onPick(mode)
+        return true
     }
 }
 
@@ -214,6 +246,7 @@ class EqButtons(ctx: Context, private val density: Float, private val c: Control
         private set
     private var pos = -1f
     private var wobble = 0f
+    private var wobbleAnim: ValueAnimator? = null
     private var pressed = -1
     private var press = 0f
     private var anim: ValueAnimator? = null
@@ -233,7 +266,9 @@ class EqButtons(ctx: Context, private val density: Float, private val c: Control
         if (pos < 0 || !animate || !isShown) { pos = i.toFloat(); invalidate(); return }
         anim?.cancel()
         anim = Motion.spring(pos, i.toFloat()) { pos = it; invalidate() }
-        ValueAnimator.ofFloat(0f, 1f).apply { duration = 560; addUpdateListener { wobble = it.animatedValue as Float; invalidate() }; start() }
+        // One wobble at a time: a new one used to start beside the old one and the two fought (looked glitchy).
+        wobbleAnim?.cancel()
+        wobbleAnim = ValueAnimator.ofFloat(0f, 1f).apply { duration = 560; addUpdateListener { wobble = it.animatedValue as Float; invalidate() }; start() }
     }
 
     override fun onMeasure(w: Int, h: Int) = setMeasuredDimension(MeasureSpec.getSize(w), dp(88f).toInt())
@@ -470,6 +505,7 @@ open class SpringCard(ctx: Context, private val radius: Float, private val depth
     }
 
     override fun dispatchTouchEvent(e: MotionEvent): Boolean {
+        if (!ValueAnimator.areAnimatorsEnabled()) return super.dispatchTouchEvent(e)
         when (e.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 gx = e.x; gy = e.y
@@ -477,8 +513,8 @@ open class SpringCard(ctx: Context, private val radius: Float, private val depth
                 glowTo(1f, 140)
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                animate().scaleX(1f).scaleY(1f).setDuration(480).setInterpolator(OvershootInterpolator(3.5f)).start()
-                glowTo(0f, 420)
+                animate().scaleX(1f).scaleY(1f).setDuration(280).setInterpolator(OvershootInterpolator(1.4f)).start()
+                glowTo(0f, 220)
             }
         }
         val handled = super.dispatchTouchEvent(e)
@@ -505,6 +541,7 @@ open class SpringCard(ctx: Context, private val radius: Float, private val depth
  * with a bounce when let go. Works on short pages too, which cannot scroll at all.
  */
 class SpringScrollView(ctx: Context) : android.widget.ScrollView(ctx) {
+    var onStretch: (() -> Unit)? = null
     private val slop = android.view.ViewConfiguration.get(ctx).scaledTouchSlop
     private val density = ctx.resources.displayMetrics.density
     private var downY = 0f
@@ -517,6 +554,7 @@ class SpringScrollView(ctx: Context) : android.widget.ScrollView(ctx) {
     private fun atBottom() = !canScrollVertically(1)
 
     override fun onInterceptTouchEvent(e: MotionEvent): Boolean {
+        if (!ValueAnimator.areAnimatorsEnabled()) return super.onInterceptTouchEvent(e)
         when (e.actionMasked) {
             MotionEvent.ACTION_DOWN -> { downY = e.y; lastY = e.y; back?.cancel(); pull = getChildAt(0)?.translationY ?: 0f }
             MotionEvent.ACTION_MOVE -> {
@@ -528,6 +566,7 @@ class SpringScrollView(ctx: Context) : android.widget.ScrollView(ctx) {
     }
 
     override fun onTouchEvent(e: MotionEvent): Boolean {
+        if (!ValueAnimator.areAnimatorsEnabled()) return super.onTouchEvent(e)
         val child = getChildAt(0) ?: return super.onTouchEvent(e)
         when (e.actionMasked) {
             MotionEvent.ACTION_MOVE -> {
@@ -538,17 +577,24 @@ class SpringScrollView(ctx: Context) : android.widget.ScrollView(ctx) {
                     // Stretching gets harder the further it goes; pushing back moves it freely.
                     val k = if (pull * dy > 0) 0.5f / (1f + Math.abs(pull) / (240 * density)) else 1f
                     val next = pull + dy * k
-                    if (pull != 0f && Math.signum(next) != Math.signum(pull)) { pull = 0f; child.translationY = 0f; pulling = false; return super.onTouchEvent(e) }
+                    if (pull != 0f && Math.signum(next) != Math.signum(pull)) {
+                        pull = 0f; child.translationY = 0f; pulling = false; onStretch?.invoke()
+                        return super.onTouchEvent(e)
+                    }
                     pull = next
                     child.translationY = pull
+                    onStretch?.invoke()
                     return true
                 }
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> if (pulling || pull != 0f) {
                 pulling = false
                 back = ValueAnimator.ofFloat(pull, 0f).apply {
-                    duration = 560; interpolator = OvershootInterpolator(2.2f)
-                    addUpdateListener { child.translationY = it.animatedValue as Float }
+                    duration = 320; interpolator = OvershootInterpolator(1.2f)
+                    addUpdateListener {
+                        child.translationY = it.animatedValue as Float
+                        onStretch?.invoke()
+                    }
                     start()
                 }
                 pull = 0f

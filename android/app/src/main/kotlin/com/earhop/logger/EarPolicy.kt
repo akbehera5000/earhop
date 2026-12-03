@@ -25,6 +25,9 @@ class EarPolicy(
 
     fun clear() { pausedAt = 0L }
 
+    /** Another pair became active: its first reading is a baseline, not a removal or a return of the old pair. */
+    fun newPair() { pausedAt = 0L; lastKnownEar = "unknown"; lastKnownAt = 0L }
+
     fun update(now: Long, ear: String, playing: Boolean, owner: Boolean): Action {
         if (playing) lastPlayingAt = now
         val wasEar = lastKnownEar
@@ -62,6 +65,63 @@ class EarPolicy(
 
 /** Chooses which AirPods beacons count. Pure, so it can be unit tested. */
 object BeaconPick {
+    enum class Side {
+        LEFT, RIGHT;
+        fun opposite() = if (this == LEFT) RIGHT else LEFT
+    }
+
+    fun broadcastingSide(status: Int) = if (status and 0x20 != 0) Side.LEFT else Side.RIGHT
+
+    fun sideAtRemoval(broadcasting: Side, first: AacpProtocol.Msg.Ear): Side? = when {
+        first.primary == 0 && first.secondary == 1 -> broadcasting
+        first.primary == 1 && first.secondary == 0 -> broadcasting.opposite()
+        else -> null
+    }
+
+    fun batteryLevels(status: Int, pods: Int): Pair<Int, Int> {
+        fun level(value: Int) = if (value <= 10) value * 10 else -1
+        val primary = level(pods and 0x0F)
+        val other = level(pods shr 4)
+        return if (broadcastingSide(status) == Side.LEFT) primary to other else other to primary
+    }
+
+    fun inCase(status: Int): Set<Side> {
+        val primary = broadcastingSide(status)
+        val placed = when {
+            status and 0x04 != 0 -> setOf(Side.LEFT, Side.RIGHT)
+            status and 0x40 != 0 -> return setOf(primary)
+            status and 0x10 != 0 -> setOf(primary.opposite())
+            else -> return emptySet()
+        }
+        return placed.filterTo(mutableSetOf()) {
+            status and (if (it == primary) 0x02 else 0x08) == 0
+        }
+    }
+
+    fun wornSide(status: Int, count: Int?): Side? {
+        if (count != 1) return null
+        if (status and 0x50 != 0) inCase(status).singleOrNull()?.let { return it.opposite() }
+        val leftIn = if (status and 0x20 != 0) status and 0x02 != 0 else status and 0x08 != 0
+        return if (leftIn) Side.LEFT else Side.RIGHT
+    }
+
+    fun pickWornSide(sources: List<Pair<Side?, Double>>): Side? {
+        val top = sources.maxOfOrNull { it.second } ?: return null
+        return sources.filter { it.second >= top - 8 }.mapNotNull { it.first }.distinct().singleOrNull()
+    }
+
+    /**
+     * In-ear count from the beacon's status and battery bytes, or null when unknown: a bud whose battery reads 0xF is
+     * not reporting, so its in-ear flag says nothing (a false "one" paused and resumed with both in, 2026-12-01).
+     */
+    fun inEar(status: Int, pods: Int): Int? {
+        var n = 0
+        if (status and 0x02 != 0) n++
+        if (status and 0x08 != 0) n++
+        val silentBud = (pods shr 4) > 10 || (pods and 0x0F) > 10
+        return if (n == 2 || !silentBud) n else null
+    }
+
     /**
      * Your own AirPods are the strongest signal nearby. Only sources within 8 dB of the strongest (smoothed) signal
      * count, so a weaker pair (someone else's) cannot change the reading. Among those the lowest in-ear count wins,

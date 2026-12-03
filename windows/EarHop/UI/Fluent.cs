@@ -6,6 +6,7 @@ using System.Windows.Media;
 using Microsoft.Win32;
 using WpfApp = System.Windows.Application;
 using WpfColor = System.Windows.Media.Color;
+using SystemColors = System.Windows.SystemColors;
 
 using Brush = System.Windows.Media.Brush;
 using Brushes = System.Windows.Media.Brushes;
@@ -40,8 +41,9 @@ static class Fluent
     public static bool HasBackdrop => Environment.OSVersion.Version.Build >= 22621;
 
     private static bool started;
+    private static string theme = "system";
 
-    public static void Start(bool buds)
+    public static void Start(bool buds, string appearance = "system")
     {
         if (WpfApp.Current == null) new WpfApp { ShutdownMode = ShutdownMode.OnExplicitShutdown };
         if (!started)
@@ -54,14 +56,14 @@ static class Fluent
                     WpfApp.Current?.Dispatcher.BeginInvoke(() => Apply(Accent == BudsViolet));
             };
         }
-        Apply(buds);
+        Apply(buds, appearance);
     }
 
     /// <summary>Sets the light or dark tokens and the accent for the chosen earbuds.</summary>
-    public static void Apply(bool buds)
+    public static void Apply(bool buds, string? appearance = null)
     {
-        // EarHop is always black (like the Android app's dark look), whatever the Windows mode.
-        Dark = true;
+        if (appearance != null) theme = appearance;
+        Dark = theme == "dark" || theme != "light" && SystemDark();
         Accent = buds ? BudsViolet : AirPodsBlue;
         var r = WpfApp.Current!.Resources;
         void Set(string key, WpfColor c) { r[key] = Frozen(c); r[key + "Color"] = c; }
@@ -127,7 +129,19 @@ static class Fluent
         Set("Accent", Accent);
         Set("AccentHover", A(0xE6, Accent));
         Set("AccentPressed", A(0xCC, Accent));
-        Set("OnAccent", white);
+        Set("OnAccent", black);
+        if (SystemParameters.HighContrast)
+        {
+            WpfColor fg = SystemColors.WindowTextColor, bg = SystemColors.WindowColor;
+            foreach (var key in new[] { "Base", "FlyoutBase", "Card", "CardSolid", "Control", "ControlHover",
+                "ControlPressed", "SubtleHover", "SubtlePressed", "InputFill", "InputFocus" }) Set(key, bg);
+            foreach (var key in new[] { "Text1", "Text2", "Text3", "CardStroke", "CardStrokeHi", "ControlStroke",
+                "ControlStrokeBottom", "Divider", "TrackOffStroke", "KnobOff", "Warning", "Danger", "StateOn",
+                "StateOff", "AccentText" }) Set(key, fg);
+            foreach (var key in new[] { "Accent", "AccentHover", "AccentPressed", "AccentSoft", "SelectedNav" })
+                Set(key, SystemColors.HighlightColor);
+            Set("OnAccent", SystemColors.HighlightTextColor);
+        }
         Set("StateOn", StateOn);
         Set("StateOff", StateOff);
         Set("Warning", Warning);
@@ -186,11 +200,16 @@ static class Fluent
             DwmSetWindowAttribute(hwnd, 20, ref dark, sizeof(int));
             int round = 2;
             DwmSetWindowAttribute(hwnd, 33, ref round, sizeof(int));          // rounded corners (Windows 11)
-            int caption = 0;                                                   // black title bar (COLORREF black)
-            DwmSetWindowAttribute(hwnd, 35, ref caption, sizeof(int));
-            int border = 0x00302C2C;                                           // hairline window border
-            DwmSetWindowAttribute(hwnd, 34, ref border, sizeof(int));
-            w.SetResourceReference(Window.BackgroundProperty, acrylic ? "FlyoutBase" : "Base");
+            int useMaterial = HasBackdrop && !SystemParameters.HighContrast ? (acrylic ? 3 : 2) : 1;
+            int result = DwmSetWindowAttribute(hwnd, 38, ref useMaterial, sizeof(int));
+            if (result == 0 && useMaterial != 1)
+            {
+                var frame = new Margins { L = -1, R = -1, T = -1, B = -1 };
+                DwmExtendFrameIntoClientArea(hwnd, ref frame);
+                if (HwndSource.FromHwnd(hwnd) is { CompositionTarget: { } target }) target.BackgroundColor = Colors.Transparent;
+                w.Background = Brushes.Transparent;
+            }
+            else w.SetResourceReference(Window.BackgroundProperty, acrylic ? "FlyoutBase" : "Base");
         }
         if (new WindowInteropHelper(w).Handle != IntPtr.Zero) Paint();
         else w.SourceInitialized += (_, _) => Paint();

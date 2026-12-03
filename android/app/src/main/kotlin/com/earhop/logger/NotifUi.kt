@@ -35,8 +35,10 @@ object NotifUi {
         val now = System.currentTimeMillis()
         val holder = EhState.peers.values.firstOrNull { it.owner && now - it.seenAt < 5000 }?.name
         val auto = ctx.getSharedPreferences("earhop", Context.MODE_PRIVATE).getBoolean("auto", true)
+        val isBuds = Earbuds.isBuds(ctx)
+        val fresh = EhState.showEarbudBattery(isBuds, now) && now - EhState.batAt < 60000
         return listOf(EhState.owner, EhState.playing, EhState.stage, EhState.safeMode, EhState.phase, holder, auto, EhState.call,
-            EhState.batA, EhState.batB, EhState.batCase, now - EhState.batAt < 60000, sn?.noise, EhState.lastFailure, Earbuds.isBuds(ctx)).joinToString("|")
+            EhState.batA, EhState.batB, EhState.caseLevel(isBuds), fresh, sn?.noise, EhState.aacpClient?.takeIf { it.connected }?.noise(), EhState.lastFailure, isBuds).joinToString("|")
     }
 
     fun build(ctx: Context): Notification {
@@ -50,7 +52,7 @@ object NotifUi {
             holder != null -> "On the ${pretty(holder)}"
             else -> "Not connected"
         }
-        val word = EhState.stage ?: when {
+        val word = EhState.stage?.text ?: when {
             EhState.safeMode -> "Safe mode, tap to open"
             EhState.call -> "Call"
             EhState.owner && EhState.playing -> "Playing"
@@ -60,12 +62,23 @@ object NotifUi {
             else -> "Idle"
         }
         val sn = EhState.budsClient?.takeIf { it.connected && Earbuds.isBuds(ctx) }?.snapshot()
-        val noiseWord = when (sn?.noise) { "anc" -> "Noise cancelling"; "ambient" -> "Ambient"; "off" -> "Noise control off"; else -> null }
+        // AirPods: noise control through their direct channel, while it is open on this device.
+        val ap = EhState.aacpClient?.takeIf { it.connected && !Earbuds.isBuds(ctx) }
+        val apNoise = ap?.noise()
+        val noiseWord = when (sn?.noise ?: apNoise) {
+            "anc" -> "Noise cancelling"; "ambient" -> "Ambient"; "transparency" -> "Transparency"; "adaptive" -> "Adaptive"
+            "off" -> "Noise control off"; else -> null
+        }
         val sub = listOfNotNull(where, word, noiseWord).joinToString(" · ")
         val note = EhState.lastFailure?.let { "Last switch failed: $it" } ?: EhState.holdReason?.takeIf { !EhState.owner }?.let { "Not switching: $it" }
-        val fresh = now - EhState.batAt < 60000
+        val isBuds = Earbuds.isBuds(ctx)
+        val fresh = EhState.showEarbudBattery(isBuds, now) && now - EhState.batAt < 60000
         fun pct(v: Int) = if (fresh && v >= 0) "$v%" else "-"
-        val batt = if (fresh && (EhState.batA >= 0 || EhState.batB >= 0)) "L ${pct(EhState.batA)}  R ${pct(EhState.batB)}" else ""
+        val caseLevel = EhState.caseLevel(isBuds).takeIf { fresh || !isBuds } ?: -1
+        val batt = listOfNotNull(
+            "L ${pct(EhState.batA)}  R ${pct(EhState.batB)}".takeIf { fresh && (EhState.batA >= 0 || EhState.batB >= 0) },
+            "Case $caseLevel%".takeIf { caseLevel >= 0 },
+        ).joinToString("  ")
         val auto = prefs.getBoolean("auto", true)
         val pkg = ctx.packageName
 
@@ -77,24 +90,30 @@ object NotifUi {
         val big = RemoteViews(pkg, R.layout.notif_expanded).apply {
             setTextViewText(R.id.n_title, label)
             setTextViewText(R.id.n_sub, if (note != null) "$sub\n$note" else sub)
-            val vals = listOf(EhState.batA, EhState.batB, EhState.batCase)
+            val vals = listOf(EhState.batA.takeIf { fresh } ?: -1, EhState.batB.takeIf { fresh } ?: -1, caseLevel)
             val names = listOf("Left", "Right", "Case")
             val bars = listOf(R.id.n_p0, R.id.n_p1, R.id.n_p2)
             val texts = listOf(R.id.n_b0, R.id.n_b1, R.id.n_b2)
-            val anyBattery = fresh && vals.any { it >= 0 }
+            val anyBattery = vals.any { it >= 0 }
             setViewVisibility(R.id.n_bars, if (anyBattery) View.VISIBLE else View.GONE)
             for (i in 0..2) {
-                setTextViewText(texts[i], "${names[i]} ${pct(vals[i])}")
-                setProgressBar(bars[i], 100, if (fresh && vals[i] >= 0) vals[i] else 0, false)
+                setTextViewText(texts[i], "${names[i]} ${if (vals[i] >= 0) "${vals[i]}%" else "-"}")
+                setProgressBar(bars[i], 100, vals[i].coerceAtLeast(0), false)
             }
-            // Noise control: only for Galaxy Buds connected to this device.
-            setViewVisibility(R.id.n_noise, if (sn != null) View.VISIBLE else View.GONE)
-            if (sn != null) {
-                for ((id, mode) in listOf(R.id.n_off to "off", R.id.n_anc to "anc", R.id.n_amb to "ambient")) {
-                    val on = sn.noise == mode
+            // Noise control: Galaxy Buds connected to this device, or AirPods with their direct channel open here.
+            val current = sn?.noise ?: apNoise
+            setViewVisibility(R.id.n_noise, if (sn != null || ap != null) View.VISIBLE else View.GONE)
+            setViewVisibility(R.id.n_adp, if (ap != null) View.VISIBLE else View.GONE)
+            if (ap != null) setTextViewText(R.id.n_amb, "Transparency")
+            if (sn != null || ap != null) {
+                val pills = if (ap != null) listOf(R.id.n_off to "off", R.id.n_anc to "anc", R.id.n_amb to "transparency", R.id.n_adp to "adaptive")
+                    else listOf(R.id.n_off to "off", R.id.n_anc to "anc", R.id.n_amb to "ambient")
+                // One request code per pill: Off and Noise cancelling once shared one, so both sent the same mode.
+                pills.forEachIndexed { k, (id, mode) ->
+                    val on = current == mode
                     setInt(id, "setBackgroundResource", if (on) R.drawable.notif_pill_on else R.drawable.notif_pill_off)
                     if (on) setTextColor(id, Color.WHITE)
-                    setOnClickPendingIntent(id, broadcast(ctx, ACTION_NOISE, 30 + mode.length, mode))
+                    setOnClickPendingIntent(id, broadcast(ctx, ACTION_NOISE, 30 + k, mode))
                 }
             }
             // Take or Release, and automatic switching.

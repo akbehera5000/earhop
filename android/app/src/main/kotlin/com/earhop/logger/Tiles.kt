@@ -95,8 +95,9 @@ object Tiles {
         return when (holder) { "mac" -> "On the Mac"; "phone" -> "On the phone"; "tab" -> "On the tablet"; null -> "Tap to connect"; else -> "On $holder" }
     }
 
-    fun battery(): String? {
-        if (System.currentTimeMillis() - EhState.batAt > 60000 || (EhState.batA < 0 && EhState.batB < 0)) return null
+    fun battery(ctx: Context): String? {
+        val now = System.currentTimeMillis()
+        if (!EhState.showEarbudBattery(Earbuds.isBuds(ctx), now) || now - EhState.batAt > 60000 || (EhState.batA < 0 && EhState.batB < 0)) return null
         fun p(v: Int) = if (v >= 0) "$v%" else "-"
         return "L ${p(EhState.batA)}  R ${p(EhState.batB)}"
     }
@@ -117,7 +118,7 @@ abstract class BaseTile(private val take: Boolean) : TileService() {
     private fun show(t: Tile, own: Boolean) {
         if (take) {
             t.state = if (own) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
-            if (android.os.Build.VERSION.SDK_INT >= 29) t.subtitle = if (own) (Tiles.battery() ?: "Connected here") else Tiles.where(this)
+            if (android.os.Build.VERSION.SDK_INT >= 29) t.subtitle = if (own) (Tiles.battery(this) ?: "Connected here") else Tiles.where(this)
         } else {
             t.state = if (own) Tile.STATE_ACTIVE else Tile.STATE_UNAVAILABLE
             if (android.os.Build.VERSION.SDK_INT >= 29) t.subtitle = if (own) "Tap to let go" else "Not on this device"
@@ -139,22 +140,27 @@ abstract class BaseTile(private val take: Boolean) : TileService() {
 class TakeTile : BaseTile(true)
 class ReleaseTile : BaseTile(false)
 
-/** Galaxy Buds noise control: each tap moves Off, Noise cancelling, Ambient. Only while the Buds are connected here. */
+/**
+ * Noise control: each tap moves to the next mode. Galaxy Buds: Off, Noise cancelling, Ambient, while connected here.
+ * AirPods: Noise cancelling, Transparency, Adaptive, Off, while their direct channel is open here.
+ */
 class NoiseTile : TileService() {
-    private val order = listOf("off", "anc", "ambient")
-    private fun word(m: String?) = when (m) { "anc" -> "Noise cancelling"; "ambient" -> "Ambient"; "off" -> "Off"; else -> "Unknown" }
+    private fun order() = if (Earbuds.isBuds(this)) listOf("off", "anc", "ambient") else listOf("anc", "transparency", "adaptive", "off")
+    private fun word(m: String?) = when (m) {
+        "anc" -> "Noise cancelling"; "ambient" -> "Ambient"; "transparency" -> "Transparency"; "adaptive" -> "Adaptive"; "off" -> "Off"; else -> "Unknown"
+    }
+    private fun current(): String? = if (Earbuds.isBuds(this)) EhState.budsClient?.takeIf { it.connected }?.snapshot()?.noise
+        else EhState.aacpClient?.takeIf { it.connected }?.let { it.noise() ?: "" }
 
     private fun refresh() {
         val t = qsTile ?: return
         t.label = "Noise control"
-        val c = EhState.budsClient
-        val sn = c?.takeIf { it.connected }?.snapshot()
+        val m = current()
         when {
-            !Earbuds.isBuds(this) -> { t.state = Tile.STATE_UNAVAILABLE; if (android.os.Build.VERSION.SDK_INT >= 29) t.subtitle = "Galaxy Buds only" }
-            sn == null -> { t.state = Tile.STATE_UNAVAILABLE; if (android.os.Build.VERSION.SDK_INT >= 29) t.subtitle = "Buds not on this device" }
+            m == null -> { t.state = Tile.STATE_UNAVAILABLE; if (android.os.Build.VERSION.SDK_INT >= 29) t.subtitle = "${Earbuds.short(this)} not on this device" }
             else -> {
-                t.state = if (sn.noise == "off") Tile.STATE_INACTIVE else Tile.STATE_ACTIVE
-                if (android.os.Build.VERSION.SDK_INT >= 29) t.subtitle = word(sn.noise)
+                t.state = if (m == "off") Tile.STATE_INACTIVE else Tile.STATE_ACTIVE
+                if (android.os.Build.VERSION.SDK_INT >= 29) t.subtitle = word(m)
             }
         }
         t.updateTile()
@@ -163,11 +169,16 @@ class NoiseTile : TileService() {
     override fun onStartListening() { refresh() }
 
     override fun onClick() {
-        val c = EhState.budsClient ?: return
-        val sn = c.takeIf { it.connected }?.snapshot() ?: return
-        val next = order[(order.indexOf(sn.noise).coerceAtLeast(0) + 1) % order.size]
-        EhLog.w("buds: noise $next from tile")
-        c.setNoise(next)
+        val m = current() ?: return
+        val order = order()
+        val next = order[(order.indexOf(m).coerceAtLeast(-1) + 1) % order.size]
+        if (Earbuds.isBuds(this)) {
+            EhLog.w("buds: noise $next from tile")
+            EhState.budsClient?.setNoise(next)
+        } else {
+            EhLog.w("aacp: noise $next from tile")
+            EhState.aacpClient?.setNoise(next)
+        }
         qsTile?.let { if (android.os.Build.VERSION.SDK_INT >= 29) it.subtitle = word(next); it.state = if (next == "off") Tile.STATE_INACTIVE else Tile.STATE_ACTIVE; it.updateTile() }
     }
 }

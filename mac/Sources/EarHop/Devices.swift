@@ -87,6 +87,41 @@ enum DeviceName {
     static func symbol(_ n: String) -> String { kind(n).symbol }
 }
 
+/// Which earbuds to use in Automatic, from the facts this Mac has. Same order as Earbuds.autoPick on Android.
+/// 1. a pair connected to this device; 2. the pair the device holding the earbuds reports; 3. (new) nobody holds any
+/// earbuds and the AirPods show up in your ears nearby: the AirPods. nil keeps the current pair.
+enum AutoPair {
+    /// Which pair to use, starting from the current one. Only positive readings count ("in your ears"); a missing or
+    /// unclear reading never counts as "out". Counting it as out made the Mac flip between both pairs every 2 to 4 s,
+    /// pausing and resuming each time (2026-12-01). Same rule as Earbuds.autoPick on Android.
+    /// 1. The other pair is in your ears and the current one is not: the other pair.
+    /// 2. The current pair is worn or connected here: keep it. 3. The pair the device holding earbuds uses.
+    /// 4. The other pair is connected here and not known to be out of your ears. (Picking it while it was out, in the
+    /// seconds when the Buds moved to the phone, switched the Mac to the AirPods and back, 2026-12-01.)
+    /// nil: no change. A Mac can only choose a configured pair.
+    /// budsWorn / airpodsWorn: this device's own reading says that pair is in an ear. holderWorn: the device holding
+    /// earbuds reports them in an ear. AirPods seen in ears only by their beacon count when they are connected here or
+    /// nobody holds earbuds (someone else's AirPods nearby).
+    static func pick(current: String, budsHere: Bool, airpodsHere: Bool, holderProfile: String?, budsWorn: Bool = false,
+                     airpodsWorn: Bool = false, holderWorn: Bool = false, nobodyHolds: Bool = true,
+                     budsOut: Bool = false, airpodsOut: Bool = false,
+                     budsConfigured: Bool = true, airpodsConfigured: Bool = true) -> String? {
+        let other = current == "buds" ? "airpods" : "buds"
+        func configured(_ p: String) -> Bool { p == "buds" ? budsConfigured : airpodsConfigured }
+        guard configured(other) else { return nil }
+        guard configured(current) else { return other }
+        func out(_ p: String) -> Bool { p == "buds" ? budsOut : airpodsOut }
+        func here(_ p: String) -> Bool { p == "buds" ? budsHere : airpodsHere }
+        func wornHere(_ p: String) -> Bool { p == "buds" ? budsWorn : airpodsWorn }
+        func worn(_ p: String) -> Bool { (wornHere(p) && (here(p) || nobodyHolds || p == "buds")) || (holderProfile == p && holderWorn) }
+        if worn(other), !worn(current) { return other }
+        if worn(current) || (here(current) && !out(current)) { return current }
+        if let p = holderProfile, p == current || p == other { return p }
+        if here(other), !out(other) { return other }
+        return nil
+    }
+}
+
 /// The "hello" control message: what this device is. Sent at start, every 10 minutes and when a device joins.
 enum Hello {
     static func encode(kind: DeviceKind, app: String, version: String) -> Data {

@@ -154,14 +154,14 @@ class UdpLink(
         return InetAddress.getByAddress(bytes)
     }
 
-    /** Where one device can be reached now. */
-    fun hostsOf(dev: String): List<InetAddress> = current(dev)
+    /** Where one device can be reached now: only addresses on a network this device is on (see [LocalNets]). */
+    fun hostsOf(dev: String): List<InetAddress> = current(dev).filter { LocalNets.reachable(it) }
     /** Where the other devices can be reached now (see [current]). */
     fun peerHosts(): List<InetAddress> = book.devices.flatMap { current(it) }.distinct()
 
     /** The same, leaving out the devices in [skip] (for the clipboard's Send to setting). */
     fun peerHostsExcept(skip: Set<String>): List<InetAddress> =
-        book.devices.filter { it !in skip && it != selfName }.flatMap { current(it) }.distinct()
+        book.devices.filter { it !in skip && it != selfName }.flatMap { current(it) }.filter { LocalNets.reachable(it) }.distinct()
 
     /**
      * Broadcast addresses of every network this device is on, Wi-Fi and its own hotspot alike. The phone's hotspot has
@@ -205,5 +205,37 @@ class UdpLink(
         try { nsd?.unregisterService(regListener); nsd?.stopServiceDiscovery(discListener) } catch (e: Exception) { }
         socket?.close()
         lock?.release()
+    }
+}
+
+/**
+ * The IPv4 networks this device is on right now (Wi-Fi and its own hotspot), so clips go only to addresses it can reach.
+ * Addresses from a network it left stayed in the list for 10 minutes and every clip to them waited 5 s and failed (same
+ * rule as LocalNets on the Mac, 2026-11-30).
+ */
+object LocalNets {
+    /** True when [ip] is on one of [nets] (address, prefix length). Pure, unit tested. */
+    fun matches(ip: Int, nets: List<Pair<Int, Int>>): Boolean = nets.any { (addr, prefix) ->
+        prefix in 1..32 && (-1 shl (32 - prefix)).let { mask -> (addr and mask) == (ip and mask) }
+    }
+
+    @Volatile private var cache: List<Pair<Int, Int>> = emptyList()
+    @Volatile private var cachedAt = 0L
+
+    private fun inet4ToInt(a: java.net.Inet4Address) = java.nio.ByteBuffer.wrap(a.address).int
+
+    /** Whether [a] is on a network this device is on now. IPv6 addresses are let through. */
+    fun reachable(a: InetAddress): Boolean {
+        if (a !is java.net.Inet4Address) return true
+        val now = System.currentTimeMillis()
+        if (now - cachedAt > 5_000) {
+            cache = try {
+                java.net.NetworkInterface.getNetworkInterfaces().toList().filter { it.isUp && !it.isLoopback }
+                    .flatMap { it.interfaceAddresses }
+                    .mapNotNull { ia -> (ia.address as? java.net.Inet4Address)?.let { inet4ToInt(it) to ia.networkPrefixLength.toInt() } }
+            } catch (e: Exception) { cache }
+            cachedAt = now
+        }
+        return matches(inet4ToInt(a), cache)
     }
 }

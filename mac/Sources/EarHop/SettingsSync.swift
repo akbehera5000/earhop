@@ -1,5 +1,27 @@
 import Foundation
 
+/// A user choice, independent of whichever pair Automatic currently detects.
+struct EarbudSelection: Codable, Equatable {
+    static let kind = "earbuds-selection"
+    static let choices = ["auto", "airpods", "buds"]
+    let choice: String
+    let stamp: Int64
+
+    var encoded: String { "\(choice),\(stamp)" }
+
+    static func decode(_ text: String, now: Int64) -> Self? {
+        let fields = text.split(separator: ",", omittingEmptySubsequences: false)
+        guard fields.count == 2, choices.contains(String(fields[0])),
+              let stamp = Int64(fields[1]), stamp > 0, stamp <= now + 60_000 else { return nil }
+        return Self(choice: String(fields[0]), stamp: stamp)
+    }
+
+    func newer(than other: Self?) -> Bool {
+        guard let other else { return true }
+        return (stamp, choice) > (other.stamp, other.choice)
+    }
+}
+
 /// Settings shared between devices, so one change applies everywhere: switching rules, clipboard options, low battery
 /// alerts, speaker fallback and the sleep timer length. Device name, secret, earbud addresses and the per-device Buds
 /// settings stay local. Every shared setting carries when it was last changed; the newest change wins on every device
@@ -7,7 +29,7 @@ import Foundation
 enum SettingsSync {
     /// The shared settings, by their names on the wire.
     static let keys = ["autoSwitch", "speakerFallback", "followAttention", "lowBatteryAlerts", "volumeHandover", "pauseWhenOneOut",
-                       "transport", "clipSync", "clipImages", "clipReceive", "clipTransport", "clipSkipPasswords", "sleepMinutes"]
+                       "transport", "clipSync", "clipImages", "clipReceive", "clipTransport", "clipSkipPasswords", "clipSyncSensitive", "clipSyncFiles", "sleepMinutes"]
 
     /// The changes to apply from a remote set: keys whose remote stamp (converted to this clock) is newer than ours and
     /// whose value differs from ours. An equal value is never taken: every device sends the whole set every 5 minutes,
@@ -38,7 +60,8 @@ enum SettingsSync {
         ["autoSwitch": c.autoSwitch, "speakerFallback": c.speakerFallback, "followAttention": c.followAttention,
          "lowBatteryAlerts": c.lowBatteryAlerts, "volumeHandover": c.volumeHandover, "pauseWhenOneOut": c.pauseWhenOneOut,
          "transport": c.transport, "clipSync": c.clipSync, "clipImages": c.clipImages, "clipReceive": c.clipReceive,
-         "clipTransport": c.clipTransport, "clipSkipPasswords": c.clipSkipPasswords, "sleepMinutes": c.sleepMinutes]
+         "clipTransport": c.clipTransport, "clipSkipPasswords": c.clipSkipPasswords,
+         "clipSyncSensitive": c.clipSyncSensitive, "clipSyncFiles": c.clipSyncFiles, "sleepMinutes": c.sleepMinutes]
     }
 
     static func apply(_ k: String, _ v: Any, to c: inout Config) {
@@ -54,6 +77,8 @@ enum SettingsSync {
         case "clipImages": if let b = v as? Bool { c.clipImages = b }
         case "clipReceive": if let b = v as? Bool { c.clipReceive = b }
         case "clipTransport": if let s = v as? String, ["ble", "both", "wifi"].contains(s) { c.clipTransport = s }
+        case "clipSyncSensitive": if let b = v as? Bool { c.clipSyncSensitive = b }
+        case "clipSyncFiles": if let b = v as? Bool { c.clipSyncFiles = b }
         case "clipSkipPasswords": if let b = v as? Bool { c.clipSkipPasswords = b }
         case "sleepMinutes": if let n = (v as? NSNumber)?.intValue, (5 ... 240).contains(n) { c.sleepMinutes = n }
         default: break

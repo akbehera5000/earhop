@@ -109,10 +109,23 @@ class ClipRulesTest {
         assertTrue(r5.first.isEmpty()); assertEquals(all, r5.second)
     }
 
+    @Test fun latestTextRetriesWhenBluetoothReturns() {
+        val copy = TextDelivery("copy", byteArrayOf(1), 0)
+        assertTrue(copy.due(emptySet(), 0).isEmpty())
+        assertEquals(setOf("mac"), copy.due(setOf("mac"), 1000))
+        assertTrue(copy.due(setOf("mac"), 5500).isEmpty())
+        assertEquals(setOf("mac"), copy.due(setOf("mac"), 6000))
+        copy.ack("mac")
+        assertEquals(setOf("tab"), copy.due(setOf("mac", "tab"), 12_000))
+        assertEquals(setOf("mac") to emptySet<String>(),
+            ClipRoute.plan("text", 90_000, "both", setOf("mac"), setOf("mac"), emptySet(), 65_536))
+    }
+
     @Test fun bleHealthBacksOffAndStopsPairingRequests() {
         val h = BleHealth(); val t = 1_000_000L
         h.report("tab", false, false, t); assertTrue(h.usable("tab", t))
         h.report("tab", false, false, t); assertFalse(h.usable("tab", t + 60_000)); assertTrue(h.usable("tab", t + 121_000))
+        assertFalse(h.usable("tab", t, offlineText = true)); assertTrue(h.usable("tab", t + 4000, offlineText = true))
         h.report("mac", false, true, t); assertFalse(h.usable("mac", t + 5 * 3600_000L)); assertTrue(h.needsPairing("mac"))
         h.paired("mac"); assertTrue(h.usable("mac", t))
         assertNotNull(h.report("tab", true, false, t)); assertTrue(h.usable("tab", t))

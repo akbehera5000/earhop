@@ -4,6 +4,12 @@ import android.annotation.SuppressLint
 import android.bluetooth.BluetoothA2dp
 import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothDevice
+import android.media.AudioManager
+import android.media.AudioAttributes
+import android.media.AudioDeviceInfo
+import android.media.AudioFormat
+import android.media.AudioTrack
+import android.os.SystemClock
 
 /**
  * EXPERIMENTAL claim and release. BluetoothA2dp.connect/disconnect are hidden APIs, so they are
@@ -53,6 +59,97 @@ class Claimer(
         val dev = find(filter) ?: return false
         EhLog.w("claim: trying $method as root")
         return RootShell.bluetooth(ctx, method, dev.address)
+    }
+
+    private var activeBlocked = false
+
+    /**
+     * Both pairs connected: Android plays on the one connected last, which can be the pair in its case. Makes the pair
+     * EarHop uses the active one (hidden BluetoothA2dp.setActiveDevice). Returns true when it changed it. If the phone
+     * refuses the hidden call it is logged once and not tried again.
+     */
+    @SuppressLint("MissingPermission")
+    fun makeActive(filter: String): Boolean {
+        if (activeBlocked) return false
+        val proxy = a2dp() ?: return false
+        val dev = proxy.connectedDevices.firstOrNull { it.name?.contains(filter, ignoreCase = true) == true } ?: return false
+        return try {
+            val current = BluetoothA2dp::class.java.getMethod("getActiveDevice").invoke(proxy) as? BluetoothDevice
+            if (current == null || current.address == dev.address) return false
+            val ok = BluetoothA2dp::class.java.getMethod("setActiveDevice", BluetoothDevice::class.java).invoke(proxy, dev) as? Boolean ?: false
+            EhLog.w("earbuds: sound moved to the pair in use (both pairs connected): $ok")
+            ok
+        } catch (e: Exception) {
+            activeBlocked = true
+            EhLog.w("earbuds: cannot choose the playing pair on this device (${e.javaClass.simpleName}: ${e.cause?.message ?: e.message})")
+            false
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    fun mediaConnectionState(filter: String): Int? {
+        val device = find(filter) ?: return null
+        return runCatching { a2dp()?.getConnectionState(device) }.getOrNull()
+    }
+
+    @SuppressLint("MissingPermission")
+    @android.annotation.TargetApi(28)
+    fun verifyMediaRoute(filter: String, playbackDelayMs: Long, cancelled: () -> Boolean): Boolean {
+        val target = a2dp()?.connectedDevices?.firstOrNull { it.name?.contains(filter, ignoreCase = true) == true }
+            ?: return false
+        val rate = 48_000
+        val audio = ctx.getSystemService(AudioManager::class.java)
+        val silence = ShortArray(1920)
+        val buffer = AudioTrack.getMinBufferSize(rate, AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT)
+        if (buffer <= 0) return false
+        val track = AudioTrack.Builder()
+            .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).build())
+            .setAudioFormat(AudioFormat.Builder().setSampleRate(rate)
+                .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO).setEncoding(AudioFormat.ENCODING_PCM_16BIT).build())
+            .setTransferMode(AudioTrack.MODE_STREAM).setBufferSizeInBytes(buffer).build()
+        try {
+            track.play()
+            val deadline = SystemClock.elapsedRealtime() + 1700 + playbackDelayMs
+            val hold = MediaRouteHold()
+            while (!cancelled() && SystemClock.elapsedRealtime() < deadline) {
+                if (track.write(silence, 0, silence.size, AudioTrack.WRITE_NON_BLOCKING) < 0) break
+                val route = track.routedDevice
+                val ready = audio.mode == AudioManager.MODE_NORMAL &&
+                    route?.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP &&
+                    route.address.equals(target.address, ignoreCase = true)
+                if (hold.update(ready, SystemClock.elapsedRealtime(), 600 + playbackDelayMs)) return true
+                Thread.sleep(if (playbackDelayMs > 0) 10 else 20)
+            }
+            return false
+        } finally {
+            runCatching { track.pause(); track.flush() }
+            track.release()
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    fun callRouteMatches(filter: String): Boolean {
+        val target = find(filter) ?: return false
+        val audio = ctx.getSystemService(AudioManager::class.java)
+        return runCatching {
+            if (android.os.Build.VERSION.SDK_INT >= 31) {
+                val route = audio.communicationDevice
+                route?.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO && route.address.equals(target.address, ignoreCase = true)
+            } else {
+                @Suppress("DEPRECATION")
+                val sco = audio.isBluetoothScoOn
+                sco && headset()?.connectedDevices?.singleOrNull()?.address == target.address
+            }
+        }.getOrDefault(false)
+    }
+
+    @SuppressLint("MissingPermission")
+    fun isActiveMediaDevice(filter: String): Boolean {
+        val proxy = a2dp() ?: return false
+        return runCatching {
+            val device = BluetoothA2dp::class.java.getMethod("getActiveDevice").invoke(proxy) as? BluetoothDevice
+            device?.name?.contains(filter, ignoreCase = true) == true
+        }.getOrDefault(false)
     }
 
     /** true or false when the call ran, null when the phone blocked it and root is not in use. */

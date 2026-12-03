@@ -85,6 +85,8 @@ object EhState {
     @Volatile var running = false
     @Volatile var transport = "starting"
     @Volatile var ear = "unknown"
+    @Volatile var wornAirPod: BeaconPick.Side? = null
+    @Volatile var airPodsInCase: Set<BeaconPick.Side> = emptySet()
     @Volatile var playing = false
     @Volatile var owner = false
     @Volatile var call = false
@@ -96,6 +98,40 @@ object EhState {
     @Volatile var appleSeen = 0
     @Volatile var scanMode = ""
     @Volatile var aacp = "off"
+    /** The AirPods control channel, while it runs (settings and exact battery). */
+    @Volatile var aacpClient: AacpClient? = null
+    @Volatile var aacpBatAt = 0L
+    @Volatile internal var airPodsCase: CaseBattery? = null
+        private set
+    @Synchronized internal fun rememberAirPodsCase(reading: CaseBattery) {
+        if (reading.newerThan(airPodsCase)) airPodsCase = reading
+    }
+
+    @Volatile internal var airPodsOwner = false
+    @Volatile internal var airPodsHandoffUntil = 0L
+    fun airPodsConnected(now: Long = System.currentTimeMillis()) = running &&
+        (airPodsOwner ||
+            peers.values.any { it.owner && it.prof == "airpods" && now - it.seenAt < 10_000 })
+
+    fun showEarbudBattery(buds: Boolean, now: Long = System.currentTimeMillis()): Boolean {
+        val profile = if (buds) "buds" else "airpods"
+        if (!running || batProfile != profile) return false
+        val sender = batDev
+        if (sender != null) {
+            val age = now - batAt
+            if (!buds && airPodsOwner && age in 0 until 120_000) return true
+            return age in 0 until 600_000 &&
+                peers[sender]?.let { it.owner && it.prof == profile && now - it.seenAt < 10_000 } == true
+        }
+        return if (buds) owner && budsClient?.connected == true else airPodsConnected(now)
+    }
+
+    fun caseLevel(buds: Boolean) = if (buds) batCase.takeIf { showEarbudBattery(true) } ?: -1
+        else if (running && (airPodsConnected() || (airPodsHandoffUntil != 0L &&
+            android.os.SystemClock.elapsedRealtime() < airPodsHandoffUntil)))
+            airPodsCase?.level ?: -1 else -1
+    @Volatile var batProfile = ""
+    @Volatile var batDev: String? = null
     @Volatile var buds = "off"
     @Volatile var budsClient: BudsClient? = null
     @Volatile var batA = -1
@@ -105,7 +141,7 @@ object EhState {
     @Volatile var controller: HandoffController? = null
     @Volatile var phase = HandoffPhase.IDLE
     /** Switching progress shown on screen, or null when nothing runs. */
-    @Volatile var stage: String? = null
+    @Volatile var stage: HandoffStage? = null
     @Volatile var holdReason: String? = null
     @Volatile var lastFailure: String? = null
     @Volatile var safeMode = false

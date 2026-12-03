@@ -84,9 +84,21 @@ sealed class BleWatch : IDisposable
             Source? s;
             lock (sources) s = sources.Values.Where(x => (now - x.At).TotalSeconds < 10).OrderByDescending(x => x.Rssi).FirstOrDefault();
             if (s?.BudA is not int a || s.BudB is not int b) return null;
-            var t = $"Earbuds {a * 10}% and {b * 10}%";
-            if (s.Case is int c && (now - s.CaseAt).TotalSeconds < 60) t += $", case {c * 10}%";
-            return t;
+            return $"Earbuds {a * 10}% and {b * 10}%";
+        }
+    }
+
+    public CaseBattery? AirPodsCase
+    {
+        get
+        {
+            var now = DateTime.UtcNow;
+            lock (sources)
+            {
+                var source = sources.Values.Where(s => (now - s.At).TotalSeconds < 10).MaxBy(s => s.Rssi);
+                return source?.Case is int c && (now - source.CaseAt).TotalSeconds < 60
+                    ? new CaseBattery(c * 10, new DateTimeOffset(source.CaseAt).ToUnixTimeMilliseconds(), false) : null;
+            }
         }
     }
 

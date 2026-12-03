@@ -24,6 +24,8 @@ enum Notifier {
     private static let presenter = Presenter()
     /// False when the user turned EarHop's notifications off in System Settings (shown on the Settings page).
     static var allowed = true
+    /// Settings, Notifications: play the alert sound (on by default).
+    static var sound = true
 
     static func requestAuth() {
         let c = UNUserNotificationCenter.current()
@@ -36,11 +38,12 @@ enum Notifier {
             }
         }
     }
-    static func post(_ title: String, _ body: String, file: URL? = nil) {
+    /// `id`: a notification with the same id replaces the previous one, so a series (earbud switches) does not pile up.
+    static func post(_ title: String, _ body: String, file: URL? = nil, id: String? = nil) {
         let c = UNMutableNotificationContent()
-        c.title = title; c.body = body; c.sound = .default
+        c.title = title; c.body = body; c.sound = sound ? .default : nil
         if let file { c.userInfo = ["file": file.path] }
-        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: UUID().uuidString, content: c, trigger: nil)) { err in
+        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: id ?? UUID().uuidString, content: c, trigger: nil)) { err in
             if let err { Log.write("notifications: could not show \"\(title)\": \(err.localizedDescription)") }
         }
     }

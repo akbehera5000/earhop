@@ -15,7 +15,8 @@ static class Program
         if (args.Contains("--uninstall")) { Application.EnableVisualStyles(); Installer.Uninstall(args.Contains("--quiet")); return; }
         if (Installer.IsSetup(args)) { Installer.RunSetup(); return; }
         var files = args.Where(a => !a.StartsWith("--")).ToList();
-        using var single = new Mutex(true, MutexName, out bool first);
+        bool preview = args.Contains("--preview");
+        using var single = new Mutex(true, preview ? MutexName + "-preview" : MutexName, out bool first);
         if (!first)
         {
             // EarHop already runs: hand it the files (Explorer's Send to menu), or just stop.
@@ -28,7 +29,8 @@ static class Program
         SynchronizationContext.SetSynchronizationContext(new WindowsFormsSynchronizationContext());
         Application.ThreadException += (_, e) => Log.Write($"crash (UI): {e.Exception}");
         AppDomain.CurrentDomain.UnhandledException += (_, e) => Log.Write($"crash: {e.ExceptionObject}");
-        var app = new TrayApp(Config.Load());
+        if (preview) { Config.ReadOnly = true; Log.ToFile = false; }
+        var app = new TrayApp(preview ? new Config { StartAtLogin = false } : Config.Load(), preview);
         if (files.Count > 0) SynchronizationContext.Current?.Post(_ => PipeServer.Deliver(files), null);
         if (args.FirstOrDefault(a => a.StartsWith("--settings=")) is string page)
             SynchronizationContext.Current?.Post(_ => app.ShowSettings(page["--settings=".Length..]), null);

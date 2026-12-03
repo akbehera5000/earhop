@@ -2,21 +2,27 @@ package com.earhop.logger
 
 import android.content.Context
 import android.content.res.ColorStateList
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.BitmapShader
 import android.graphics.Canvas
+import android.graphics.Color
 import android.graphics.ColorFilter
-import android.graphics.DashPathEffect
 import android.graphics.Paint
 import android.graphics.PixelFormat
 import android.graphics.Shader
-import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.LayerDrawable
 import android.graphics.drawable.RippleDrawable
 import android.graphics.drawable.StateListDrawable
-import android.view.Gravity
+
+internal fun Context.earHopNight(): Boolean =
+    when (getSharedPreferences("earhop", Context.MODE_PRIVATE).getString("theme", "system")) {
+        "light" -> false
+        "dark" -> true
+        else -> (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+    }
 
 /**
  * EarHop's look: an AMOLED black page with a faint dot grid, dark graphite cards, and a few glowing colour cards
@@ -31,7 +37,7 @@ class Glass(private val ctx: Context, val night: Boolean, val accent: Int) {
     // palette
     val bg = if (night) 0xFF000000.toInt() else 0xFFF2F2F5.toInt()
     val text = if (night) 0xFFFFFFFF.toInt() else 0xFF0B0B10.toInt()
-    val sub = if (night) 0xFF8E8E98.toInt() else 0xFF6C6C76.toInt()
+    val sub = if (night) 0xFFA8A7B3.toInt() else 0xFF565661.toInt()
     val sep = if (night) 0x1AFFFFFF else 0x14000000
     /** Translucent fill for chips, fields and tracks. */
     val fill = if (night) 0x14FFFFFF else 0x0F000000
@@ -67,7 +73,7 @@ class Glass(private val ctx: Context, val night: Boolean, val accent: Int) {
     }
 
     /** The page: black (or light grey) with a faint dot grid, drawn from one small repeated tile. */
-    fun page(): Drawable = DotGrid(bg, if (night) 0x1CFFFFFF else 0x16000000, dp(16), dpf(0.9f))
+    fun page(): Drawable = DotGrid(bg, if (night) 0x12FFFFFF else 0x10000000, dp(18), dpf(0.8f))
 
     /** A neutral card: graphite fading darker towards the bottom, with a thin rim. */
     fun surface(r: Int, strong: Boolean = false, tint: Int = 0): Drawable {
@@ -117,8 +123,8 @@ class Glass(private val ctx: Context, val night: Boolean, val accent: Int) {
         }
     }
 
-    /** [aurora] with faint dotted orbits along the bottom, for the main card. */
-    fun hero(r: Int, hue: Hue): Drawable = LayerDrawable(arrayOf(aurora(r, hue), Orbits(0x2EFFFFFF, density)))
+    /** Layered color behind the product illustration. */
+    fun hero(r: Int, hue: Hue): Drawable = aurora(r, hue, outline = alpha(hue.rim, 0x66))
 
     private fun ripple(d: Drawable): Drawable =
         RippleDrawable(ColorStateList.valueOf(if (night) 0x40FFFFFF else 0x26000000), d, null)
@@ -134,7 +140,6 @@ class Glass(private val ctx: Context, val night: Boolean, val accent: Int) {
 
     fun track(r: Int = 100): Drawable = GradientDrawable().apply { setColor(fill); cornerRadius = dpf(r.toFloat()); setStroke(1, hairline) }
 
-    fun selected(r: Int = 100): Drawable = GradientDrawable().apply { setColor(primary); cornerRadius = dpf(r.toFloat()) }
 
     fun input(): Drawable = GradientDrawable().apply { setColor(fill); cornerRadius = dpf(18f); setStroke(1, hairline) }
 
@@ -149,22 +154,10 @@ class Glass(private val ctx: Context, val night: Boolean, val accent: Int) {
         setColor(fill); cornerRadius = dpf(r.toFloat()); setStroke(dp(1) + 1, if (isOn) on else off)
     }
 
-    /** The tint over the floating tab bar's blurred backdrop. */
-    fun bar(): Drawable = GradientDrawable().apply {
-        setColor(if (night) 0xB30E0E10.toInt() else 0xBFFFFFFF.toInt()); cornerRadius = dpf(32f); setStroke(1, hairline)
-    }
-
-    /** The tab bar's moving highlight. */
-    fun indicator(): Drawable = GradientDrawable().apply { setColor(if (night) 0x26FFFFFF else 0x12000000); cornerRadius = dpf(24f) }
-
-    /** The tint over the header's blurred backdrop, with a hairline at the bottom. */
-    fun header(): Drawable {
-        val line = ColorDrawable(hairline)
-        return LayerDrawable(arrayOf(ColorDrawable(alpha(bg, if (night) 0xB3 else 0xC0)), line)).apply {
-            setLayerGravity(1, Gravity.BOTTOM or Gravity.FILL_HORIZONTAL)
-            setLayerHeight(1, 1)
-        }
-    }
+    fun rowTouch(): Drawable = RippleDrawable(
+        ColorStateList.valueOf(if (night) 0x26FFFFFF else 0x17000000), null,
+        GradientDrawable().apply { setColor(Color.WHITE); cornerRadius = dpf(14f) }
+    )
 
     fun pill(color: Int, r: Int = 20): Drawable = GradientDrawable().apply { setColor(color); cornerRadius = dpf(r.toFloat()) }
 
@@ -205,31 +198,4 @@ class Glass(private val ctx: Context, val night: Boolean, val accent: Int) {
         override fun getOpacity() = PixelFormat.OPAQUE
     }
 
-    /** Faint dotted circles rising from the bottom edge, with a few dots on them. The card clips them to its shape. */
-    private class Orbits(color: Int, private val d: Float) : Drawable() {
-        private val line = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE; strokeWidth = d; this.color = color
-            pathEffect = DashPathEffect(floatArrayOf(2 * d, 4 * d), 0f)
-        }
-        private val dot = Paint(Paint.ANTI_ALIAS_FLAG).apply { this.color = 0xCCFFFFFF.toInt() }
-        override fun draw(c: Canvas) {
-            val b = bounds
-            if (b.isEmpty) return
-            val r = b.height() * 0.42f
-            val cy = b.bottom + r * 0.35f
-            val xs = floatArrayOf(0.22f, 0.5f, 0.78f)
-            for (x in xs) c.drawCircle(b.left + b.width() * x, cy, r, line)
-            c.drawLine(b.left.toFloat(), cy - r * 0.2f, b.right.toFloat(), cy - r * 0.2f, line)
-            // a few dots resting on the orbits
-            val angles = floatArrayOf(-2.2f, -1.2f, -0.6f)
-            for (i in xs.indices) {
-                val cx = b.left + b.width() * xs[i]
-                c.drawCircle(cx + r * Math.cos(angles[i].toDouble()).toFloat(), cy + r * Math.sin(angles[i].toDouble()).toFloat(), 2.2f * d, dot)
-            }
-        }
-        override fun setAlpha(a: Int) { line.alpha = a }
-        override fun setColorFilter(cf: ColorFilter?) { line.colorFilter = cf }
-        @Deprecated("Deprecated in Java")
-        override fun getOpacity() = PixelFormat.TRANSLUCENT
-    }
 }

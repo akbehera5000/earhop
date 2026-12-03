@@ -10,6 +10,42 @@ static class MediaControl
     private static readonly List<string> pausedApps = new();
     private static DateTime pausedAt = DateTime.MinValue;
 
+    private static GlobalSystemMediaTransportControlsSessionManager? focusManager;
+    private static HashSet<string>? previousMedia;
+    private static bool checkingFocus;
+
+    public static async Task FollowPlayback(bool enabled)
+    {
+        if (!enabled) { previousMedia = null; return; }
+        if (checkingFocus) return;
+        checkingFocus = true;
+        try
+        {
+            focusManager ??= await GlobalSystemMediaTransportControlsSessionManager.RequestAsync();
+            var playing = focusManager.GetSessions().Where(s =>
+                s.GetPlaybackInfo()?.PlaybackStatus == GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing).ToList();
+            var keys = playing.Select(s => s.SourceAppUserModelId).ToHashSet();
+            var previous = previousMedia;
+            previousMedia = keys;
+            if (previous == null) return;
+            var started = keys.Except(previous).ToList();
+            string? winner = started.Count == 1 ? started[0] : focusManager.GetCurrentSession()?.SourceAppUserModelId;
+            if (winner == null || !started.Contains(winner)) return;
+            foreach (var session in playing.Where(s => s.SourceAppUserModelId != winner && previous.Contains(s.SourceAppUserModelId)))
+            {
+                if (session.GetPlaybackInfo()?.PlaybackStatus == GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing)
+                    await session.TryPauseAsync();
+            }
+        }
+        catch (Exception e)
+        {
+            Log.Write($"media: playback focus unavailable ({e.GetType().Name})");
+            focusManager = null;
+            previousMedia = null;
+        }
+        finally { checkingFocus = false; }
+    }
+
     public static async Task Pause(string why)
     {
         try

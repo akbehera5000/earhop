@@ -1,0 +1,46 @@
+package com.earhop.logger
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class ClipboardTextTest {
+    @Test fun manualTextKeepsFifoIndependentlyForEachPeer() {
+        val queue = ManualTextQueue()
+        val one = TextDelivery("first", byteArrayOf(1), 100)
+        val two = TextDelivery("next", byteArrayOf(2), 200)
+        val peers = setOf("mac", "tablet")
+        assertTrue(queue.add(one, peers))
+        assertTrue(queue.add(two, peers))
+        assertEquals(mapOf("mac" to one), queue.active(setOf("mac"), 300))
+        assertEquals(setOf("mac"), one.due(setOf("mac"), 300))
+        one.ack("mac")
+        assertEquals(mapOf("mac" to two, "tablet" to one), queue.active(peers, 400))
+        assertTrue(queue.active(peers, ClipCodec.MAX_AGE_MS + 200).isEmpty())
+    }
+
+    @Test fun staleRetryCannotOverwriteNewerCopyAndOnlyAppliedTextIsConfirmed() {
+        val inbox = TextInbox()
+        fun clip(id: String, stamp: Long, after: String = "") =
+            ClipItem(id, "mac", "text", "text/plain", stamp, byteArrayOf(1), after = after)
+        val applied = clip("first", 30)
+        inbox.didApply(applied, offset = 0, now = 35)
+        inbox.localCopy(100, "new-local")
+        assertEquals(TextInbox.Decision.REPEAT, inbox.check(applied, offset = 0, now = 110))
+        assertEquals(TextInbox.Decision.STALE, inbox.check(clip("old", 99), offset = 0, now = 110))
+        val reply = clip("reply", 80, "new-local")
+        assertEquals(TextInbox.Decision.APPLY, inbox.check(reply, offset = 0, now = 111))
+        inbox.didApply(reply, offset = 0, now = 111)
+        assertEquals(TextInbox.Decision.STALE, inbox.check(clip("delayed", 70), offset = 0, now = 112))
+        assertEquals("new-local", ClipCodec.decode(ClipCodec.encode(reply, "secret")!!, "secret")?.after)
+
+        val receipts = Receipts()
+        receipts.track("copy", setOf("mac"), 100)
+        assertEquals("Waiting for mac", receipts.keyboardStatus("copy", 101) { it })
+        receipts.stale("copy", "mac")
+        assertFalse(receipts.keyboardStatus("copy", 102) { it }.contains("Sent"))
+        assertTrue(receipts.ack("copy", "mac"))
+        assertEquals("Sent to mac", receipts.keyboardStatus("copy", 103) { it })
+    }
+}

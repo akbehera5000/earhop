@@ -51,6 +51,13 @@ class EarActionReceiver : BroadcastReceiver() {
         when (i.action) {
             NotifUi.ACTION_NOISE -> {
                 val mode = i.getStringExtra(NotifUi.EXTRA_MODE) ?: return
+                if (!Earbuds.isBuds(app)) {
+                    val a = EhState.aacpClient
+                    if (a == null || !a.connected) { Toast.makeText(app, "The AirPods are not connected to this device", Toast.LENGTH_SHORT).show(); return }
+                    EhLog.w("aacp: noise $mode from notification")
+                    a.setNoise(mode)
+                    return
+                }
                 val c = EhState.budsClient
                 if (c == null || !c.connected) { Toast.makeText(app, "The Buds are not connected to this device", Toast.LENGTH_SHORT).show(); return }
                 EhLog.w("buds: noise $mode from notification")

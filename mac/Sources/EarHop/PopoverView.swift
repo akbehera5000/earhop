@@ -1,5 +1,19 @@
 import SwiftUI
 
+enum PopoverSection: String, CaseIterable, Identifiable {
+    case buds = "Buds", clipboard = "Clipboard", transfers = "Transfers", devices = "Devices"
+
+    var id: Self { self }
+    var symbol: String {
+        switch self {
+        case .buds: return "earbuds"
+        case .clipboard: return "clipboard"
+        case .transfers: return "arrow.up.arrow.down"
+        case .devices: return "laptopcomputer.and.iphone"
+        }
+    }
+}
+
 struct PopoverView: View {
     @ObservedObject var state: AppState
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -25,50 +39,83 @@ struct PopoverView: View {
         return state.holder == nil ? "Idle" : "Ready"
     }
 
-    /// Measured height of everything in the popover, so it can be as tall as its content but never taller than the screen.
-    @State private var contentHeight: CGFloat = 600
+    @State private var section: PopoverSection
+    @State private var contentHeight: CGFloat = 520
+    @State private var copiedLog = false
 
-    /// The tallest the popover may be: the screen's usable height (below the menu bar, above the Dock) less a margin.
-    private var maxHeight: CGFloat { max(320, (NSScreen.main?.visibleFrame.height ?? 800) - 24) }
-
-    var body: some View {
-        // Scrolls when the content is taller than the screen; otherwise it is exactly as tall as the content.
-        ScrollView(.vertical, showsIndicators: contentHeight > maxHeight) {
-            content
-                .background(GeometryReader { g in Color.clear.preference(key: ContentHeightKey.self, value: g.size.height) })
-        }
-        .onPreferenceChange(ContentHeightKey.self) { contentHeight = $0 }
-        .frame(width: 340, height: min(contentHeight, maxHeight))
-        .tint(accent)
+    init(state: AppState, section: PopoverSection = .buds) {
+        self.state = state
+        _section = State(initialValue: section)
     }
 
-    /// Compact: the earbuds, sound (Buds here), switching and clipboard, devices. Everything else is in Settings.
-    private var content: some View {
-        GlassGroup {
-            VStack(spacing: 10) {
-                topBar
-                earbudsPicker
-                banners
-                hero
-                earbudsCard
-                HStack(spacing: 10) { switchingTile; clipTile }
-                devicesGrid
-                footer
+    private var maxContentHeight: CGFloat { max(200, (NSScreen.main?.visibleFrame.height ?? 800) - 124) }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            navigation.padding(.horizontal, 10).padding(.top, 10).padding(.bottom, 9)
+            ScrollView(.vertical, showsIndicators: contentHeight > maxContentHeight) {
+                VStack(spacing: 10) { sectionContent }
+                .padding(.horizontal, 12).padding(.vertical, 3)
+                .frame(maxWidth: .infinity, alignment: .topLeading)
+                .background(GeometryReader { g in
+                    Color.clear.preference(key: ContentHeightKey.self, value: g.size.height)
+                })
             }
+            .id(section)
+            .onPreferenceChange(ContentHeightKey.self) { if $0 > 0 { contentHeight = $0 } }
+            .frame(height: min(contentHeight, maxContentHeight))
+            Divider().padding(.top, 8)
+            footer.padding(.horizontal, 12).padding(.vertical, 9)
         }
-        .padding(12)
+        .frame(width: 364)
+        .tint(accent)
+        .accentColor(accent)
+    }
+
+    private var navigation: some View {
+        GlassSegments(title: "EarHop sections", options: PopoverSection.allCases, selection: $section, height: 44) { item in
+            VStack(spacing: 3) {
+                Image(systemName: item.symbol).font(.subheadline.weight(.semibold))
+                Text(item.rawValue).font(.caption2.weight(section == item ? .bold : .medium))
+            }
+            .accessibilityLabel(item.rawValue)
+        }
+    }
+
+    @ViewBuilder private var sectionContent: some View {
+        switch section {
+        case .buds:
+            topBar
+            earbudsPicker
+            switchingBanners
+            hero
+            earbudsCard
+            switchingTile
+            playbackControls
+        case .clipboard:
+            clipTile
+            settingsLink("Clipboard Settings", page: .clipboard)
+        case .transfers:
+            transferActions
+            FileTransfersView(queue: state.fileQueue, compact: true)
+            settingsLink("Transfer Settings", page: .transfers)
+        case .devices:
+            deviceBanners
+            devicesGrid
+            if !deviceNames.isEmpty { settingsLink("Pair a Device", page: .pairing) }
+            settingsLink("Device Settings", page: .devices)
+        }
+    }
+
+    private func settingsLink(_ title: String, page: SettingsPage) -> some View {
+        Button { openSettings(page) } label: { Label(title, systemImage: "arrow.up.right") }
+            .buttonStyle(.link)
+            .font(.caption)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 4)
     }
 
     // MARK: top bar
-
-    /// "auto", or a pair chosen by hand (which turns automatic detection off).
-    private var earbudsChoice: Binding<String> {
-        Binding(get: { state.cfg.earbudsMode == "auto" ? "auto" : state.cfg.earbuds }, set: { v in
-            var c = state.cfg
-            if v == "auto" { c.earbudsMode = "auto" } else { c.earbudsMode = "manual"; c.earbuds = v }
-            state.cfg = c
-        })
-    }
 
     private var topBar: some View {
         HStack(spacing: 10) {
@@ -90,22 +137,11 @@ struct PopoverView: View {
         .padding(.horizontal, 4)
     }
 
-    /// Which earbuds EarHop moves, as a horizontal selector like the one in Settings, Earbuds.
     private var earbudsPicker: some View {
-        Picker("Earbuds", selection: earbudsChoice) {
-            Text("Automatic").tag("auto")
-            Text("AirPods").tag("airpods")
-            Text("Galaxy Buds").tag("buds")
-        }
-        .pickerStyle(.segmented)
-        .labelsHidden()
-        .controlSize(.small)
-        .padding(.horizontal, 4)
-        .help("Automatic follows the pair connected here, or the pair the device holding the earbuds reports")
-        .accessibilityLabel("Earbuds")
+        EarbudsPicker(state: state).padding(.horizontal, 4)
     }
 
-    @ViewBuilder private var banners: some View {
+    @ViewBuilder private var switchingBanners: some View {
         if state.safeMode {
             banner("exclamationmark.triangle.fill", .orange, "Automatic switching paused after repeated failures. Take still works.", "Resume") { state.onClearSafe?() }
         }
@@ -117,15 +153,18 @@ struct PopoverView: View {
         if state.cfg.activeAddress.isEmpty {
             banner("sparkles", accent, "Connect your \(state.cfg.earbudsName) to this Mac, then let EarHop find them.", "Detect") { state.onDetect?() }
         }
+        if !state.cfg.liveMode {
+            banner("eye", .secondary, "Dry run: EarHop only logs what it would do.", "Go live") { state.cfg.liveMode = true }
+        }
+    }
+
+    @ViewBuilder private var deviceBanners: some View {
         ForEach(state.duplicates.filter { Date().timeIntervalSince($0.value) < 180 }.map { $0.key }.sorted(), id: \.self) { dev in
             banner("person.2.slash", .orange, "Two devices are both named \(dev). Give each device its own name.", nil) {}
         }
         ForEach(state.rejected.filter { Date().timeIntervalSince($0.value.at) < 180 }.map { $0.key }.sorted(), id: \.self) { dev in
             banner("lock.trianglebadge.exclamationmark.fill", .orange,
-                   "\(DeviceName.pretty(dev)) uses a different secret, so it is ignored. Pair it again with the QR code.", "Pair") { state.onOpenSettings?() }
-        }
-        if !state.cfg.liveMode {
-            banner("eye", .secondary, "Dry run: EarHop only logs what it would do.", "Go live") { state.cfg.liveMode = true }
+                   "\(DeviceName.pretty(dev)) uses a different secret, so it is ignored. Pair it again with the QR code.", "Pair") { openSettings(.pairing) }
         }
     }
 
@@ -140,7 +179,10 @@ struct PopoverView: View {
             guard state.owner else { return "unknown" }
             switch state.ear {
             case .both: return "wearing"
-            case .one: return side == 0 ? "wearing" : "idle"
+            case .one:
+                if state.cfg.isBuds { return "unknown" }
+                guard let worn = state.wornAirPod else { return "unknown" }
+                return worn == (side == 0 ? .left : .right) ? "wearing" : "idle"
             case .none: return "idle"
             case .unknown: return "unknown"
             }
@@ -152,7 +194,7 @@ struct PopoverView: View {
             m.caseLevel = live ? b.battCase : -1
             m.caseCharging = live && b.chargeCase
             // Connected to another device: the levels it shares, and the wear state from its status.
-            if !live, let r = state.remoteBattery, r.fresh {
+            if !live, let r = state.visibleRemoteBattery {
                 let ear = state.peers.first { $0.name == state.holder }?.ear ?? .unknown
                 let worn = ear == .both ? "wearing" : ear == .none ? "idle" : "unknown"
                 m.left = .init(battery: r.l, place: worn, charging: r.cl)
@@ -161,8 +203,9 @@ struct PopoverView: View {
                 m.caseCharging = r.cc
             }
         } else {
-            m.left = .init(battery: state.battery?.0 ?? -1, place: place(nil, 0))
-            m.right = .init(battery: state.battery?.1 ?? -1, place: place(nil, 1))
+            let battery = state.visibleAirPodsBattery
+            m.left = .init(battery: battery?.0 ?? -1, place: place(state.airPodsInCase.contains(.left) ? "case" : nil, 0))
+            m.right = .init(battery: battery?.1 ?? -1, place: place(state.airPodsInCase.contains(.right) ? "case" : nil, 1))
             m.caseLevel = state.caseBattery ?? -1
         }
         return m
@@ -170,7 +213,7 @@ struct PopoverView: View {
 
     private var hero: some View {
         VStack(spacing: 8) {
-            BudsPicture(model: budsModel, tint: accent, height: 132)
+            BudsPicture(model: budsModel, tint: accent, height: 132, active: state.popoverShown)
             if switching { stages }
             if let f = state.lastFailure, !switching {
                 note("exclamationmark.circle.fill", .orange, "Last switch failed: \(f).")
@@ -187,25 +230,24 @@ struct PopoverView: View {
 
     /// The four handoff stages, lit up to the current one. Success is only shown once ownership is verified.
     private var stages: some View {
-        let names = ["Pausing", "Releasing", "Connecting", "Confirming"]
-        let s = state.stage ?? ""
-        let current = s.hasPrefix("Confirming") ? 3 : s.hasPrefix("Connecting") ? 2 : (s.hasPrefix("Waiting") || s.hasPrefix("Releasing")) ? 1 : 0
+        let progress = state.stage?.step.progress ?? (state.phase == .releasePending ? 2 : 1)
+        let text = state.stage?.text ?? (state.phase == .releasePending ? "Releasing" : "Switching")
         return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 4) {
-                ForEach(0 ..< names.count, id: \.self) { i in
-                    Capsule().fill(i <= current ? accent : Color.secondary.opacity(0.25)).frame(height: 4)
+                ForEach(1 ... 4, id: \.self) { i in
+                    Capsule().fill(i <= progress ? accent : Color.secondary.opacity(0.25)).frame(height: 4)
                 }
             }
-            Text(state.stage ?? (state.phase == .releasePending ? "Releasing" : "Switching")).font(.caption).foregroundStyle(.secondary)
+            Text(text).font(.caption).foregroundStyle(.secondary)
         }
         .accessibilityElement(children: .combine)
-        .accessibilityLabel("Switching, step \(current + 1) of 4, \(state.stage ?? "")")
+        .accessibilityLabel("Switching, step \(progress) of 4, \(text)")
     }
 
 
     // MARK: earbuds
 
-    /// Galaxy Buds here: noise control (three round buttons) and the equalizer. Always: the ear and call options.
+    /// Galaxy Buds controls plus shared routing and call options.
     private var earbudsCard: some View {
         let link = state.budsLink
         let budsHere = state.cfg.isBuds && state.budsConnected
@@ -216,7 +258,9 @@ struct PopoverView: View {
                 EqButtons(preset: state.buds.eq, accent: accent) { link?.setEq($0) }
                 Divider()
             }
-            optionRow("Pause when an earbud comes out", $state.cfg.pauseWhenOneOut)
+            if state.cfg.isBuds {
+                optionRow("Pause when an earbud comes out", $state.cfg.pauseWhenOneOut)
+            }
             optionRow("Play on the speakers when they are out", $state.cfg.speakerFallback)
             optionRow("Calls and meetings come first", $state.cfg.detectCalls)
             if budsHere, let v = state.buds.touchOn {
@@ -275,6 +319,27 @@ struct PopoverView: View {
 
     // MARK: tiles
 
+    private var playbackControls: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Label("Playback", systemImage: "waveform").font(.callout.weight(.semibold))
+            if #available(macOS 14.2, *) {
+                Toggle("One player at a time", isOn: $state.cfg.onePlayerAtATime)
+                    .toggleStyle(.switch).controlSize(.small)
+                    .help("Pause Chrome, Helium or Kaset when another player starts.")
+            } else {
+                Text("One player at a time requires macOS 14.2 or later.").font(.caption)
+            }
+            Text(state.cfg.onePlayerAtATime
+                 ? state.playbackFocusNote ?? "Pauses Chrome, Helium or Kaset when another player starts."
+                 : "Pause the previous player when you start another.")
+                .font(.caption).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 18).strokeBorder(Color.secondary.opacity(0.35)))
+    }
+
     private var switchingTile: some View {
         let on = state.cfg.autoSwitch && !state.switchPaused
         return VStack(alignment: .leading, spacing: 6) {
@@ -315,20 +380,18 @@ struct PopoverView: View {
                 .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
             MethodPicker(title: "Clipboard link", value: $state.cfg.clipTransport)
             HStack(spacing: 6) {
-                Button { state.onClipSend?() } label: { Image(systemName: "paperplane") }
-                    .buttonStyle(.plain).help("Send this Mac's clipboard now").disabled(!state.cfg.clipSync)
-                Menu {
-                    Button("Send files…") { pickFiles(to: nil) }
-                    ForEach(otherDevices, id: \.self) { d in Button("Send files to \(DeviceName.pretty(d))…") { pickFiles(to: d) } }
-                    Divider()
+                Button("Send Clipboard") { state.onClipSend?() }
+                    .help("Send this Mac's clipboard now").disabled(!state.cfg.clipSync)
+                Menu("Open Link on…") {
                     ForEach(otherDevices, id: \.self) { d in
                         Button("Open copied link on \(DeviceName.pretty(d))") {
                             if let s = NSPasteboard.general.string(forType: .string) { state.onSendLink?(s.trimmingCharacters(in: .whitespacesAndNewlines), d) }
                         }
                     }
-                } label: { Image(systemName: "square.and.arrow.up") }
-                    .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-                    .help("Send files, or open the copied link on another device")
+                }
+                .fixedSize()
+                .disabled(otherDevices.isEmpty)
+                .help("Open the copied link on another device")
                 Spacer()
                 PauseMenu(paused: state.clipPaused, what: "clipboard sync") { until in
                     state.clipPausedUntil = until
@@ -343,6 +406,37 @@ struct PopoverView: View {
     }
 
     private var otherDevices: [String] { state.peers.map(\.name).filter { $0 != state.cfg.deviceName }.sorted() }
+
+    private var transferActions: some View {
+        let destinations = state.fileDestinations
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("File Transfers").font(.headline)
+                Spacer()
+                if destinations.count <= 1 {
+                    Button("Send Files…") { if let device = destinations.first { pickFiles(to: device) } }
+                        .glassButton(prominent: true)
+                        .disabled(destinations.isEmpty)
+                } else {
+                    Menu("Send Files…") {
+                        ForEach(destinations, id: \.self) { device in
+                            Button(DeviceName.pretty(device)) { pickFiles(to: device) }
+                        }
+                        if destinations.filter({ !state.cfg.clipExclude.contains($0) }).count > 1 {
+                            Divider()
+                            Button("All sharing devices") { pickFiles(to: nil) }
+                        }
+                    }
+                    .fixedSize()
+                }
+            }
+            Label(destinations.isEmpty ? "No linked devices on Wi-Fi" : "Wi-Fi · \(destinations.count) available",
+                  systemImage: destinations.isEmpty ? "wifi.slash" : "wifi")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+        .padding(10)
+        .background(.quaternary.opacity(0.55), in: RoundedRectangle(cornerRadius: 12))
+    }
 
     private func pickFiles(to dev: String?) {
         let p = NSOpenPanel()
@@ -433,7 +527,9 @@ struct PopoverView: View {
         HStack(spacing: 14) {
             Button { state.onOpenSettings?() } label: { Label("Settings", systemImage: "gearshape") }
                 .keyboardShortcut(",", modifiers: .command)
-            Button { Log.copyToPasteboard(); state.clipStatus = "Log copied"; state.clipAt = Date() } label: { Label("Copy Log", systemImage: "doc.on.doc") }
+            Button { Log.copyToPasteboard(); copiedLog = true } label: {
+                Label(copiedLog ? "Log Copied" : "Copy Log", systemImage: copiedLog ? "checkmark" : "doc.on.doc")
+            }
             Spacer()
             Button { NSApp.terminate(nil) } label: { Label("Quit", systemImage: "power") }
                 .keyboardShortcut("q")
@@ -666,17 +762,15 @@ extension View {
 
 
 /// How a feature travels: Bluetooth LE, both, or Wi-Fi.
-struct MethodPicker: View {
-    let title: String
-    @Binding var value: String
+struct EarbudsPicker: View {
+    @ObservedObject var state: AppState
+
     var body: some View {
-        Picker(title, selection: $value) {
-            Image(systemName: "dot.radiowaves.left.and.right").help("Bluetooth LE").tag("ble")
-            Text("Both").tag("both")
-            Image(systemName: "wifi").help("Wi-Fi").tag("wifi")
+        GlassSegments(title: "Earbuds", options: ["auto", "airpods", "buds"],
+                      selection: Binding(get: { state.cfg.earbudsChoice }, set: state.chooseEarbuds)) { choice in
+            Text(choice == "auto" ? "Automatic" : choice == "airpods" ? "AirPods" : "Galaxy Buds")
         }
-        .pickerStyle(.segmented).labelsHidden().controlSize(.mini)
-        .accessibilityLabel(title)
+        .help("Your choice syncs across linked devices. Automatic follows the pair in use.")
     }
 }
 

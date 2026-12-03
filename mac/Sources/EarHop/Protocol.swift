@@ -319,6 +319,12 @@ enum PeerOrder {
     static func accept(lastSeq: Int?, seq: Int, ble: Bool, ts: Int64 = .max, lastTs: Int64 = .min) -> (take: Bool, seq: Int) {
         guard let last = lastSeq else { return (true, seq) }
         let full = ble ? widen(seq, near: last) : seq
+        if ts >= 0 && ts != .max && lastTs >= 0 {
+            // BLE rounds timestamps to seconds. A newer timestamp beyond that overlap identifies a quick restart.
+            let delta = ts - lastTs
+            if delta <= -1000 { return (false, full) }
+            if delta >= 1000 && full <= last { return (true, seq) }
+        }
         if full > last { return (true, full) }
         if last - full > restartGap && ts > lastTs { return (true, seq) }
         return (false, full)

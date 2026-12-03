@@ -13,6 +13,7 @@ namespace EarHop.Win;
 sealed class TrayApp : ApplicationContext
 {
     private Config cfg;
+    private readonly bool preview;
     private readonly NotifyIcon icon;
     private readonly System.Windows.Forms.Timer timer = new() { Interval = 250 };
     private readonly AudioMonitor audio = new();
@@ -42,6 +43,9 @@ sealed class TrayApp : ApplicationContext
     private readonly Dictionary<string, string> kinds = new();
     private DateTime lastHello = DateTime.MinValue;
     private HashSet<string> helloPeers = new();
+    private HashSet<string> selectionPeers = new();
+    private EarbudSelection? lastSentEarbuds;
+    private DateTime earbudsSentAt = DateTime.MinValue;
     private Flyout? flyout;
     private DateTime flyoutClosedAt = DateTime.MinValue;
     private SettingsWindow? settings;
@@ -57,22 +61,37 @@ sealed class TrayApp : ApplicationContext
     public string? LastClipEvent { get; private set; }
     public DateTime LastClipEventAt { get; private set; }
     private string? peerBattery;
+    private string? peerAirPodsBattery;
+    private CaseBattery? airPodsCase;
+    private (int Level, bool Exact)? lastCaseKey;
+    private DateTime lastCaseSentAt;
     public BudsLink Buds => buds;
     public EarReading Reading => reading;
     /// <summary>Battery text: from this PC's own Buds channel when it is open, else from the device that holds them.</summary>
-    public string? LastBattery => cfg.IsBuds && buds.Open && buds.State.BattL >= 0 ? BattText(buds.State)
-                                  : !cfg.IsBuds && ble.AirPodsBattery is string ab ? ab : peerBattery;
+    private bool AirPodsConnected => !cfg.IsBuds && (owner || controller.OwnerProfile("airpods") != null);
+    public string? LastBattery
+    {
+        get
+        {
+            if (cfg.IsBuds) return buds.Open && buds.State.BattL >= 0 ? BattText(buds.State) : peerBattery;
+            var earbuds = ble.AirPodsBattery ?? peerAirPodsBattery;
+            if (!AirPodsConnected) return null;
+            if (airPodsCase is not { } reading) return earbuds;
+            return earbuds == null ? $"Case {reading.Level}%" : $"{earbuds}, Case {reading.Level}%";
+        }
+    }
     public static string BattText(BudsProtocol.State s)
     {
         string P(string l, int v, bool ch) => v >= 0 ? $"{l} {v}%{(ch ? " charging" : "")}" : "";
         return string.Join(", ", new[] { P("Left", s.BattL, s.ChargeL), P("Right", s.BattR, s.ChargeR), P("Case", s.BattCase, s.ChargeCase) }.Where(x => x.Length > 0));
     }
 
-    public TrayApp(Config cfg)
+    public TrayApp(Config cfg, bool preview = false)
     {
         this.cfg = cfg;
+        this.preview = preview;
         Log.Write($"EarHop for Windows {Version} start dev={cfg.DeviceName} earbuds={cfg.Earbuds}");
-        Fluent.Start(cfg.IsBuds);
+        Fluent.Start(cfg.IsBuds, cfg.Theme);
         NameBook.Shared.Setup(cfg.Secret, cfg.KnownDevices);
         NameBook.Shared.Changed += all => { this.cfg.KnownDevices = all.Where(n => n is not ("mac" or "phone" or "tab")).ToList(); this.cfg.Save(); };
         bt.NameFilter = cfg.EarbudsName;
@@ -98,6 +117,7 @@ sealed class TrayApp : ApplicationContext
         clipWindow = new ClipboardWindow(() => clip.ClipboardChanged());
         timer.Tick += (_, _) => Tick();
 
+        if (preview) return;
         if (cfg.Secret.Length == 0)
         {
             Notify("EarHop needs the pairing secret", "Paste the pairing link from the Mac or Android app on the Pairing page.");
@@ -134,7 +154,7 @@ sealed class TrayApp : ApplicationContext
     private bool started;
     private void StartLinks()
     {
-        if (started) return;
+        if (started || preview) return;
         started = true;
         link.Start();
         ble.Start();
@@ -156,6 +176,15 @@ sealed class TrayApp : ApplicationContext
         {
             switch (item.Kind)
             {
+                case EarbudSelection.Kind:
+                    if (EarbudSelection.Decode(Encoding.UTF8.GetString(item.Data), Proto.NowMs()) is { } selection &&
+                        selection.NewerThan(cfg.SharedEarbuds))
+                    {
+                        cfg.SharedEarbuds = selection;
+                        cfg.Save();
+                        Log.Write($"earbuds: shared selection {selection.Choice} received from {item.Dev}");
+                    }
+                    break;
                 case "hello":
                     using (var d = JsonDocument.Parse(item.Data))
                         if (d.RootElement.TryGetProperty("type", out var t) && t.GetString() is string k && k.Length > 0)
@@ -164,13 +193,24 @@ sealed class TrayApp : ApplicationContext
                             kinds[item.Dev] = k;
                         }
                     break;
+                case "airpods-case":
+                    if (CaseBattery.Decode(Encoding.UTF8.GetString(item.Data), Proto.NowMs()) is { } reading &&
+                        reading.NewerThan(airPodsCase)) airPodsCase = reading;
+                    break;
                 case "batt":
                     var p = Encoding.UTF8.GetString(item.Data).Split(',');
                     if (p.Length >= 6)
                     {
                         string Part(string label, string v, string ch) => int.TryParse(v, out var n) && n >= 0 ? $"{label} {n}%{(ch == "1" ? " charging" : "")}" : "";
                         var parts = new[] { Part("Left", p[0], p[3]), Part("Right", p[1], p[4]), Part("Case", p[2], p[5]) }.Where(x => x.Length > 0);
-                        peerBattery = $"{string.Join(", ", parts)} (from {DeviceNames.Pretty(item.Dev)})";
+                        if (cfg.IsBuds)
+                            peerBattery = $"{string.Join(", ", parts)} (from {DeviceNames.Pretty(item.Dev)})";
+                        else
+                        {
+                            var earbuds = new[] { Part("Left", p[0], p[3]), Part("Right", p[1], p[4]) }.Where(x => x.Length > 0);
+                            peerAirPodsBattery = string.Join(", ", earbuds);
+                            if (peerAirPodsBattery.Length == 0) peerAirPodsBattery = null;
+                        }
                     }
                     break;
             }
@@ -194,7 +234,9 @@ sealed class TrayApp : ApplicationContext
     private void Tick()
     {
         ticks++;
+        ApplySharedEarbuds();
         audio.Tick();
+        if (ticks % 2 == 0) _ = MediaControl.FollowPlayback(cfg.OnePlayerAtATime);
         var now = DateTime.UtcNow;
         if ((now - ownerCheckedAt).TotalSeconds >= 0.5)
         {
@@ -229,12 +271,22 @@ sealed class TrayApp : ApplicationContext
         if (started) bleOut.Update(st with { Seq = seq });
         if (ticks % 4 == 0)
         {
+            ShareAirPodsCase(now);
             var phase = controller.Stage ?? PhaseText.Label(controller.Core.Phase);
             icon.Text = Trim($"EarHop: {phase}");
             var reachable = clip.Devices().ToHashSet();
             foreach (var d in reachable.Except(helloPeers)) SendHello(d);
             helloPeers = reachable;
             if ((now - lastHello).TotalMinutes >= 10 && reachable.Count > 0) SendHello(null);
+            var selectionTargets = clip.DeviceControlPeers();
+            if (cfg.SharedEarbuds is { } selection && selectionTargets.Count > 0 &&
+                (selection != lastSentEarbuds || !selectionTargets.IsSubsetOf(selectionPeers) || (now - earbudsSentAt).TotalSeconds >= 30))
+            {
+                lastSentEarbuds = selection;
+                earbudsSentAt = now;
+                clip.SendControl(EarbudSelection.Kind, Encoding.UTF8.GetBytes(selection.Encode()), null);
+            }
+            selectionPeers = selectionTargets;
         }
     }
 
@@ -242,7 +294,7 @@ sealed class TrayApp : ApplicationContext
     /// that holds the earbuds reports.</summary>
     private void AutoEarbuds()
     {
-        if (cfg.EarbudsMode != "auto") return;
+        if (cfg.EarbudsChoice != "auto" || controller.Core.Phase is HandoffPhase.ClaimPending or HandoffPhase.ReleasePending) return;
         string? want = null;
         try
         {
@@ -255,7 +307,7 @@ sealed class TrayApp : ApplicationContext
         {
             Log.Write($"earbuds: automatic, now {want}");
             Update(c => c.Earbuds = want);
-            Fluent.Apply(cfg.IsBuds);
+            Fluent.Apply(cfg.IsBuds, cfg.Theme);
             flyout?.Refresh();
         }
     }
@@ -271,10 +323,16 @@ sealed class TrayApp : ApplicationContext
         clip.SendControl("batt", Encoding.UTF8.GetBytes(key), null);
     }
 
-    public void SetEarbudsMode(string mode)
+    private void ShareAirPodsCase(DateTime now)
     {
-        Update(c => c.EarbudsMode = mode);
-        if (mode == "auto") AutoEarbuds();
+        if (!AirPodsConnected) { lastCaseKey = null; return; }
+        if (ble.AirPodsCase is { } local && local.NewerThan(airPodsCase)) airPodsCase = local;
+        if (airPodsCase is not { } reading) return;
+        var key = (reading.Level, reading.Exact);
+        if (lastCaseKey == key && (now - lastCaseSentAt).TotalSeconds < 60) return;
+        lastCaseKey = key;
+        lastCaseSentAt = now;
+        clip.SendControl("airpods-case", Encoding.UTF8.GetBytes(reading.Encode()), null);
     }
 
     // MARK: windows
@@ -387,9 +445,26 @@ sealed class TrayApp : ApplicationContext
 
     public void SetEarbuds(string kind)
     {
-        if (cfg.Earbuds == kind && cfg.EarbudsMode == "manual") return;
-        Update(c => { c.Earbuds = kind; c.EarbudsMode = "manual"; });
-        Fluent.Apply(cfg.IsBuds);
+        if (!EarbudSelection.Valid(kind) || cfg.SharedEarbuds?.Choice == kind) return;
+        cfg.SharedEarbuds = new EarbudSelection(kind, Math.Max(Proto.NowMs(), (cfg.SharedEarbuds?.Stamp ?? 0) + 1));
+        cfg.Save();
+        ApplySharedEarbuds();
+    }
+
+    private void ApplySharedEarbuds()
+    {
+        if (cfg.SharedEarbuds is not { } selection || controller.Core.Phase is HandoffPhase.ClaimPending or HandoffPhase.ReleasePending) return;
+        var mode = selection.Choice == "auto" ? "auto" : "manual";
+        if (mode == cfg.EarbudsMode && (mode == "auto" || selection.Choice == cfg.Earbuds)) return;
+        bool pairChanged = mode == "manual" && selection.Choice != cfg.Earbuds;
+        Update(c => { c.EarbudsMode = mode; if (mode == "manual") c.Earbuds = selection.Choice; });
+        if (pairChanged)
+        {
+            controller.Core.Ears.Clear();
+            ownerCheckedAt = DateTime.MinValue;
+            knownCheckedAt = DateTime.MinValue;
+        }
+        Fluent.Apply(cfg.IsBuds, cfg.Theme);
         flyout?.Refresh();
     }
 
@@ -405,12 +480,15 @@ sealed class TrayApp : ApplicationContext
     private void Apply(Config c)
     {
         bool relink = c.Secret != cfg.Secret || c.DeviceName != cfg.DeviceName;
+        bool themeChanged = c.Theme != cfg.Theme;
         cfg = c;
         cfg.Save();
         bt.NameFilter = cfg.EarbudsName;
         buds.NameFilter = cfg.BudsName;
         controller.Cfg = cfg;
         clip.Cfg = cfg;
+        if (themeChanged) Fluent.Apply(cfg.IsBuds, cfg.Theme);
+        if (preview) return;
         Startup.Apply(cfg.StartAtLogin);
         if (relink)
         {

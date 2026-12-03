@@ -186,3 +186,48 @@ final class Link {
         }
     }
 }
+
+/// The IPv4 networks this Mac is on right now (address and mask of every interface that is up), so clips go only to
+/// addresses it can reach. Old addresses from a network it left stayed in the list for 10 minutes and every clip to them
+/// failed with "Network is unreachable" or a 20 s timeout (over 250 times in the log, 2026-11-30).
+enum LocalNets {
+    private static var cache: [(addr: UInt32, mask: UInt32)] = []
+    private static var cachedAt = Date.distantPast
+    private static let lock = NSLock()
+
+    /// True when `ip` and the interface address are on the same network. Pure, tested by the self test.
+    static func matches(_ ip: UInt32, _ nets: [(addr: UInt32, mask: UInt32)]) -> Bool {
+        nets.contains { $0.mask != 0 && ($0.addr & $0.mask) == (ip & $0.mask) }
+    }
+
+    /// Whether a host (dotted IPv4) is on a network this Mac is on now. Anything else (IPv6, names) is let through.
+    static func reachable(_ host: String) -> Bool {
+        var a = in_addr()
+        guard inet_pton(AF_INET, host, &a) == 1 else { return true }
+        return matches(UInt32(bigEndian: a.s_addr), nets())
+    }
+
+    private static func nets() -> [(addr: UInt32, mask: UInt32)] {
+        lock.lock(); defer { lock.unlock() }
+        if Date().timeIntervalSince(cachedAt) < 5 { return cache }
+        var out: [(addr: UInt32, mask: UInt32)] = []
+        var list: UnsafeMutablePointer<ifaddrs>?
+        if getifaddrs(&list) == 0, let first = list {
+            var p: UnsafeMutablePointer<ifaddrs>? = first
+            while let i = p {
+                let f = Int32(i.pointee.ifa_flags)
+                if f & IFF_UP != 0, f & IFF_LOOPBACK == 0, let a = i.pointee.ifa_addr, a.pointee.sa_family == sa_family_t(AF_INET),
+                   let m = i.pointee.ifa_netmask {
+                    let addr = a.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { UInt32(bigEndian: $0.pointee.sin_addr.s_addr) }
+                    let mask = m.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { UInt32(bigEndian: $0.pointee.sin_addr.s_addr) }
+                    out.append((addr, mask))
+                }
+                p = i.pointee.ifa_next
+            }
+            freeifaddrs(list)
+        }
+        cache = out
+        cachedAt = Date()
+        return out
+    }
+}

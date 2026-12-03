@@ -23,6 +23,12 @@ object PeerOrder {
     fun accept(lastSeq: Int?, seq: Int, ble: Boolean, ts: Long = Long.MAX_VALUE, lastTs: Long = Long.MIN_VALUE): Pair<Boolean, Int> {
         val last = lastSeq ?: return Pair(true, seq)
         val full = if (ble) widen(seq, last) else seq
+        if (ts >= 0 && ts != Long.MAX_VALUE && lastTs >= 0) {
+            // BLE rounds timestamps to seconds. A newer timestamp beyond that overlap identifies a quick restart.
+            val delta = ts - lastTs
+            if (delta <= -1000) return Pair(false, full)
+            if (delta >= 1000 && full <= last) return Pair(true, seq)
+        }
         if (full > last) return Pair(true, full)
         if (last - full > RESTART_GAP && ts > lastTs) return Pair(true, seq)
         return Pair(false, full)

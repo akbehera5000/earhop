@@ -32,14 +32,7 @@ struct ConnectionControl: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Picker("Connection", selection: $state.cfg.transport) {
-                ForEach(LinkMode.allCases) { m in
-                    Label(m.title, systemImage: m.symbol).tag(m.rawValue)
-                }
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .accessibilityLabel("How EarHop talks to your other devices")
+            MethodPicker(title: "How EarHop talks to your other devices", value: $state.cfg.transport)
             HStack(spacing: 12) {
                 pill("Bluetooth LE", on: mode != .wifi, live: state.bleLive)
                 pill("Wi-Fi", on: mode != .ble, live: state.wifiLive)
@@ -61,5 +54,18 @@ struct ConnectionControl: View {
         }
         .accessibilityElement(children: .combine)
         .accessibilityLabel("\(name) \(word)")
+    }
+}
+
+
+struct MethodPicker: View {
+    let title: String
+    @Binding var value: String
+
+    var body: some View {
+        GlassSegments(title: title, options: LinkMode.allCases.map(\.rawValue), selection: $value) { value in
+            let mode = LinkMode(rawValue: value) ?? .both
+            Label(mode.title, systemImage: mode.symbol)
+        }
     }
 }

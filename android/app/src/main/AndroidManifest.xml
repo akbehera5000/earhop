@@ -2,12 +2,19 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
 
+    <!-- EarHop Keyboard (separate app, same signing key) hands clipboard copies over through ClipKeyboardProvider. -->
+    <permission android:name="com.earhop.permission.CLIP" android:protectionLevel="signature" />
+    <queries><package android:name="com.earhop.keyboard" /></queries>
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <!-- Usage access (granted by the user in Settings): which app is on screen, for "Apps that never switch" when the
+         app does not report its playback. Only package names of the app in front are read. -->
+    <uses-permission android:name="android.permission.PACKAGE_USAGE_STATS" tools:ignore="ProtectedPermissions" />
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
     <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
@@ -113,6 +120,11 @@
         <provider
             android:name=".ClipHelperProvider"
             android:authorities="com.earhop.logger.helper"
+            android:exported="true" />
+        <provider
+            android:name=".ClipKeyboardProvider"
+            android:authorities="com.earhop.logger.keyboard"
+            android:permission="com.earhop.permission.CLIP"
             android:exported="true" />
         <receiver android:name=".RestartReceiver" android:exported="true">
             <intent-filter>

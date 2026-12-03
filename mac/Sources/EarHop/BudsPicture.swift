@@ -1,7 +1,7 @@
 import SwiftUI
 
 /// The main card's picture, the same as on the phone: both earbuds and the case, drawn live. A bud in an ear floats
-/// above the case and bobs gently, with sound waves while audio plays here; a bud in the case sits in its slot; a bud
+/// above the case, bobbing gently with sound waves while audio plays here; a bud in the case sits in its slot; a bud
 /// that is out but not worn rests beside the case, dimmed. Each bud has a battery ring with its level under it, the case
 /// shows its own level, and charging shows a bolt. Buds glide between places. With Reduce Motion they still move to the
 /// right place, but without bobbing or waves.
@@ -16,26 +16,38 @@ struct BudsPicture: View {
     var tint: Color = .accentColor
     /// 156 in Settings; the popover uses a lower one.
     var height: CGFloat = 156
+    /// False while nobody can see the picture: the animation stops. The popover stays loaded when closed, and a
+    /// 30 fps animation there cost about 30 % CPU all day with the earbuds in (2026-11-30).
+    var active = true
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @StateObject private var motion = Motion()
 
     /// Eased positions (x, y, scale, opacity) of the left and right bud, carried from frame to frame.
     final class Motion: ObservableObject {
         var pos: [[CGFloat]] = [[.nan, 0, 1, 1], [.nan, 0, 1, 1]]
-        var moving = true
+        @Published var moving = true
         let start = Date()
+        /// Time of the last frame, so the easing depends on time, not on how many frames the display shows.
+        var lastT: Double = .nan
+        /// The lid opens while a bud goes into or comes out of the case, then closes: the app cannot see the real lid.
+        var lidAngle: CGFloat = 0
+        var lidUntil: Double = -1
+        var places: [String] = []
     }
 
     private var alive: Bool {
-        motion.moving || (!reduceMotion && [model.left, model.right].contains { $0.place == "wearing" })
+        // Bobbing and waves only while audio plays here: worn and quiet, the picture is still and costs nothing.
+        motion.moving || (!reduceMotion && model.playing && model.here && [model.left, model.right].contains { $0.place == "wearing" })
     }
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 30, paused: !alive)) { tl in
+        // Follows the display: up to 120 Hz on ProMotion, lower when the system adapts. 30 Hz in Low Power Mode.
+        TimelineView(.animation(minimumInterval: ProcessInfo.processInfo.isLowPowerModeEnabled ? 1.0 / 30 : nil,
+                                paused: !alive || !active)) { tl in
             Canvas { ctx, size in draw(&ctx, size, t: tl.date.timeIntervalSince(motion.start)) }
         }
         .frame(height: height)
-        .onChange(of: model) { _ in motion.moving = true }
+        .onChange(of: model) { _ in if !motion.moving { motion.moving = true } }
         .accessibilityElement()
         .accessibilityLabel(describe())
     }
@@ -46,19 +58,32 @@ struct BudsPicture: View {
         let fg = Color.primary
         let low = Color.red
 
-        // Case, with the lid tipped open while a bud is out.
+        // Easing per second, not per frame: the same speed at 30, 60 or 120 Hz (0.14 or 0.3 of the way per 1/30 s).
+        let dt = motion.lastT.isNaN ? 1.0 / 30 : min(max(t - motion.lastT, 0), 0.1)
+        motion.lastT = t
+        let k = reduceMotion ? 1 : CGFloat(1 - pow(0.86, dt * 30))
+        var moving = false
+
+        // Case. The lid tips open for 2.5 s when a bud goes into or comes out of it, and is closed otherwise.
         // The case stays narrow and the buds sit well outside it, so they never overlap the open lid.
         let caseW = min(w * 0.30, 110), caseH: CGFloat = 56
         let caseTop = h - caseH - 24
-        let anyOut = [m.left, m.right].contains { $0.place == "wearing" || $0.place == "idle" }
+        let places = [m.left.place, m.right.place]
+        if !motion.places.isEmpty, zip(motion.places, places).contains(where: { $0 != $1 && ($0 == "case" || $1 == "case") }) {
+            motion.lidUntil = t + 2.5
+        }
+        motion.places = places
+        let lidTarget: CGFloat = !reduceMotion && t < motion.lidUntil ? -14 : 0
+        motion.lidAngle += (lidTarget - motion.lidAngle) * k
+        if abs(lidTarget - motion.lidAngle) > 0.05 || (!reduceMotion && t < motion.lidUntil) { moving = true } else { motion.lidAngle = lidTarget }
         let body = Path(roundedRect: CGRect(x: cx - caseW / 2, y: caseTop, width: caseW, height: caseH), cornerRadius: 22)
         c.fill(body, with: .color(fg.opacity(0.08)))
         c.stroke(body, with: .color(fg.opacity(0.35)), lineWidth: 1.3)
         var lidCtx = c
         let lidY = caseTop + 3
-        if anyOut {
+        if motion.lidAngle != 0 {
             lidCtx.translateBy(x: cx - caseW / 2 + 9, y: lidY)
-            lidCtx.rotate(by: .degrees(-14))
+            lidCtx.rotate(by: .degrees(Double(motion.lidAngle)))
             lidCtx.translateBy(x: -(cx - caseW / 2 + 9), y: -lidY)
         }
         let lid = Path(roundedRect: CGRect(x: cx - caseW / 2, y: lidY - 14, width: caseW, height: 19), cornerRadius: 12)
@@ -68,11 +93,10 @@ struct BudsPicture: View {
         c.draw(Text(caseText).font(.system(size: 11.5, weight: .medium)).foregroundColor(.secondary), at: CGPoint(x: cx, y: h - 9))
         if m.caseCharging { bolt(&c, CGPoint(x: cx + 36, y: h - 9), fg) }
 
-        var moving = false
         for side in 0 ... 1 {
             let bud = side == 0 ? m.left : m.right
             let sign: CGFloat = side == 0 ? -1 : 1
-            let bob = reduceMotion ? 0 : CGFloat(sin(t * 2 + Double(side) * 1.4)) * 3.5
+            let bob = reduceMotion || !(m.playing && m.here) ? 0 : CGFloat(sin(t * 2 + Double(side) * 1.4)) * 3.5
             let target: [CGFloat]
             switch bud.place {
             case "wearing": target = [cx + sign * w * 0.34, 44 + bob, 1, 1]
@@ -82,7 +106,6 @@ struct BudsPicture: View {
             }
             var p = motion.pos[side]
             if p[0].isNaN { p = target }
-            let k: CGFloat = reduceMotion ? 0.3 : 0.14
             for i in 0 ..< 4 { p[i] += (target[i] - p[i]) * k }
             if abs(target[0] - p[0]) > 0.4 || abs(target[1] - p[1]) > 0.4 { moving = true }
             motion.pos[side] = p

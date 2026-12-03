@@ -148,6 +148,7 @@ static class Kit
         g.Children.Add(texts);
         if (control is FrameworkElement fe)
         {
+            if (fe is WpfCheckBox) System.Windows.Automation.AutomationProperties.SetName(fe, title);
             fe.VerticalAlignment = WpfVA.Center;
             Grid.SetColumn(fe, 2);
             g.Children.Add(fe);
@@ -226,7 +227,7 @@ static class SmoothScroll
             // A text box with its own scrolling (the log) keeps the wheel.
             for (var d = e.OriginalSource as DependencyObject; d != null && d != sv; d = System.Windows.Media.VisualTreeHelper.GetParent(d))
                 if (d is System.Windows.Controls.TextBox) return;
-            if (sv.ScrollableHeight <= 0) return;
+            if (!SystemParameters.ClientAreaAnimation || sv.ScrollableHeight <= 0) return;
             e.Handled = true;
             if (!animating) target = sv.VerticalOffset;
             target = Math.Clamp(target - e.Delta * 0.9, 0, sv.ScrollableHeight);
@@ -280,6 +281,21 @@ sealed class BudsArt : Grid
         var accent = Fluent.Accent;
         glow.Fill = new RadialGradientBrush(WpfColor.FromArgb(0x55, accent.R, accent.G, accent.B), WpfColor.FromArgb(0, accent.R, accent.G, accent.B));
         glow.BeginAnimation(OpacityProperty, new DoubleAnimation(here ? 1 : 0.35, TimeSpan.FromMilliseconds(400)));
+        if (!SystemParameters.ClientAreaAnimation)
+        {
+            glow.BeginAnimation(OpacityProperty, null);
+            glow.Opacity = here ? 1 : 0.35;
+            stage.BeginAnimation(OpacityProperty, null);
+            stage.Opacity = here ? 1 : 0.72;
+            floatT.BeginAnimation(TranslateTransform.YProperty, null);
+            floatT.Y = 0;
+            if (typeChanged)
+            {
+                stage.Children.Clear();
+                stage.Children.Add(isBuds ? DrawBuds() : DrawAirPods());
+            }
+            return;
+        }
         if (typeChanged)
         {
             var next = isBuds ? DrawBuds() : DrawAirPods();

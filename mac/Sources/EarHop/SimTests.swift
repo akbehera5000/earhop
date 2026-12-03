@@ -219,11 +219,18 @@ func runHandoffSimTests(_ check: (String, Bool) -> Void) {
     // 9. A call on the phone while the Mac owns the earbuds.
     do {
         let w = HandoffSim()
-        let mac = w.add("mac", toggle: true), phone = w.add("phone") { $0.callNeedsPlaying = false }
+        let mac = w.add("mac", toggle: true), phone = w.add("phone")
         w.holder = "mac"; w.userPlay(mac); w.run(5)
         phone.inCall = true; w.run(15)
         check("sim9 the call takes the earbuds", w.holder == "phone")
         check("sim9 mac paused for the call", mac.pauses == 1 && !mac.playerOn)
+    }
+    do {
+        let w = HandoffSim()
+        let mac = w.add("mac", toggle: true), phone = w.add("phone")
+        w.holder = "phone"; w.userPlay(phone); w.run(5)
+        mac.inCall = true; w.run(15)
+        check("sim9b detected Mac call claims without media playback", w.holder == "mac" && !mac.playerOn)
     }
     // 10. Manual Take while automatic switching is gated.
     do {
@@ -314,6 +321,22 @@ func runHandoffSimTests(_ check: (String, Bool) -> Void) {
         w.holder = "mac"; w.userPlay(mac); w.run(5)
         for _ in 0 ..< 20 { w.userPlay(phone); w.run(0.5); phone.playerOn = false; phone.staleUntil = .distantPast; w.run(0.5) }
         check("flickering peer does not take the earbuds", w.holder == "mac" && mac.releases == 0)
+    }
+    // The Mac hears no beacon for a moment (reading unknown) while the phone holds the earbuds in both ears: the
+    // phone's reading counts, so the Mac still takes them (2026-11-30: 7 s on "not in your ears"). Not when nobody knows.
+    do {
+        let w = HandoffSim()
+        let mac = w.add("mac", toggle: true), phone = w.add("phone")
+        mac.ear = .unknown
+        w.holder = "phone"; w.userPlay(phone); w.run(5)
+        w.userPlay(mac); w.run(15)
+        check("owner ear: mac takes them with its own reading unknown", w.holder == "mac" && phone.pauses == 1)
+        let w2 = HandoffSim()
+        let mac2 = w2.add("mac", toggle: true), phone2 = w2.add("phone")
+        mac2.ear = .unknown; phone2.ear = .unknown
+        w2.holder = "phone"; w2.userPlay(phone2); w2.run(5)
+        w2.userPlay(mac2); w2.run(10)
+        check("owner ear: nobody knows, the mac does not claim", mac2.claims == 0 && w2.holder != "mac")
     }
     // Priority breaks a near tie only.
     do {

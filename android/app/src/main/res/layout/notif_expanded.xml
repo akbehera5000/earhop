@@ -30,28 +30,37 @@
                 android:max="100" android:progressDrawable="@drawable/notif_bar" />
         </LinearLayout>
     </LinearLayout>
+    <!-- Noise control in two rows of two, so every mode shows its full name at one size (one row clipped
+         "Noise cancelling" and "Transparency", 2026-12-01). Galaxy Buds have no Adaptive: Ambient fills its row. -->
     <LinearLayout android:id="@+id/n_noise" android:layout_width="match_parent" android:layout_height="wrap_content"
-        android:layout_marginTop="10dp" android:orientation="horizontal">
-        <TextView android:id="@+id/n_off" android:layout_width="0dp" android:layout_height="34dp" android:layout_weight="1"
-            android:layout_marginEnd="6dp" android:gravity="center" android:text="Off" android:textSize="13sp" android:textStyle="bold"
+        android:layout_marginTop="10dp" android:orientation="vertical">
+        <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="horizontal">
+        <TextView android:id="@+id/n_off" android:layout_width="0dp" android:layout_height="36dp" android:layout_weight="1"
+            android:layout_marginEnd="6dp" android:gravity="center" android:text="Off" android:textSize="13sp" android:textStyle="bold" android:maxLines="1" android:autoSizeTextType="uniform" android:autoSizeMinTextSize="9sp" android:autoSizeMaxTextSize="13sp" android:paddingStart="4dp" android:paddingEnd="4dp"
             android:background="@drawable/notif_pill_off" android:textAppearance="@android:style/TextAppearance.Material.Notification" />
-        <TextView android:id="@+id/n_anc" android:layout_width="0dp" android:layout_height="34dp" android:layout_weight="1"
-            android:layout_marginEnd="6dp" android:gravity="center" android:text="Noise cancelling" android:textSize="13sp" android:textStyle="bold"
+        <TextView android:id="@+id/n_anc" android:layout_width="0dp" android:layout_height="36dp" android:layout_weight="1"
+            android:layout_marginEnd="6dp" android:gravity="center" android:text="Noise cancelling" android:textSize="13sp" android:textStyle="bold" android:maxLines="1" android:autoSizeTextType="uniform" android:autoSizeMinTextSize="9sp" android:autoSizeMaxTextSize="13sp" android:paddingStart="4dp" android:paddingEnd="4dp"
             android:background="@drawable/notif_pill_off" android:textAppearance="@android:style/TextAppearance.Material.Notification" />
-        <TextView android:id="@+id/n_amb" android:layout_width="0dp" android:layout_height="34dp" android:layout_weight="1"
-            android:layout_marginEnd="6dp" android:gravity="center" android:text="Ambient" android:textSize="13sp" android:textStyle="bold"
+        </LinearLayout>
+        <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="6dp" android:orientation="horizontal">
+        <TextView android:id="@+id/n_amb" android:layout_width="0dp" android:layout_height="36dp" android:layout_weight="1"
+            android:layout_marginEnd="6dp" android:gravity="center" android:text="Ambient" android:textSize="13sp" android:textStyle="bold" android:maxLines="1" android:autoSizeTextType="uniform" android:autoSizeMinTextSize="9sp" android:autoSizeMaxTextSize="13sp" android:paddingStart="4dp" android:paddingEnd="4dp"
             android:background="@drawable/notif_pill_off" android:textAppearance="@android:style/TextAppearance.Material.Notification" />
+        <TextView android:id="@+id/n_adp" android:layout_width="0dp" android:layout_height="36dp" android:layout_weight="1"
+            android:layout_marginEnd="6dp" android:gravity="center" android:text="Adaptive" android:textSize="13sp" android:textStyle="bold" android:maxLines="1" android:autoSizeTextType="uniform" android:autoSizeMinTextSize="9sp" android:autoSizeMaxTextSize="13sp" android:paddingStart="4dp" android:paddingEnd="4dp" android:visibility="gone"
+            android:background="@drawable/notif_pill_off" android:textAppearance="@android:style/TextAppearance.Material.Notification" />
+        </LinearLayout>
     </LinearLayout>
     <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
         android:layout_marginTop="8dp" android:orientation="horizontal">
-        <TextView android:id="@+id/n_take" android:layout_width="0dp" android:layout_height="34dp" android:layout_weight="1"
-            android:layout_marginEnd="6dp" android:gravity="center" android:text="Take" android:textSize="12sp" android:maxLines="1" android:ellipsize="end" android:textStyle="bold"
+        <TextView android:id="@+id/n_take" android:layout_width="0dp" android:layout_height="36dp" android:layout_weight="1"
+            android:layout_marginEnd="6dp" android:gravity="center" android:text="Take" android:textSize="12sp" android:textStyle="bold" android:maxLines="1" android:autoSizeTextType="uniform" android:autoSizeMinTextSize="9sp" android:autoSizeMaxTextSize="13sp" android:paddingStart="4dp" android:paddingEnd="4dp"
             android:background="@drawable/notif_pill_off" android:textAppearance="@android:style/TextAppearance.Material.Notification" />
-        <TextView android:id="@+id/n_clip" android:layout_width="0dp" android:layout_height="34dp" android:layout_weight="1"
-            android:layout_marginEnd="6dp" android:gravity="center" android:text="Share clipboard" android:textSize="12sp" android:maxLines="1" android:ellipsize="end" android:textStyle="bold"
+        <TextView android:id="@+id/n_clip" android:layout_width="0dp" android:layout_height="36dp" android:layout_weight="1"
+            android:layout_marginEnd="6dp" android:gravity="center" android:text="Share clipboard" android:textSize="12sp" android:textStyle="bold" android:maxLines="1" android:autoSizeTextType="uniform" android:autoSizeMinTextSize="9sp" android:autoSizeMaxTextSize="13sp" android:paddingStart="4dp" android:paddingEnd="4dp"
             android:background="@drawable/notif_pill_off" android:textAppearance="@android:style/TextAppearance.Material.Notification" />
-        <TextView android:id="@+id/n_auto" android:layout_width="0dp" android:layout_height="34dp" android:layout_weight="1"
-            android:layout_marginEnd="6dp" android:gravity="center" android:text="Auto switch: On" android:textSize="12sp" android:maxLines="1" android:ellipsize="end" android:textStyle="bold"
+        <TextView android:id="@+id/n_auto" android:layout_width="0dp" android:layout_height="36dp" android:layout_weight="1"
+            android:layout_marginEnd="6dp" android:gravity="center" android:text="Auto switch: On" android:textSize="12sp" android:textStyle="bold" android:maxLines="1" android:autoSizeTextType="uniform" android:autoSizeMinTextSize="9sp" android:autoSizeMaxTextSize="13sp" android:paddingStart="4dp" android:paddingEnd="4dp"
             android:background="@drawable/notif_pill_off" android:textAppearance="@android:style/TextAppearance.Material.Notification" />
     </LinearLayout>
 </LinearLayout>

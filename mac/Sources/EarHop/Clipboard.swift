@@ -3,6 +3,7 @@ import CoreBluetooth
 import CryptoKit
 import Foundation
 import Network
+import UniformTypeIdentifiers
 
 // Clipboard sync. Text goes over Bluetooth LE and Wi-Fi at the same time (the first copy to arrive wins, the other is
 // recognised by its id and ignored); images go over Wi-Fi only. Every clip is encrypted with AES-256-GCM using a key
@@ -79,20 +80,25 @@ struct ClipItem {
     var data: Data
     /// The one device this is for, or "" for every device.
     var to: String = ""
+    var after: String = ""
 }
 
 /// Delivery receipts for sent clips: every device that applies a clip answers with an "ack". Devices that did not
 /// answer get the clip again after 5 and 15 s (quietly; the clip id stops a second copy there), and after 60 s count as
 /// not delivered. Same rule as Receipts in ClipCodec.kt. Pure, tested by the self test.
 final class Receipts {
-    struct Entry { var targets: Set<String>; var delivered: Set<String> = []; var sentAt: Date; var retries = 0 }
+    struct Entry { var targets: Set<String>; var delivered: Set<String> = []; var sentAt: Date; var retries = 0; var lifetime = Receipts.giveUp }
     private(set) var entries: [String: Entry] = [:]
     static let retryAfter: [TimeInterval] = [5, 15]
     static let giveUp: TimeInterval = 60
 
-    func track(_ id: String, targets: Set<String>, now: Date) {
+    func track(_ id: String, targets: Set<String>, now: Date, lifetime: TimeInterval = Receipts.giveUp) {
         entries = entries.filter { now.timeIntervalSince($0.value.sentAt) < 600 }
-        entries[id] = Entry(targets: targets, sentAt: now)
+        entries[id] = Entry(targets: targets, sentAt: now, lifetime: lifetime)
+    }
+
+    func expect(_ id: String, peers: Set<String>) {
+        entries[id]?.targets.formUnion(peers)
     }
 
     /// Records a receipt; true when it was new.
@@ -121,7 +127,7 @@ final class Receipts {
     func state(_ id: String, now: Date) -> (delivered: [String], waiting: [String], failed: [String]) {
         guard let e = entries[id] else { return ([], [], []) }
         let rest = e.targets.subtracting(e.delivered).sorted()
-        let over = now.timeIntervalSince(e.sentAt) >= Receipts.giveUp
+        let over = now.timeIntervalSince(e.sentAt) >= e.lifetime
         return (e.delivered.sorted(), over ? [] : rest, over ? rest : [])
     }
 
@@ -153,6 +159,7 @@ enum ClipCodec {
     static func encode(_ item: ClipItem, secret: String, nonce: Data? = nil) -> Data? {
         var header: [String: Any] = ["v": 1, "id": item.id, "dev": item.dev, "kind": item.kind, "mime": item.mime, "ts": item.ts]
         if !item.to.isEmpty { header["to"] = item.to }
+        if !item.after.isEmpty { header["after"] = item.after }
         guard let h = try? JSONSerialization.data(withJSONObject: header, options: [.sortedKeys]), h.count < 65536 else { return nil }
         var plain = Data([UInt8(h.count >> 8), UInt8(h.count & 0xFF)])
         plain.append(h)
@@ -175,13 +182,14 @@ enum ClipCodec {
               let o = try? JSONSerialization.jsonObject(with: Data(p[2 ..< 2 + hl])) as? [String: Any],
               let id = o["id"] as? String, let dev = o["dev"] as? String, let kind = o["kind"] as? String,
               let mime = o["mime"] as? String, let ts = (o["ts"] as? NSNumber)?.int64Value else { return nil }
-        return ClipItem(id: id, dev: dev, kind: kind, mime: mime, ts: ts, data: Data(p[(2 + hl)...]), to: o["to"] as? String ?? "")
+        return ClipItem(id: id, dev: dev, kind: kind, mime: mime, ts: ts, data: Data(p[(2 + hl)...]), to: o["to"] as? String ?? "", after: o["after"] as? String ?? "")
     }
 }
 
 /// Splits a frame into Bluetooth LE writes and puts them back together.
 /// Each chunk: tag (4 bytes) | index (2) | count (2) | payload. The tag tells messages apart.
 enum ClipChunks {
+    static let maxFrame = 1024 * 1024 + 1024
     static func split(_ frame: Data, payload size: Int, tag: UInt32) -> [Data] {
         let size = max(1, size)
         let count = (frame.count + size - 1) / size
@@ -195,17 +203,21 @@ enum ClipChunks {
     }
 
     final class Assembler {
-        private var parts: [String: (count: Int, got: [Int: Data], at: Date)] = [:]
+        private var parts: [String: (count: Int, got: [Int: Data], bytes: Int, at: Date)] = [:]
 
         /// Adds one chunk from a sender; returns the whole frame once every chunk has arrived.
         func add(_ chunk: Data, from sender: String, now: Date = Date()) -> Data? {
             parts = parts.filter { now.timeIntervalSince($0.value.at) < 30 }
             let b = [UInt8](chunk)
-            guard b.count >= 8 else { return nil }
+            guard b.count > 8 else { return nil }
             let tag = "\(sender)/\(b[0]).\(b[1]).\(b[2]).\(b[3])"
             let index = Int(b[4]) << 8 | Int(b[5]), count = Int(b[6]) << 8 | Int(b[7])
             guard count > 0, index < count else { return nil }
-            var entry = parts[tag] ?? (count, [:], now)
+            guard parts[tag] != nil || parts.count < 8 else { return nil }
+            var entry = parts[tag] ?? (count, [:], 0, now)
+            guard entry.count == count else { parts[tag] = nil; return nil }
+            entry.bytes += b.count - 8 - (entry.got[index]?.count ?? 0)
+            guard entry.bytes <= ClipChunks.maxFrame else { parts[tag] = nil; return nil }
             entry.got[index] = Data(b[8...])
             entry.at = now
             if entry.got.count == entry.count {
@@ -227,7 +239,7 @@ final class ClipTcp {
     private var listener: NWListener?
     /// True while the Wi-Fi clipboard port is open (status page).
     private(set) var listening = false
-    private let queue = DispatchQueue(label: "earhop.clip.tcp")
+    let queue = DispatchQueue(label: "earhop.clip.tcp")
     var onFrame: ((Data) -> Void)?
 
     func start() {
@@ -245,8 +257,9 @@ final class ClipTcp {
 
     /// File streams: the secret, where to write an accepted file (nil refuses), and what to do when it is complete.
     var secret = ""
-    var acceptFile: ((ClipItem) -> URL?)?
-    var onFile: ((ClipItem, URL?) -> Void)?
+    var acceptFile: ((ClipItem, String, Int64) -> FileDestination?)?
+    var onFileProgress: ((ClipItem, Int64) -> Void)?
+    var onFile: ((ClipItem, String, FileDestination, Bool) -> Void)?
 
     /// Whether a connecting address belongs to one of the user's devices (learned from a signed status in the last 10
     /// minutes). Anything else on the network is closed at once, so it cannot tie the listener up with junk.
@@ -276,7 +289,7 @@ final class ClipTcp {
             // A file stream (FileTransfer.swift) instead of one clip frame.
             if head == FileStream.magic, let self, let accept = self.acceptFile, let done = self.onFile {
                 headGot.isFile = true
-                self.serveFile(c, secret: self.secret, accept: accept, done: done)
+                self.serveFile(c, secret: self.secret, accept: accept, progress: self.onFileProgress ?? { _, _ in }, done: done)
                 return
             }
             let b = [UInt8](head)
@@ -328,23 +341,45 @@ final class ClipBle: NSObject, CBPeripheralManagerDelegate, CBCentralManagerDele
     var onFrame: ((Data) -> Void)?
 
     /// A send of chunks to a device, or (lookup set) reading the name of the device behind a Bluetooth LE id.
-    private struct Job { let dev: String; let id: UUID; let chunks: [Data]; let attempt: Int; var lookup: Int? = nil; var onFail: (() -> Void)? = nil
-                         var urgent = false }
+    private struct Job {
+        let dev: String
+        var id: UUID
+        let frame: Data
+        var attempt = 1
+        var lookup: Int? = nil
+        var onFail: (() -> Void)? = nil
+        var urgent = false
+        var quickRetry = false
+        var textID: String? = nil
+        var needed: () -> Bool = { true }
+    }
+    private final class Flight {
+        let job: Job
+        let peripheral: CBPeripheral
+        var chunks: [Data] = []
+        var next = 0
+        var stage = "connecting"
+        var timer: Timer?
+
+        init(_ job: Job, _ peripheral: CBPeripheral) {
+            self.job = job
+            self.peripheral = peripheral
+        }
+    }
     let health = BleHealth()
     private var lookedUp: [Int: Date] = [:]
+    private var jobs: [Job] = []
+    private var flights: [UUID: Flight] = [:]
+    private var closing: [UUID: UUID] = [:]
+    var freshId: (String) -> UUID? = { _ in nil }
 
     /// Reads the name of an unknown device id once (at most every 60 s per id) and adds it to the name book.
     func lookupName(id devId: Int, peripheral: UUID) {
         if let at = lookedUp[devId], Date().timeIntervalSince(at) < 60 { return }
         lookedUp[devId] = Date()
-        jobs.append(Job(dev: "id \(String(format: "%04x", devId))", id: peripheral, chunks: [], attempt: 2, lookup: devId))
-        nextJob()
+        jobs.append(Job(dev: "id \(String(format: "%04x", devId))", id: peripheral, frame: Data(), attempt: 2, lookup: devId))
+        nextJobs()
     }
-    /// The newest Bluetooth identifier of a device, for a retry after a failed send.
-    var freshId: (String) -> UUID? = { _ in nil }
-    private var jobs: [Job] = []
-    private var current: (job: Job, peripheral: CBPeripheral, next: Int)?
-    private var jobTimer: Timer?
 
     /// The shared secret, to check a name read from another device against its id.
     var secret = ""
@@ -399,139 +434,181 @@ final class ClipBle: NSObject, CBPeripheralManagerDelegate, CBCentralManagerDele
 
     // MARK: client
 
-    func centralManagerDidUpdateState(_ c: CBCentralManager) {}
+    func centralManagerDidUpdateState(_ c: CBCentralManager) {
+        if c.state == .poweredOn { nextJobs() }
+        else {
+            for flight in Array(flights.values) { finish(flight, ok: false, why: "Bluetooth unavailable") }
+            closing.removeAll()
+        }
+    }
 
-    /// Sends a frame to each peer (by the identifier its status advertisement came from), one after the other. A peer
-    /// that fails, or is resting after failures, is handed to `onFail`, which sends to it over Wi-Fi instead.
-    func send(_ frame: Data, to peers: [(dev: String, id: UUID)], first: Bool = false, onFail: @escaping (String) -> Void = { _ in }) {
-        guard frame.count <= ClipBle.maxFrame, central.state == .poweredOn else { peers.forEach { onFail($0.dev) }; return }
-        let tag = UInt32.random(in: 0 ... UInt32.max)
-        // 180 byte writes fit the usual negotiated MTU of 185 on both Android and macOS.
-        // What the user copied goes ahead of queued battery, volume and settings messages.
-        var at = first ? (jobs.firstIndex { !$0.urgent } ?? jobs.count) : jobs.count
-        for p in peers {
-            let dev = p.dev
-            // A safety cap: with more than 30 messages already waiting for one device, new control messages to it are
-            // dropped (copied text never is). Nothing should ever pile up like that; if it does, it must not snowball.
-            if !first, jobs.filter({ $0.dev == dev }).count > 30 {
-                Log.write("clip: Bluetooth queue to \(dev) is full, a control message was dropped (failed to keep up)"); onFail(dev); continue
+    /// A slow peer cannot hold up the connection or writes to another peer.
+    func send(_ frame: Data, to peers: [(dev: String, id: UUID)], first: Bool = false, quickRetry: Bool = false, textID: String? = nil,
+              needed: @escaping (String) -> Bool = { _ in true }, onFail: @escaping (String) -> Void = { _ in }) {
+        guard frame.count <= (textID == nil ? ClipBle.maxFrame : ClipChunks.maxFrame), central.state == .poweredOn else {
+            peers.forEach { onFail($0.dev) }
+            return
+        }
+        for peer in peers {
+            let dev = peer.dev
+            if let textID {
+                if flights.values.contains(where: { $0.job.dev == dev && $0.job.textID == textID }) { continue }
+                if jobs.contains(where: { $0.dev == dev && $0.textID == textID }) { continue }
+                jobs.removeAll { $0.dev == dev && $0.textID != nil }
+            } else if jobs.filter({ $0.dev == dev }).count > 30 {
+                Log.write("clip: Bluetooth control queue is full")
+                onFail(dev)
+                continue
             }
-            jobs.insert(Job(dev: dev, id: p.id, chunks: ClipChunks.split(frame, payload: 172, tag: tag), attempt: 1, onFail: { onFail(dev) }, urgent: first), at: at)
-            at += 1
+            let index = first ? jobs.firstIndex { !$0.urgent } ?? jobs.count : jobs.count
+            jobs.insert(Job(dev: dev, id: peer.id, frame: frame, onFail: { onFail(dev) }, urgent: first,
+                            quickRetry: quickRetry, textID: textID, needed: { needed(dev) }), at: index)
         }
-        nextJob()
+        nextJobs()
     }
 
-    private var stage = ""
-
-    private func nextJob() {
-        guard current == nil, !jobs.isEmpty else { return }
-        var job = jobs.removeFirst()
-        // A device resting after failures is skipped at once (its clips go over Wi-Fi), so it holds up nobody.
-        if job.lookup == nil, !health.usable(job.dev, now: Date()) { job.onFail?(); nextJob(); return }
-        // Android devices may take a new Bluetooth address each minute: use the newest one seen, not the one from when
-        // the clip was queued (sends to other devices may have run in between).
-        if job.attempt == 1, job.lookup == nil, let id = freshId(job.dev), id != job.id { job = Job(dev: job.dev, id: id, chunks: job.chunks, attempt: 1) }
-        guard let p = central.retrievePeripherals(withIdentifiers: [job.id]).first else {
-            Log.write("clip: Bluetooth peer not reachable right now"); job.onFail?(); nextJob(); return
-        }
-        current = (job, p, 0)
-        p.delegate = self
-        stage = "connecting"
-        central.connect(p)
-        jobTimer?.invalidate()
-        armTimer(6)
-    }
-
-    /// Connecting gets 6 s; once connected the rest gets 30 s, enough to accept the one-time pairing request.
-    private func armTimer(_ seconds: TimeInterval) {
-        jobTimer?.invalidate()
-        jobTimer = Timer.scheduledTimer(withTimeInterval: seconds, repeats: false) { [weak self] _ in
-            self?.finish(ok: false, why: "timed out while \(self?.stage ?? "")")
+    private func nextJobs() {
+        guard central.state == .poweredOn else { return }
+        while let index = jobs.firstIndex(where: { job in
+            let id = job.lookup == nil ? freshId(job.dev) ?? job.id : job.id
+            return closing[id] == nil && flights[id] == nil && !flights.values.contains { $0.job.dev == job.dev }
+        }) {
+            var job = jobs.remove(at: index)
+            guard job.needed() else { continue }
+            if job.lookup == nil, !health.usable(job.dev, now: Date(), offlineText: job.quickRetry) { job.onFail?(); continue }
+            if job.lookup == nil { job.id = freshId(job.dev) ?? job.id }
+            guard let peer = central.retrievePeripherals(withIdentifiers: [job.id]).first else { job.onFail?(); continue }
+            let flight = Flight(job, peer)
+            flights[peer.identifier] = flight
+            peer.delegate = self
+            central.connect(peer)
+            arm(flight, for: 6)
         }
     }
 
-    private func finish(ok: Bool, why: String) {
-        jobTimer?.invalidate()
-        if let c = current {
-            central.cancelPeripheralConnection(c.peripheral)
-            if c.job.lookup != nil { if !ok { Log.write("ble: could not read the name of \(c.job.dev) (\(why))") }; current = nil; nextJob(); return }
-            Log.write("clip: Bluetooth send to \(c.job.dev) \(ok ? "done" : "failed (\(why))")")
-            // Refused for lack of pairing, or the write timed out on a device that never worked over Bluetooth (the
-            // pairing request was not accepted). A timeout with a device that already worked is an ordinary failure.
-            let pairing = !ok && (why.hasPrefix("not paired") || (why.contains("while writing") && !health.knownGood(c.job.dev)))
-            // One retry, only with a newer address: some Android devices change it whenever they restart advertising.
-            let collision = why == "could not connect" || why.contains("while connecting") || why.contains("finding the clipboard service")
-            if !ok, !pairing, c.job.attempt == 1, let id = freshId(c.job.dev), id != c.job.id {
-                jobs.append(Job(dev: c.job.dev, id: id, chunks: c.job.chunks, attempt: 2, onFail: c.job.onFail, urgent: c.job.urgent))
-                Log.write("clip: retrying \(c.job.dev) with its newest Bluetooth address")
-            } else if !ok, !pairing, c.job.attempt == 1, collision {
-                // Usually both devices connecting to each other at the same moment (a receipt going back while a clip
-                // still arrives): one quiet retry 1.5 s later before it counts as a failure.
-                let retry = Job(dev: c.job.dev, id: freshId(c.job.dev) ?? c.job.id, chunks: c.job.chunks, attempt: 2, onFail: c.job.onFail, urgent: c.job.urgent)
-                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in self?.jobs.append(retry); self?.nextJob() }
-            } else {
-                if let line = health.report(c.job.dev, ok: ok, pairing: pairing, now: Date()) { Log.write(line) }
-                if !ok { c.job.onFail?() }
+    private func arm(_ flight: Flight, for seconds: TimeInterval) {
+        flight.timer?.invalidate()
+        flight.timer = Timer.scheduledTimer(withTimeInterval: seconds, repeats: false) { [weak self, weak flight] _ in
+            guard let flight else { return }
+            self?.finish(flight, ok: false, why: "timed out while \(flight.stage)")
+        }
+    }
+
+    private func finish(_ flight: Flight, ok: Bool, why: String) {
+        let id = flight.peripheral.identifier
+        guard flights[id] === flight else { return }
+        flights[id] = nil
+        flight.timer?.invalidate()
+        if central.state == .poweredOn, flight.peripheral.state != .disconnected {
+            let token = UUID()
+            closing[id] = token
+            central.cancelPeripheralConnection(flight.peripheral)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
+                guard let self, self.closing[id] == token else { return }
+                self.closing[id] = nil
+                self.nextJobs()
             }
         }
-        current = nil
-        nextJob()
+        defer { nextJobs() }
+        var job = flight.job
+        guard job.needed(), job.lookup == nil else { return }
+        let pairing = !ok && why.hasPrefix("not paired")
+        let retryableSetup = flight.stage != "writing"
+        if !ok, !pairing, job.attempt == 1, retryableSetup || freshId(job.dev).map({ $0 != id }) == true {
+            job.attempt = 2
+            job.id = freshId(job.dev) ?? id
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+                guard job.needed() else { return }
+                self?.jobs.append(job)
+                self?.nextJobs()
+            }
+        } else {
+            Log.write("clip: Bluetooth send \(ok ? "done" : "failed (\(why))")")
+            if let line = health.report(job.dev, ok: ok, pairing: pairing, now: Date()) { Log.write(line) }
+            if !ok { job.onFail?() }
+        }
     }
 
     func centralManager(_ c: CBCentralManager, didConnect p: CBPeripheral) {
-        stage = "finding the clipboard service"; armTimer(30); p.discoverServices([ClipBle.service])
+        guard let flight = flights[p.identifier] else { return }
+        flight.stage = "finding the clipboard service"
+        arm(flight, for: flight.job.quickRetry ? 8 : 30)
+        p.discoverServices([ClipBle.service])
     }
-    func centralManager(_ c: CBCentralManager, didFailToConnect p: CBPeripheral, error: Error?) { finish(ok: false, why: "could not connect") }
+
+    func centralManager(_ c: CBCentralManager, didFailToConnect p: CBPeripheral, error: Error?) {
+        if let flight = flights[p.identifier] { finish(flight, ok: false, why: "could not connect") }
+        if closing.removeValue(forKey: p.identifier) != nil { nextJobs() }
+    }
+
+    func centralManager(_ c: CBCentralManager, didDisconnectPeripheral p: CBPeripheral, error: Error?) {
+        if let flight = flights[p.identifier] { finish(flight, ok: false, why: "disconnected while \(flight.stage)") }
+        if closing.removeValue(forKey: p.identifier) != nil { nextJobs() }
+    }
 
     func peripheral(_ p: CBPeripheral, didDiscoverServices error: Error?) {
-        guard let s = p.services?.first(where: { $0.uuid == ClipBle.service }) else {
-            // Usually EarHop on that device lost its Bluetooth clipboard service (its Bluetooth restarted); it sets it up again.
-            let found = (p.services ?? []).map(\.uuid.uuidString).joined(separator: ", ")
-            finish(ok: false, why: "no clipboard service\(error.map { ", \($0.localizedDescription)" } ?? "")\(found.isEmpty ? "" : ", found \(found)")")
+        guard let flight = flights[p.identifier] else { return }
+        guard let service = p.services?.first(where: { $0.uuid == ClipBle.service }) else {
+            finish(flight, ok: false, why: "no clipboard service")
             return
         }
-        p.discoverCharacteristics([ClipBle.inbox, ClipBle.nameChar], for: s)
+        p.discoverCharacteristics([ClipBle.inbox, ClipBle.nameChar], for: service)
     }
 
     func peripheral(_ p: CBPeripheral, didDiscoverCharacteristicsFor s: CBService, error: Error?) {
-        if current?.job.lookup != nil {
-            guard let ch = s.characteristics?.first(where: { $0.uuid == ClipBle.nameChar }) else { finish(ok: false, why: "no name"); return }
-            stage = "reading the name (accept the pairing request if one appears)"
+        guard let flight = flights[p.identifier] else { return }
+        if flight.job.lookup != nil {
+            guard let ch = s.characteristics?.first(where: { $0.uuid == ClipBle.nameChar }) else {
+                finish(flight, ok: false, why: "no name")
+                return
+            }
+            arm(flight, for: 30)
             p.readValue(for: ch)
             return
         }
-        stage = "writing (accept the pairing request if one appears)"; writeNext(p)
+        // With-response writes may report the maximum long-write length. The no-response limit is one ATT packet.
+        let payload = min(172, p.maximumWriteValueLength(for: .withoutResponse) - 8)
+        flight.chunks = ClipChunks.split(flight.job.frame, payload: max(12, payload), tag: UInt32.random(in: 0 ... UInt32.max))
+        flight.stage = "writing"
+        arm(flight, for: 30)
+        writeNext(flight)
     }
 
     func peripheral(_ p: CBPeripheral, didUpdateValueFor ch: CBCharacteristic, error: Error?) {
-        guard let want = current?.job.lookup, ch.uuid == ClipBle.nameChar else { return }
-        if let error { finish(ok: false, why: error.localizedDescription); return }
+        guard let flight = flights[p.identifier], let want = flight.job.lookup, ch.uuid == ClipBle.nameChar else { return }
+        guard error == nil else { finish(flight, ok: false, why: "clipboard name could not be read"); return }
         let name = String(data: ch.value ?? Data(), encoding: .utf8) ?? ""
-        // Only a name that really belongs to this id (by the shared secret) is learned.
         if DeviceNames.valid(name), DeviceNames.id(name, secret: secret) == want {
-            if NameBook.shared.add(name) { Log.write("ble: learned the device name \(name)") }
-            finish(ok: true, why: "")
-        } else { finish(ok: false, why: "name does not match its id") }
+            if NameBook.shared.add(name) { Log.write("ble: learned a device name") }
+            finish(flight, ok: true, why: "")
+        } else { finish(flight, ok: false, why: "name does not match its id") }
     }
 
-    private func writeNext(_ p: CBPeripheral) {
-        guard let c = current, let ch = p.services?.first(where: { $0.uuid == ClipBle.service })?
-            .characteristics?.first(where: { $0.uuid == ClipBle.inbox }) else { finish(ok: false, why: "no inbox"); return }
-        if c.next >= c.job.chunks.count { finish(ok: true, why: ""); return }
-        p.writeValue(c.job.chunks[c.next], for: ch, type: .withResponse)
+    private func writeNext(_ flight: Flight) {
+        let p = flight.peripheral
+        guard flight.job.needed() else { finish(flight, ok: false, why: "superseded"); return }
+        guard let ch = p.services?.first(where: { $0.uuid == ClipBle.service })?
+            .characteristics?.first(where: { $0.uuid == ClipBle.inbox }), !flight.chunks.isEmpty else {
+            finish(flight, ok: false, why: "no inbox")
+            return
+        }
+        if flight.next == flight.chunks.count { finish(flight, ok: true, why: ""); return }
+        p.writeValue(flight.chunks[flight.next], for: ch, type: .withResponse)
     }
 
     func peripheral(_ p: CBPeripheral, didWriteValueFor ch: CBCharacteristic, error: Error?) {
+        guard let flight = flights[p.identifier], flight.stage == "writing", ch.uuid == ClipBle.inbox else { return }
         if let error {
             let e = error as NSError
             let auth = e.domain == CBATTErrorDomain && [CBATTError.insufficientAuthentication.rawValue, CBATTError.insufficientEncryption.rawValue].contains(e.code)
-            finish(ok: false, why: auth ? "not paired: accept the pairing request on both devices" : "write refused: \(e.localizedDescription)")
+            finish(flight, ok: false, why: auth ? "not paired" : "write refused")
             return
         }
-        current?.next += 1
-        writeNext(p)
+        flight.next += 1
+        arm(flight, for: 10)
+        writeNext(flight)
     }
+
 }
 
 /// Watches this Mac's clipboard, sends new items to the other devices and applies items that arrive.
@@ -555,6 +632,12 @@ final class ClipSync {
     let receipts = Receipts()
     /// Sent clips kept for a quiet retry until every device confirmed them (at most a minute).
     private var outbox: [String: (frame: Data, kind: String, at: Date)] = [:]
+    private var pendingText: TextDelivery?
+    private var textOrder = ClipboardTextOrder()
+    private var lastOutgoingText: Int64 = 0
+    private var clipboardProbe: ClipboardProbe?
+    private var lastProbeAt = Date.distantPast
+    var onProbeStatus: ((String) -> Void)?
     /// Sync is paused until then (set from the popover).
     var pausedUntil = Date.distantPast
     private var paused: Bool { pausedUntil > Date() }
@@ -576,13 +659,30 @@ final class ClipSync {
     static let maxText = 1024 * 1024
     static let maxImage = 10 * 1024 * 1024
 
-    init(cfg: Config) { self.cfg = cfg }
+    let files: FileQueue
+    private let fileInbox = FileInbox()
+    private var pastedFiles: (batch: String, change: Int, urls: [URL])?
+    private let clipboardFilesDir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+        .appendingPathComponent("EarHop/ClipboardFiles", isDirectory: true)
+    private var fileReceipts: [String: FileReceipt] = [:]
+
+    init(cfg: Config, files: FileQueue) {
+        self.cfg = cfg
+        self.files = files
+    }
 
     func start() {
         tcp.secret = cfg.secret
-        tcp.acceptFile = { [weak self] item in self?.acceptFile(item) }
-        tcp.onFile = { [weak self] item, url in DispatchQueue.main.async { self?.fileDone(item, url) } }
-        tcp.onFrame = { [weak self] f in self?.receive(f, via: "Wi-Fi") }
+        tcp.acceptFile = { [weak self] item, name, size in
+            DispatchQueue.main.sync { self?.acceptFile(item, name: name, size: size) }
+        }
+        tcp.onFileProgress = { [weak self] item, bytes in
+            DispatchQueue.main.async { self?.files.update("in:\(item.dev):\(item.id)", bytes: bytes) }
+        }
+        tcp.onFile = { [weak self] item, name, destination, ok in
+            DispatchQueue.main.async { self?.fileDone(item, name: name, destination: destination, valid: ok) }
+        }
+        tcp.onFrame = { [weak self] f in DispatchQueue.main.async { self?.receive(f, via: "Wi-Fi") } }
         ble.onFrame = { [weak self] f in self?.receive(f, via: "Bluetooth") }
         tcp.start()
     }
@@ -590,16 +690,69 @@ final class ClipSync {
     /// Called about twice a second from the main loop.
     func poll() {
         retryUnconfirmed()
+        observeLocalCopy()
+        flushText()
+        pollProbe()
+    }
+
+    private func observeLocalCopy() {
         let pb = NSPasteboard.general
-        guard pb.changeCount != lastChange else { return }
-        lastChange = pb.changeCount
-        guard cfg.clipSync, cfg.clipAuto, !paused, pb.changeCount != ownWrite else { return }
-        // Copies made in an excluded app (Settings, Clipboard, Exclude apps) stay on this Mac.
-        if let app = NSWorkspace.shared.frontmostApplication?.bundleIdentifier, cfg.clipExcludeApps.contains(app) {
-            Log.write("clip: not sent, copied in an excluded app")
+        if pb.changeCount != lastChange {
+            lastChange = pb.changeCount
+            pendingText = nil
+            if pb.changeCount != ownWrite { textOrder.localCopy(at: Proto.nowMs()) }
+            if cfg.clipSync, cfg.clipAuto, !paused, pb.changeCount != ownWrite {
+                // Copies made in an excluded app stay on this Mac.
+                if let app = NSWorkspace.shared.frontmostApplication?.bundleIdentifier, cfg.clipExcludeApps.contains(app) {
+                    Log.write("clip: not sent, copied in an excluded app")
+                } else { sendCurrent() }
+            }
+        }
+    }
+
+    func probe(quiet: Bool = false) {
+        guard cfg.clipSync, !paused else {
+            if !quiet { onProbeStatus?("Enable clipboard sync to test.") }
             return
         }
-        sendCurrent()
+        let now = Date()
+        if clipboardProbe?.visible == true || quiet && (clipboardProbe != nil || now.timeIntervalSince(lastProbeAt) < 30) { return }
+        lastProbeAt = now
+        clipboardProbe = ClipboardProbe(started: now, visible: !quiet)
+        if !quiet { onProbeStatus?("Checking clipboard connection…") }
+        pollProbe()
+    }
+
+    private func pollProbe() {
+        guard let probe = clipboardProbe else { return }
+        let now = Date()
+        if probe.complete || now.timeIntervalSince(probe.started) >= 16 {
+            if probe.visible || !probe.replies.isEmpty { onProbeStatus?(probe.result) }
+            clipboardProbe = nil
+            return
+        }
+        let seenBLE = cfg.clipTransport == "wifi" ? [] : blePeers().map(\.dev)
+        let peers = Set(seenBLE + wifiPeers().map(\.dev)).subtracting(cfg.clipExclude).subtracting([cfg.deviceName])
+        for peer in clipboardProbe?.due(peers, now: now) ?? [] {
+            sendControl(kind: "clip-ping", data: Data(probe.token.utf8), to: peer)
+        }
+    }
+
+    private func flushText() {
+        guard let text = pendingText else { return }
+        let now = Proto.nowMs()
+        guard cfg.clipSync, !paused, !text.sensitive || cfg.clipSyncSensitive, now - text.created < ClipCodec.maxAgeMs else {
+            pendingText = nil
+            let status = receipts.words(text.id, now: Date())
+            onReceipt?(text.id, status.isEmpty ? "Not delivered" : status)
+            return
+        }
+        let reachable = Set(blePeers().map(\.dev) + wifiPeers().map(\.dev))
+            .subtracting(cfg.clipExclude).subtracting([cfg.deviceName])
+        guard let peers = pendingText?.due(reachable, now: now), !peers.isEmpty else { return }
+        receipts.expect(text.id, peers: peers)
+        let links = deliver(text.frame, kind: "text", to: peers, textID: text.id)
+        if !links.isEmpty { Log.write("clip: queued text over \(links.joined(separator: " and "))") }
     }
 
     /// Sends unconfirmed clips again to the devices that have not answered (after 5 and 15 s), and refreshes the words.
@@ -621,21 +774,31 @@ final class ClipSync {
     /// Sends a frame to the given devices (nil: every device not excluded) over the clipboard's method: text and small
     /// control messages over Bluetooth LE and Wi-Fi, larger items over Wi-Fi. Returns the links used.
     @discardableResult
-    private func deliver(_ frame: Data, kind: String, to only: Set<String>?) -> [String] {
-        let skip = Set(cfg.clipExclude)
+    private func deliver(_ frame: Data, kind: String, to only: Set<String>?, textID: String? = nil) -> [String] {
+        let deviceControl = ClipRoute.isDeviceControl(kind)
+        let skip = deviceControl ? [] : Set(cfg.clipExclude)
+        let mode = deviceControl ? "both" : cfg.clipTransport
         func wanted(_ d: String) -> Bool { d != cfg.deviceName && (only.map { $0.contains(d) } ?? !skip.contains(d)) }
         let wifiAll = wifiPeers()
         let now = Date()
-        let bleAll = blePeers().filter { ble.health.usable($0.dev, now: now) }
-        let names = Set(wifiAll.map(\.dev)).union(blePeers().map(\.dev)).filter(wanted)
-        let route = ClipRoute.plan(kind: kind, size: frame.count, mode: cfg.clipTransport, wanted: names,
+        let blePeersNow = blePeers()
+        let quickRetry = ["text", "ack", "clip-stale", "clip-ping", "clip-pong"].contains(kind)
+        let bleAll = blePeersNow.filter { ble.health.usable($0.dev, now: now, offlineText: quickRetry) }
+        let names = Set(wifiAll.map(\.dev)).union(blePeersNow.map(\.dev)).filter(wanted)
+        let route = ClipRoute.plan(kind: kind, size: frame.count, mode: mode, wanted: names,
                                    ble: Set(bleAll.map(\.dev)), wifi: Set(wifiAll.map(\.dev)), maxBle: ClipBle.maxFrame)
         var links: [String] = []
         if !route.ble.isEmpty {
             // Bluetooth first; a device it cannot reach gets the same frame over Wi-Fi (the copies are recognised by id).
-            let mode = cfg.clipTransport
-            ble.send(frame, to: bleAll.filter { route.ble.contains($0.dev) }, first: kind == "text" || kind == "link") { [weak self] dev in
-                guard let self, mode != "ble" else { return }
+            ble.send(frame, to: bleAll.filter { route.ble.contains($0.dev) }, first: quickRetry || kind == "link" || kind == "airpods-release",
+                     quickRetry: quickRetry, textID: textID, needed: { [weak self] dev in
+                guard let textID else { return true }
+                guard let self, let pending = self.pendingText, pending.id == textID,
+                      self.cfg.clipSync, !self.paused, !self.cfg.clipExclude.contains(dev),
+                      !pending.sensitive || self.cfg.clipSyncSensitive else { return false }
+                return pending.needsDelivery(to: dev) && Proto.nowMs() - pending.created < ClipCodec.maxAgeMs
+            }) { [weak self] dev in
+                guard let self, mode != "ble", textID == nil || self.pendingText?.id == textID else { return }
                 DispatchQueue.main.async { for p in self.wifiPeers() where p.dev == dev { self.tcp.send(frame, to: p.host) } }
             }
             links.append("Bluetooth")
@@ -647,62 +810,174 @@ final class ClipSync {
     }
 
     /// A control message (receipt or diagnostics) to one device, or to all when `to` is nil.
-    func sendControl(kind: String, data: Data, to dev: String?) {
+    func sendControl(kind: String, data: Data, to dev: String?, wifiOnly: Bool = false) {
         let id = (0 ..< 8).map { _ in String(format: "%02x", UInt8.random(in: 0 ... 255)) }.joined()
         let item = ClipItem(id: id, dev: cfg.deviceName, kind: kind, mime: "application/octet-stream", ts: Proto.nowMs(), data: data, to: dev ?? "")
         guard let frame = ClipCodec.encode(item, secret: cfg.secret) else { return }
         remember(id)
-        deliver(frame, kind: kind, to: dev.map { [$0] })
+        if wifiOnly {
+            for peer in wifiPeers() where peer.dev == dev { tcp.send(frame, to: peer.host) }
+        } else {
+            deliver(frame, kind: kind, to: dev.map { [$0] })
+        }
     }
 
     // MARK: files and links
 
-    /// Sends files (any size, Wi-Fi only) to the given devices (nil: every device not excluded), one stream per device.
-    func sendFiles(_ urls: [URL], to only: Set<String>?) {
-        let skip = Set(cfg.clipExclude)
-        let byDev = Dictionary(grouping: wifiPeers(), by: \.dev)
-        let devs = byDev.keys.filter { d in d != cfg.deviceName && (only.map { set in set.contains(d) } ?? !skip.contains(d)) }
-        guard !devs.isEmpty else { onEvent?("Not sent: no device on Wi-Fi"); Log.write("file: not sent, no device on Wi-Fi"); return }
+    /// Queues one delivery per file and destination, with fresh addresses and headers on each attempt.
+    func sendFiles(_ urls: [URL], to only: Set<String>?, clipboard: Bool = false) {
+        let batch = clipboard ? UUID().uuidString : ""
+        let devs = only ?? Set(wifiPeers().map(\.dev)).subtracting(cfg.clipExclude)
+        let targets = devs.subtracting([cfg.deviceName])
+        guard !targets.isEmpty else { onEvent?("Not sent: no device on Wi-Fi"); return }
         for url in urls {
-            let size = ((try? FileManager.default.attributesOfItem(atPath: url.path))?[.size] as? NSNumber)?.int64Value ?? 0
+            let size = ((try? FileManager.default.attributesOfItem(atPath: url.path))?[.size] as? NSNumber)?.int64Value ?? -1
             let name = FileStream.safeName(url.lastPathComponent)
-            let id = (0 ..< 8).map { _ in String(format: "%02x", UInt8.random(in: 0 ... 255)) }.joined()
-            receipts.track(id, targets: Set(devs), now: Date())
-            onRecord?(ClipRecent(clipId: id, receipt: "Sending to " + devs.sorted().map(DeviceName.pretty).joined(separator: ", "), sent: true,
-                                 dev: devs.sorted().map(DeviceName.pretty).joined(separator: ", "), kind: "file", text: name))
-            for dev in devs {
-                guard let host = byDev[dev]?.first?.host else { continue }
-                let meta = (try? JSONSerialization.data(withJSONObject: ["name": name, "size": size])) ?? Data()
-                let item = ClipItem(id: id, dev: cfg.deviceName, kind: "file", mime: "application/octet-stream", ts: Proto.nowMs(), data: meta, to: dev)
-                guard let header = ClipCodec.encode(item, secret: cfg.secret) else { continue }
-                Log.write("file: sending \(name) (\(size / 1024) KB) to \(dev)")
-                tcp.sendFile(url, header: header, id: id, secret: cfg.secret, to: host) { ok in
-                    Log.write("file: \(name) to \(dev) \(ok ? "sent, waiting for the receipt" : "failed")")
+            for dev in targets.sorted() {
+                let row = FileDelivery(id: UUID().uuidString, name: name, peer: dev, size: size)
+                var attempt = 0
+                files.add(row) { [weak self] progress, written, done in
+                    let number = attempt
+                    attempt += 1
+                    guard let self else { done(false); return nil }
+                    return self.sendFile(url, row: row, number: number, batch: batch, progress: progress, written: written, done: done)
                 }
             }
         }
-        onEvent?("Sending \(urls.count == 1 ? urls[0].lastPathComponent : "\(urls.count) files")")
+        onEvent?("Queued \(urls.count) \(urls.count == 1 ? "file" : "files")")
     }
 
-    /// Where an incoming file goes while it arrives (Downloads, hidden part file), or nil to refuse it.
-    private func acceptFile(_ item: ClipItem) -> URL? {
-        guard cfg.clipSync, cfg.clipReceive, !paused, item.dev != cfg.deviceName, item.to.isEmpty || item.to == cfg.deviceName,
+    private func sendFile(_ url: URL, row: FileDelivery, number: Int, batch: String, progress: @escaping (Int64) -> Void,
+                          written: @escaping () -> Void, done: @escaping (Bool) -> Void) -> (() -> Void)? {
+        let hosts = wifiPeers().filter { $0.dev == row.peer }
+        guard !hosts.isEmpty, row.size >= 0,
+              let meta = try? JSONSerialization.data(withJSONObject: ["name": row.name, "size": row.size]) else { done(false); return nil }
+        let secret = cfg.secret
+        let item = ClipItem(id: row.id, dev: cfg.deviceName, kind: batch.isEmpty ? "file" : "clip-file", mime: "application/octet-stream",
+                            ts: Proto.nowMs(), data: meta, to: row.peer, after: batch)
+        guard let header = ClipCodec.encode(item, secret: secret) else { done(false); return nil }
+        let receipt = FileReceipt(peer: row.peer)
+        fileReceipts[row.id] = receipt
+        func finish(_ ok: Bool) {
+            guard fileReceipts[row.id] === receipt else { return }
+            fileReceipts[row.id] = nil
+            Log.write("file: outgoing attempt \(ok ? "confirmed" : "unconfirmed") (\(row.size) bytes)")
+            if ok {
+                self.onRecord?(ClipRecent(clipId: row.id, receipt: "Delivered to \(DeviceName.pretty(row.peer))", sent: true,
+                                          dev: DeviceName.pretty(row.peer), kind: "file", text: row.name))
+            }
+            done(ok)
+        }
+        var writing = true
+        var cancelled = false
+        let stop = tcp.sendFile(url, header: header, id: row.id, secret: secret, to: hosts[number % hosts.count].host,
+                     progress: { bytes in DispatchQueue.main.async { progress(bytes) } }) { ok in
+            DispatchQueue.main.async {
+                writing = false
+                guard ok, !cancelled else { finish(receipt.confirmed); return }
+                written()
+                if receipt.confirmed { finish(true); return }
+                receipt.onConfirmation = { finish(true) }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 15) {
+                    receipt.onConfirmation = nil
+                    finish(false)
+                }
+            }
+        }
+        return {
+            cancelled = true
+            if writing { stop() }
+            else {
+                receipt.onConfirmation = nil
+                finish(receipt.confirmed)
+            }
+        }
+    }
+
+    private func acceptFile(_ item: ClipItem, name: String, size: Int64) -> FileDestination? {
+        guard cfg.clipSync, cfg.clipReceive, !paused, DeviceNames.valid(item.dev), !item.id.isEmpty,
+              item.dev != cfg.deviceName, item.to.isEmpty || item.to == cfg.deviceName,
               ClockGuard.shared.fresh(dev: item.dev, senderMs: item.ts, nowMs: Proto.nowMs(), maxAgeMs: ClipCodec.maxAgeMs) else { return nil }
-        let dir = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first ?? Config.dir
-        return dir.appendingPathComponent(".earhop-\(item.id).part")
+        let clipboard = item.kind == "clip-file"
+        guard !clipboard || cfg.clipSyncFiles && UUID(uuidString: item.after) != nil else { return nil }
+        let key = "in:\(item.dev):\(item.id)"
+        switch fileInbox.begin(key) {
+        case .busy: return nil
+        case .completed: return .discard
+        case .new:
+            let dir: URL
+            if clipboard {
+                dir = clipboardFilesDir.appendingPathComponent(UUID().uuidString, isDirectory: true)
+                do { try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700]) }
+                catch { fileInbox.finish(key, saved: false); return nil }
+            } else {
+                dir = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first ?? Config.dir
+            }
+            let part = dir.appendingPathComponent(".earhop-\(UUID().uuidString).part")
+            files.incoming(FileDelivery(id: key, name: name, peer: item.dev, size: size, incoming: true, state: .receiving))
+            return .save(part)
+        }
     }
 
-    private func fileDone(_ item: ClipItem, _ part: URL?) {
-        let meta = (try? JSONSerialization.jsonObject(with: item.data) as? [String: Any]) ?? [:]
-        let name = FileStream.safeName(meta["name"] as? String ?? "file")
-        guard let part else { Log.write("file: \(name) from \(item.dev) broke off"); return }
+    private func fileDone(_ item: ClipItem, name: String, destination: FileDestination, valid: Bool) {
+        let key = "in:\(item.dev):\(item.id)"
+        guard case .save(let part) = destination else {
+            if valid, receiptDue(key) { sendControl(kind: "ack", data: Data(item.id.utf8), to: item.dev, wifiOnly: true) }
+            return
+        }
+        let clipboard = item.kind == "clip-file"
+        var saved = false
+        defer {
+            try? FileManager.default.removeItem(at: part)
+            if clipboard && !saved { try? FileManager.default.removeItem(at: part.deletingLastPathComponent()) }
+            fileInbox.finish(key, saved: saved)
+        }
+        guard valid else { files.update(key, state: .failed); Log.write("file: incoming stream incomplete"); return }
         let dest = FileStream.freePath(part.deletingLastPathComponent(), name)
-        do { try FileManager.default.moveItem(at: part, to: dest) } catch { Log.write("file: could not save \(name): \(error.localizedDescription)"); return }
-        Log.write("file: received \(dest.lastPathComponent) from \(item.dev)")
-        sendControl(kind: "ack", data: Data(item.id.utf8), to: item.dev)
+        do { try FileManager.default.moveItem(at: part, to: dest) }
+        catch { files.update(key, state: .failed); Log.write("file: could not stage incoming file"); return }
+        guard !clipboard || publishFileCopy(dest, batch: "\(item.dev):\(item.after)") else {
+            files.update(key, state: .failed)
+            return
+        }
+        saved = true
+        let size = (try? dest.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init)
+        files.update(key, state: .received, bytes: size)
+        Log.write(clipboard ? "file: incoming stream on clipboard" : "file: incoming stream saved")
+        if receiptDue(key) { sendControl(kind: "ack", data: Data(item.id.utf8), to: item.dev, wifiOnly: true) }
         onRecord?(ClipRecent(clipId: item.id, sent: false, dev: DeviceName.pretty(item.dev), kind: "file", text: dest.lastPathComponent))
-        onEvent?("Received \(dest.lastPathComponent)")
-        Notifier.post("\(dest.lastPathComponent) from \(DeviceName.pretty(item.dev))", "Saved in Downloads. Click to show it in Finder.", file: dest)
+        onEvent?(clipboard ? "File copied to clipboard" : "Received \(dest.lastPathComponent)")
+        if cfg.fileNotify, !clipboard {
+            Notifier.post("\(dest.lastPathComponent) from \(DeviceName.pretty(item.dev))", "Saved in Downloads. Click to show it in Finder.", file: dest)
+        }
+    }
+
+    private func publishFileCopy(_ url: URL, batch: String) -> Bool {
+        guard cfg.clipSync, cfg.clipReceive, cfg.clipSyncFiles, !paused else { return false }
+        let pb = NSPasteboard.general
+        let previous = pastedFiles.flatMap { $0.batch == batch ? $0 : nil }
+        guard previous == nil || previous?.change == pb.changeCount else { return false }
+        let urls = (previous?.urls ?? []) + [url]
+        let entries = urls.map { url in
+            let item = NSPasteboardItem()
+            item.setString(url.absoluteString, forType: .fileURL)
+            return item
+        }
+        pb.clearContents()
+        guard pb.writeObjects(entries) else { return false }
+        ownWrite = pb.changeCount
+        lastChange = pb.changeCount
+        pendingText = nil
+        textOrder.localCopy(at: Proto.nowMs())
+        pastedFiles = (batch, pb.changeCount, urls)
+        let activeDirs = Set(urls.map { $0.deletingLastPathComponent() })
+        let cutoff = Date().addingTimeInterval(-86_400)
+        for dir in (try? FileManager.default.contentsOfDirectory(at: clipboardFilesDir, includingPropertiesForKeys: [.contentModificationDateKey])) ?? [] {
+            if !activeDirs.contains(dir), (try? dir.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate).map({ $0 < cutoff }) == true {
+                try? FileManager.default.removeItem(at: dir)
+            }
+        }
+        return true
     }
 
     /// Opens a link on another device ("continue on"): http and https only.
@@ -745,34 +1020,63 @@ final class ClipSync {
     private func sendCurrent(manual: Bool = false) {
         let pb = NSPasteboard.general
         let types = Set(pb.types ?? [])
-        // Password managers mark secrets as concealed or transient: never send those.
-        if types.contains(NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType"))
-            || types.contains(NSPasteboard.PasteboardType("org.nspasteboard.TransientType")) {
+        let sensitive = types.contains(NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType"))
+            || types.contains(NSPasteboard.PasteboardType("org.nspasteboard.TransientType"))
+        if sensitive && !cfg.clipSyncSensitive {
             Log.write("clip: skipped a concealed (password) item")
             return
         }
-        if let s = pb.string(forType: .string), !s.isEmpty {
-            if !manual, cfg.clipSkipPasswords, PasswordLike.looks(s) {
+        let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? []
+        if !urls.isEmpty {
+            if manual || cfg.clipSyncFiles {
+                let files = urls.filter { (try? $0.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true }
+                if files.isEmpty { onEvent?("No supported files to send") }
+                else {
+                    let peers = Set(blePeers().map(\.dev) + wifiPeers().map(\.dev)).subtracting(cfg.clipExclude)
+                    sendFiles(files, to: peers, clipboard: true)
+                }
+            }
+            return
+        }
+        if cfg.clipImages, types.contains(where: { UTType($0.rawValue)?.conforms(to: .image) == true }),
+           let img = NSImage(pasteboard: pb), let tiff = img.tiffRepresentation,
+           let png = NSBitmapImageRep(data: tiff)?.representation(using: .png, properties: [:]) {
+            guard png.count <= ClipSync.maxImage else { Log.write("clip: image too large to send (\(png.count / 1024) KB)"); return }
+            send(kind: "image", mime: "image/png", data: png, sensitive: sensitive)
+        } else if let s = pb.string(forType: .string), !s.isEmpty {
+            if !manual, !cfg.clipSyncSensitive, cfg.clipSkipPasswords, PasswordLike.looks(s) {
                 Log.write("clip: skipped text that looks like a password (Skip password-like text is on)")
                 return
             }
             let d = Data(s.utf8)
             guard d.count <= ClipSync.maxText else { Log.write("clip: text too large to send (\(d.count) bytes)"); return }
-            send(kind: "text", mime: "text/plain", data: d)
-        } else if cfg.clipImages, let img = NSImage(pasteboard: pb), let tiff = img.tiffRepresentation,
-                  let png = NSBitmapImageRep(data: tiff)?.representation(using: .png, properties: [:]) {
-            guard png.count <= ClipSync.maxImage else { Log.write("clip: image too large to send (\(png.count / 1024) KB)"); return }
-            send(kind: "image", mime: "image/png", data: png)
+            send(kind: "text", mime: "text/plain", data: d, sensitive: sensitive)
         } else if manual { onEvent?("Nothing to send") }
     }
 
-    private func send(kind: String, mime: String, data: Data) {
+    private func send(kind: String, mime: String, data: Data, sensitive: Bool = false) {
         let id = (0 ..< 8).map { _ in String(format: "%02x", UInt8.random(in: 0 ... 255)) }.joined()
-        let item = ClipItem(id: id, dev: cfg.deviceName, kind: kind, mime: mime, ts: Proto.nowMs(), data: data)
+        let now = Proto.nowMs()
+        let stamp = kind == "text" ? max(now, lastOutgoingText + 1) : now
+        let item = ClipItem(id: id, dev: cfg.deviceName, kind: kind, mime: mime, ts: stamp, data: data,
+                            after: kind == "text" ? textOrder.lastAppliedID : "")
         guard let frame = ClipCodec.encode(item, secret: cfg.secret) else { return }
         remember(id)
         let skip = Set(cfg.clipExclude)
         let targets = Set(blePeers().map(\.dev) + wifiPeers().map(\.dev)).subtracting(skip).subtracting([cfg.deviceName])
+        if kind == "text" {
+            lastOutgoingText = stamp
+            textOrder.localCopy(at: stamp, id: id)
+            pendingText = TextDelivery(id: id, frame: frame, created: now, sensitive: sensitive)
+            receipts.track(id, targets: targets, now: Date(), lifetime: Double(ClipCodec.maxAgeMs) / 1000)
+            onRecord?(ClipRecent(clipId: id, receipt: "Waiting for confirmation", sent: true,
+                                 dev: targets.sorted().map(DeviceName.pretty).joined(separator: ", "), kind: kind,
+                                 text: sensitive ? nil : String(data: data, encoding: .utf8)))
+            onEvent?("Text queued")
+            flushText()
+            return
+        }
+        pendingText = nil
         let links = deliver(frame, kind: kind, to: nil)
         let what = kind == "text" ? "text (\(data.count) bytes)" : "image (\(data.count / 1024) KB)"
         if links.isEmpty {
@@ -782,7 +1086,7 @@ final class ClipSync {
             Log.write("clip: sent \(what) over \(links.joined(separator: " and "))")
             onEvent?("Sent \(kind == "text" ? "text" : "an image")")
             receipts.track(id, targets: targets, now: Date())
-            outbox[id] = (frame, kind, Date())
+            if !sensitive { outbox[id] = (frame, kind, Date()) }
             let names = targets.sorted().map(DeviceName.pretty).joined(separator: ", ")
             onRecord?(ClipRecent(clipId: id, receipt: targets.isEmpty ? "" : "Sending to \(names)", sent: true,
                                  dev: names.isEmpty ? "your devices" : names, kind: kind,
@@ -818,6 +1122,21 @@ final class ClipSync {
         guard item.dev != cfg.deviceName,
               ClockGuard.shared.fresh(dev: item.dev, senderMs: item.ts, nowMs: Proto.nowMs(), maxAgeMs: ClipCodec.maxAgeMs) else { return }
         guard item.to.isEmpty || item.to == cfg.deviceName else { return }
+        if item.kind == "text" {
+            guard let text = String(data: item.data, encoding: .utf8), !text.isEmpty else { return }
+            observeLocalCopy()
+            let now = Proto.nowMs()
+            let mapped = item.ts - (ClockGuard.shared.offset(item.dev) ?? 0)
+            switch textOrder.decision(peer: item.dev, id: item.id, stamp: item.ts, mapped: mapped, after: item.after, now: now) {
+            case .apply:
+                if apply(item, via: via) { textOrder.didApply(peer: item.dev, id: item.id, stamp: item.ts, mapped: mapped, now: now) }
+            case .alreadyApplied:
+                if receiptDue(item.id) { sendControl(kind: "ack", data: Data(item.id.utf8), to: item.dev) }
+            case .stale:
+                if receiptDue(item.id) { sendControl(kind: "clip-stale", data: Data(item.id.utf8), to: item.dev) }
+            }
+            return
+        }
         // Checked and recorded in one step: the copies over Bluetooth LE and Wi-Fi can arrive at the same moment.
         lock.lock()
         let dup = seen.contains(item.id)
@@ -834,7 +1153,21 @@ final class ClipSync {
             switch item.kind {
             case "ack":
                 let id = String(data: item.data, encoding: .utf8) ?? ""
+                self.fileReceipts[id]?.confirm(from: item.dev)
+                if self.pendingText?.id == id { self.pendingText?.ack(item.dev) }
                 if self.receipts.ack(id, from: item.dev) { self.onReceipt?(id, self.receipts.words(id, now: Date())) }
+            case "clip-stale":
+                let id = String(data: item.data, encoding: .utf8) ?? ""
+                if self.pendingText?.id == id, self.pendingText?.decline(item.dev) == true {
+                    self.onReceipt?(id, "Newer clipboard on \(DeviceName.pretty(item.dev))")
+                }
+            case "clip-ping":
+                guard item.to == self.cfg.deviceName, ["Bluetooth", "Wi-Fi"].contains(via),
+                      let token = String(data: item.data, encoding: .ascii), ClipboardProbe.validToken(token) else { return }
+                self.sendControl(kind: "clip-pong", data: Data("\(token)|\(via)".utf8), to: item.dev)
+            case "clip-pong":
+                guard item.to == self.cfg.deviceName, let payload = String(data: item.data, encoding: .ascii) else { return }
+                if self.clipboardProbe?.receive(payload, from: item.dev, via: via) == true { self.pollProbe() }
             case "diag-req":
                 Log.write("diag: \(item.dev) asked for diagnostics")
                 self.sendControl(kind: "diag", data: Data(self.diagnostics().utf8), to: item.dev)
@@ -842,7 +1175,7 @@ final class ClipSync {
                 self.onDiagnostics?(item.dev, String(data: item.data, encoding: .utf8) ?? "")
             case "link":
                 self.openLink(item)
-            case "text", "image":
+            case "image":
                 self.apply(item, via: via)
             default:
                 self.onControl?(item)
@@ -850,19 +1183,20 @@ final class ClipSync {
         }
     }
 
-    private func apply(_ item: ClipItem, via: String) {
+    @discardableResult private func apply(_ item: ClipItem, via: String) -> Bool {
         let pb = NSPasteboard.general
         if item.kind == "text", let s = String(data: item.data, encoding: .utf8) {
             pb.clearContents()
             pb.setString(s, forType: .string)
         } else if item.kind == "image", cfg.clipImages, let img = NSImage(data: item.data) {
             pb.clearContents()
-            pb.writeObjects([img])
-        } else { return }
+            guard pb.writeObjects([img]) else { return false }
+        } else { return false }
+        pendingText = nil
         ownWrite = pb.changeCount
         lastChange = pb.changeCount
         Log.write("clip: received \(item.kind) from \(item.dev) over \(via)")
-        sendControl(kind: "ack", data: Data(item.id.utf8), to: item.dev)
+        if receiptDue(item.id) { sendControl(kind: "ack", data: Data(item.id.utf8), to: item.dev) }
         onRecord?(ClipRecent(sent: false, dev: DeviceName.pretty(item.dev), kind: item.kind,
                              text: item.kind == "text" ? String(data: item.data, encoding: .utf8) : nil, image: item.kind == "image" ? item.data : nil))
         onEvent?("Received \(item.kind == "text" ? "text" : "an image") from \(item.dev)")
@@ -870,5 +1204,6 @@ final class ClipSync {
             let preview = item.kind == "text" ? String((String(data: item.data, encoding: .utf8) ?? "").prefix(80)) : "An image"
             Notifier.post("Clipboard from \(DeviceName.pretty(item.dev))", preview)
         }
+        return true
     }
 }

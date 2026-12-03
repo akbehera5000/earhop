@@ -9,8 +9,15 @@ enum BudsProtocol {
     static let idEqualizer = 134, idLockTouchpad = 144, idFindStart = 160, idFindStop = 161, idMute = 162, idMuteUpdated = 163, idSeamless = 175
     static let noiseModes = ["off", "anc", "ambient"]
     static let eqPresets = ["off", "bass", "soft", "dynamic", "clear", "treble"]
+    // Manager Info requests a new extended report on Buds that don't push a single-bud change.
+    static let requestStatus = encode(136, [1, 1, 34])
 
-    struct Msg { let id: Int; let payload: [UInt8] }
+    struct Msg {
+        let id: Int
+        let payload: [UInt8]
+        var verified = false
+        var reportsPlacement: Bool { (id == idStatus && payload.count > 6) || (id == idExtended && payload.count > 12) }
+    }
 
     struct State: Equatable {
         var revision = -1
@@ -75,14 +82,15 @@ enum BudsProtocol {
             if buf[total - 1] != 0xDD { buf.removeFirst(); continue }
             let id = Int(buf[3])
             let payload = Array(buf[4 ..< (4 + size - 3)])
+            let verified = crcOk(id, payload, buf[total - 3], buf[total - 2])
             if let crc {
-                if crcOk(id, payload, buf[total - 3], buf[total - 2]) { crc.good += 1 }
+                if verified { crc.good += 1 }
                 else {
                     crc.bad += 1
                     if crc.enforcing { buf.removeFirst(); continue }
                 }
             }
-            out.append(Msg(id: id, payload: payload))
+            out.append(Msg(id: id, payload: payload, verified: verified))
             buf.removeFirst(total)
         }
         return out
@@ -92,7 +100,6 @@ enum BudsProtocol {
     static func eqCommand(_ preset: String) -> [UInt8] { encode(idEqualizer, [UInt8(max(0, eqPresets.firstIndex(of: preset) ?? 0))]) }
     /// Quick connect is inverted on the wire: 0 means on.
     static func seamlessCommand(_ on: Bool) -> [UInt8] { encode(idSeamless, [on ? 0 : 1]) }
-    static func muteCommand(_ l: Bool, _ r: Bool) -> [UInt8] { encode(idMute, [l ? 1 : 0, r ? 1 : 0]) }
     static func touchCommand(_ on: Bool, _ s: State) -> [UInt8] {
         var g = [s.tap, s.double, s.triple, s.hold]
         if on, !g.contains(true) { g = [true, true, true, true] }
@@ -114,7 +121,7 @@ enum BudsProtocol {
             s.revision = p[0]
             s.battL = battery(p[2]); s.battR = battery(p[3])
             s.placeL = place(p[6] >> 4); s.placeR = place(p[6] & 15)
-            s.battCase = battery(p[7])
+            if battery(p[7]) >= 0 { s.battCase = battery(p[7]) } // a closed case reports 0: keep the last level
             s.eq = p[9] < eqPresets.count ? eqPresets[p[9]] : (p[9] == 6 ? "custom" : "unknown")
             let t = p[10]
             s.touchOn = t & 0x80 != 0
@@ -126,7 +133,7 @@ enum BudsProtocol {
         case idStatus where p.count > 6:
             s.battL = battery(p[1]); s.battR = battery(p[2])
             s.placeL = place(p[5] >> 4); s.placeR = place(p[5] & 15)
-            s.battCase = battery(p[6])
+            if battery(p[6]) >= 0 { s.battCase = battery(p[6]) }
             if p.count > 7 {
                 let c = p[7]
                 s.chargeL = c & 0x10 != 0; s.chargeR = c & 0x04 != 0; s.chargeCase = c & 0x01 != 0
@@ -155,14 +162,11 @@ enum BudsProtocol {
         return s != before
     }
 
-    // Find my earbuds safety, same rules as the project: never ring a bud that may be in an ear.
-    private static let outOfEar: Set<String> = ["idle", "case", "disconnected"]
-    static func mustMute(_ s: State) -> (l: Bool, r: Bool) { (!outOfEar.contains(s.placeL), !outOfEar.contains(s.placeR)) }
+    private static let outOfEar: Set<String> = ["idle", "case"]
     static func findRefusal(_ s: State) -> String? {
-        let m = mustMute(s)
-        if m.l && m.r { return s.placeL == "wearing" && s.placeR == "wearing" ? "Both Buds are in your ears" : "Buds position unknown, take them out first" }
-        let canL = !m.l && s.placeL != "disconnected", canR = !m.r && s.placeR != "disconnected"
-        if !canL && !canR { return "Neither bud can ring" }
+        if s.wearing != 0 { return "Take both Buds out of your ears" }
+        if !outOfEar.contains(s.placeL) || !outOfEar.contains(s.placeR) { return "Couldn’t confirm both Buds are out of your ears" }
+        if s.placeL != "idle" && s.placeR != "idle" { return "Take at least one bud out of the case" }
         return nil
     }
 }
@@ -177,10 +181,9 @@ final class BudsWear: NSObject, IOBluetoothRFCOMMChannelDelegate {
     var onState: ((BudsProtocol.State) -> Void)?
     private(set) var findActive = false
     private(set) var findMessage = ""
-    private var findDeadline = Date.distantPast
-    private var findConfirmBy: Date?
-    private var findWant = (l: false, r: false)
+    private var findPlacementVerified = false
     private var findTimer: Timer?
+    private var findStopPending = false
     private var seenAt = Date.distantPast
     private var channel: IOBluetoothRFCOMMChannel?
     private var buffer: [UInt8] = []
@@ -190,21 +193,30 @@ final class BudsWear: NSObject, IOBluetoothRFCOMMChannelDelegate {
     private var failures = 0
     private var nextTryAt = Date.distantPast
     private var holdUntil = Date.distantPast
+    private var reportOnChannel = false
+    private var nextWearPoll = Date.distantPast
+    private let wearPollInterval: TimeInterval = 0.65
     private let uuidBytes: [UInt8] = [0x2E, 0x73, 0xA4, 0xAD, 0x33, 0x2D, 0x41, 0xFC, 0x90, 0xE2, 0x16, 0xBE, 0xF0, 0x65, 0x23, 0xF2]
 
 
     /// The wear state with its source: live from the channel (high), the last report for 20 s after the channel
     /// closes (low, never pauses or resumes), or assumed in the ears when nothing is known (low).
     var reading: EarReading {
-        if channel != nil, let e = ear, Date().timeIntervalSince(seenAt) < 120 { return EarReading(ear: e, source: "buds-rfcomm", confidence: .high) }
+        if channel?.isOpen() == true, reportOnChannel, let e = ear {
+            return EarReading(ear: e, source: "buds-rfcomm", confidence: .high)
+        }
         if let e = ear, Date().timeIntervalSince(seenAt) < 20 { return EarReading(ear: e, source: "last-known", confidence: .low) }
         return EarReading(ear: .both, source: "assumed", confidence: .low)
     }
 
     /// Call about once a second on the main thread.
-    func update(address: String, owner: Bool, wanted: Bool) {
+    func update(address: String, owner: Bool, wanted: Bool, pollForWear: Bool = false) {
         self.address = address
         guard wanted, owner else { if channel != nil || status != "off" { close(); status = "off" }; return }
+        if pollForWear, channel?.isOpen() == true, Date() >= nextWearPoll {
+            nextWearPoll = Date().addingTimeInterval(wearPollInterval)
+            send(BudsProtocol.requestStatus)
+        }
         guard channel == nil, !connecting, Date() >= nextTryAt, Date() >= holdUntil, !address.isEmpty else { return }
         connect()
     }
@@ -246,57 +258,48 @@ final class BudsWear: NSObject, IOBluetoothRFCOMMChannelDelegate {
         var b = bytes
         return ch.writeSync(&b, length: UInt16(b.count)) == kIOReturnSuccess
     }
-    /// The user picked a noise mode or equalizer here: remembered as this device's own (kind "noise" or "eq").
-    var onUserChoice: ((String, String) -> Void)?
-    /// When the channel opens: this device's own noise mode and equalizer to apply, if any.
-    var ownSettings: () -> (noise: String?, eq: String?) = { (nil, nil) }
+    var onEqualizerChoice: ((String) -> Void)?
+    var ownEqualizer: () -> String? = { nil }
 
-    func setNoise(_ m: String) { if send(BudsProtocol.noiseCommand(m)) { onUserChoice?("noise", m) } }
-    func setEq(_ p: String) { if send(BudsProtocol.eqCommand(p)) { onUserChoice?("eq", p) } }
+    func setNoise(_ m: String) { send(BudsProtocol.noiseCommand(m)) }
+    func setEq(_ p: String) { if send(BudsProtocol.eqCommand(p)) { onEqualizerChoice?(p) } }
     func setSeamless(_ on: Bool) { send(BudsProtocol.seamlessCommand(on)) }
     func setTouch(_ on: Bool) { send(BudsProtocol.touchCommand(on, state)) }
 
-    /// Rings the Buds. Refuses unless it is safe, and stops itself when the safety mute is not confirmed.
     func findStart() {
         guard !findActive else { return }
-        guard channel != nil else { findMessage = "Buds are not connected to this Mac"; onState?(state); return }
+        guard channel?.isOpen() == true else { findMessage = "Buds are not connected to this Mac"; onState?(state); return }
+        guard findPlacementVerified else { findMessage = "Waiting for the Buds to report their position"; onState?(state); return }
         if let why = BudsProtocol.findRefusal(state) { findMessage = why; onState?(state); return }
-        let m = BudsProtocol.mustMute(state)
-        findWant = m
+        guard send(BudsProtocol.encode(BudsProtocol.idFindStart)) else { findMessage = "Couldn’t ring the Buds"; onState?(state); return }
         findActive = true
         findMessage = "Ringing"
-        findDeadline = Date().addingTimeInterval(60)
-        send(BudsProtocol.encode(BudsProtocol.idFindStart))
-        if m.l || m.r { send(BudsProtocol.muteCommand(m.l, m.r)); findConfirmBy = Date().addingTimeInterval(2) } else { findConfirmBy = nil }
-        findTimer?.invalidate()
-        findTimer = Timer.scheduledTimer(withTimeInterval: 0.15, repeats: true) { [weak self] _ in self?.findTick() }
+        findTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: false) { [weak self] _ in self?.findStop() }
         onState?(state)
     }
 
-    func findStop(_ why: String = "Search stopped") {
+    func findStop() {
+        guard findActive, !findStopPending else { return }
+        guard send(BudsProtocol.encode(BudsProtocol.idFindStop)) else {
+            finishFind("Couldn’t send Stop to the Buds")
+            return
+        }
+        findStopPending = true
+        findMessage = "Stopping search…"
+        findTimer?.invalidate()
+        findTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: false) { [weak self] _ in
+            self?.finishFind("Stop sent. The Buds didn’t confirm.")
+        }
+        onState?(state)
+    }
+
+    private func finishFind(_ message: String) {
         guard findActive else { return }
         findActive = false
-        findMessage = why
+        findStopPending = false
+        findMessage = message
         findTimer?.invalidate(); findTimer = nil
-        send(BudsProtocol.encode(BudsProtocol.idFindStop))
         onState?(state)
-    }
-
-    private func findTick() {
-        guard findActive else { findTimer?.invalidate(); return }
-        if channel == nil { findActive = false; findMessage = "Search ended"; findTimer?.invalidate(); onState?(state); return }
-        if Date() > findDeadline { findStop("Search timed out"); return }
-        if BudsProtocol.findRefusal(state) != nil { findStop("A bud went into an ear, search stopped"); return }
-        if let by = findConfirmBy {
-            let ok = (!findWant.l || state.muteL) && (!findWant.r || state.muteR)
-            if ok { findConfirmBy = nil } else if Date() > by { findStop("The Buds did not confirm the safety mute, search stopped"); return }
-        }
-        let m = BudsProtocol.mustMute(state)
-        if (m.l && !findWant.l) || (m.r && !findWant.r) {
-            findWant = (findWant.l || m.l, findWant.r || m.r)
-            send(BudsProtocol.muteCommand(findWant.l, findWant.r))
-            findConfirmBy = Date().addingTimeInterval(1)
-        }
     }
 
     /// Closes the status channel before EarHop disconnects the Buds, and keeps it closed for a few seconds.
@@ -307,29 +310,35 @@ final class BudsWear: NSObject, IOBluetoothRFCOMMChannelDelegate {
     }
 
     private func close() {
-        if findActive { findActive = false; findMessage = "Search ended"; findTimer?.invalidate() }
-        channel?.close()
+        if findActive {
+            if !findStopPending { send(BudsProtocol.encode(BudsProtocol.idFindStop)) }
+            finishFind("Connection closed before the Buds confirmed Stop")
+        }
+        let old = channel
         channel = nil
+        if reportOnChannel { seenAt = Date() }
+        reportOnChannel = false
+        findPlacementVerified = false
         buffer.removeAll()
         connecting = false
+        old?.close()
     }
 
     func rfcommChannelOpenComplete(_ rfcommChannel: IOBluetoothRFCOMMChannel!, status error: IOReturn) {
+        guard let rfcommChannel, channel === rfcommChannel else { return }
         connecting = false
         if error == kIOReturnSuccess {
             failures = 0
             crc = BudsProtocol.CrcStats()
+            state.revision = -1
             status = "connected"
+            send(BudsProtocol.requestStatus)
+            nextWearPoll = Date().addingTimeInterval(wearPollInterval)
             Log.write("buds: wear channel open")
-            // Separate settings per device: this Mac's own noise control and equalizer, once it has held the Buds 5 s.
-            // A stray connection of a second or two (the Buds reconnecting by themselves during a handoff) must not
-            // change them for the device that is taking them.
-            let own = ownSettings()
-            let opened = rfcommChannel
-            DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
-                guard let self, let opened, self.channel === opened else { return }
-                if let n = own.noise { self.send(BudsProtocol.noiseCommand(n)); Log.write("buds: applied this Mac's noise control \(n)") }
-                if let e = own.eq { self.send(BudsProtocol.eqCommand(e)); Log.write("buds: applied this Mac's equalizer \(e)") }
+            // Restore the equalizer only after a stable connection. The Buds retain their current noise mode.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self, weak rfcommChannel] in
+                guard let self, let rfcommChannel, self.channel === rfcommChannel else { return }
+                if let e = self.ownEqualizer(), self.send(BudsProtocol.eqCommand(e)) { Log.write("buds: applied this Mac's equalizer \(e)") }
             }
         } else {
             channel = nil
@@ -338,6 +347,7 @@ final class BudsWear: NSObject, IOBluetoothRFCOMMChannelDelegate {
     }
 
     func rfcommChannelData(_ rfcommChannel: IOBluetoothRFCOMMChannel!, data dataPointer: UnsafeMutableRawPointer!, length dataLength: Int) {
+        guard let rfcommChannel, channel === rfcommChannel else { return }
         buffer.append(contentsOf: UnsafeBufferPointer(start: dataPointer.assumingMemoryBound(to: UInt8.self), count: dataLength))
         let hadGood = crc.good, hadBad = crc.bad
         let msgs = BudsProtocol.extract(&buffer, crc: crc)
@@ -354,22 +364,27 @@ final class BudsWear: NSObject, IOBluetoothRFCOMMChannelDelegate {
             }
             if state.findEnded {
                 state.findEnded = false
-                if findActive { findActive = false; findMessage = "The Buds stopped the search"; findTimer?.invalidate() }
+                if m.verified { finishFind("The Buds stopped the search") }
             }
-            if m.id == BudsProtocol.idStatus || m.id == BudsProtocol.idExtended {
+            if m.reportsPlacement {
                 let e = state.ear
                 if e != wasEar { Log.write("buds: wear \(wasEar.map { "\($0)" } ?? "?") -> \(e) (L=\(state.placeL) R=\(state.placeR))") }
                 ear = e
                 seenAt = Date()
+                reportOnChannel = true
+                findPlacementVerified = m.verified
+                if findActive {
+                    if !findPlacementVerified || BudsProtocol.findRefusal(state) != nil { findStop() }
+                }
             }
-            if changed || findActive { onState?(state) }
+            if changed { onState?(state) }
         }
     }
 
     func rfcommChannelClosed(_ rfcommChannel: IOBluetoothRFCOMMChannel!) {
+        guard let rfcommChannel, channel === rfcommChannel else { return }
         Log.write("buds: wear channel closed")
-        channel = nil
-        buffer.removeAll()
+        close()
         status = "closed"
         nextTryAt = Date().addingTimeInterval(3)
     }

@@ -12,6 +12,22 @@ static string Hex(byte[] b) => Convert.ToHexString(b).ToLowerInvariant();
 static byte[] Bytes(string hex) => Convert.FromHexString(hex);
 
 var s = new Status("mac", 1700000000000, 7, true, Ear.Both, false);
+var casePeer = new[] { "mac" };
+var sharedBuds = new EarbudSelection("buds", 1000);
+var sharedAuto = new EarbudSelection("auto", 2000);
+Check("shared earbuds converge on the newest valid explicit choice",
+    EarbudSelection.Decode(sharedBuds.Encode(), 2000) == sharedBuds && EarbudSelection.Decode("other,2000", 2000) is null &&
+    EarbudSelection.Decode("buds,90000", 2000) is null && sharedAuto.NewerThan(sharedBuds) && !sharedBuds.NewerThan(sharedAuto) &&
+    !sharedAuto.NewerThan(sharedAuto) && sharedBuds.NewerThan(new EarbudSelection("airpods", 1000)));
+var selectionRoute = ClipRoute.Plan(EarbudSelection.Kind, 180, "both", casePeer, casePeer, casePeer);
+Check("earbud selection uses both available links", selectionRoute.Ble.SetEquals(casePeer) && selectionRoute.Wifi.SetEquals(casePeer));
+var caseRoute = ClipRoute.Plan("airpods-case", 180, "both", casePeer, casePeer, casePeer);
+Check("case battery delivery uses both available links", caseRoute.Ble.SetEquals(casePeer) && caseRoute.Wifi.SetEquals(casePeer));
+var caseReading = new CaseBattery(84, 1000, true);
+Check("case battery survives handoff without accepting blank or older levels",
+    caseReading.Encode() == "84,1000,1" && CaseBattery.Decode(caseReading.Encode(), 2000) == caseReading &&
+    CaseBattery.Decode("-1,2000,1", 2000) is null && !new CaseBattery(90, 900, true).NewerThan(caseReading) &&
+    !new CaseBattery(80, 2000, false).NewerThan(caseReading) && new CaseBattery(0, 2000, true).NewerThan(caseReading));
 Check("canonical v1", Proto.Canonical(s, 1) == "1|mac|1700000000000|7|1|both|0");
 Check("hmac vector v1", Proto.Sign("test-secret", Proto.Canonical(s, 1)) == "389cb0b6b95b236ec9f8ee2a76263d87cf0f876d590b14c976960cbe424b4c00");
 Check("hmac vector v2", Proto.Sign("test-secret", "2|mac|1700000000000|7|1|both|0|1") == "8c0b895c231d9329540318f0d015d6cc3d2e1007950972ce05ef20bf82ba2b8f");
@@ -57,6 +73,9 @@ Check("order bluetooth widened", PeerOrder.Accept(0x10003, 5, true) == (true, 0x
 Check("order older bluetooth not taken", !PeerOrder.Accept(0x10003, 2, true).Take);
 Check("order bluetooth across wrap", PeerOrder.Accept(0x1FFFF, 1, true) == (true, 0x20001));
 Check("order restarted device taken", PeerOrder.Accept(5000, 3, false) == (true, 3));
+Check("quick restart uses sender clock", PeerOrder.Accept(120, 3, true, 61_000, 60_000) == (true, 3)
+    && !PeerOrder.Accept(3, 121, true, 60_000, 61_000).Take
+    && PeerOrder.Accept(3, 4, true, 61_000, 61_950).Take);
 Check("order first copy taken", PeerOrder.Accept(null, 42, true) == (true, 42));
 Check("replay is not a restart", !PeerOrder.Accept(1000, 5, false, 50_000, 60_000).Take && PeerOrder.Accept(1000, 5, false, 70_000, 60_000).Take);
 Check("names", DeviceNames.Valid("pc") && DeviceNames.Valid("work-pc") && !DeviceNames.Valid("-pc") && !DeviceNames.Valid("PC") && !DeviceNames.Valid(""));
@@ -93,6 +112,8 @@ var times = new Dictionary<string, DateTime> { ["a"] = t0.AddSeconds(-700), ["b"
 Check("addresses: fresh ones first", AddressBook.Current(new List<string> { "a", "b" }, times, t0).SequenceEqual(new[] { "b" }));
 Check("addresses: newest when none is fresh", AddressBook.Current(new List<string> { "a" }, times, t0).SequenceEqual(new[] { "a" }));
 
+Check("Windows reserved download names are escaped", FileCrypt.SafeName("folder/CON.txt") == "_CON.txt" &&
+    FileCrypt.SafeName("LPT².mp4") == "_LPT².mp4");
 // Wi-Fi over this computer's loopback, on spare ports (never the real 47474 and 47475): status packets between two
 // links, a clip frame, a refused address, and a 2.5 MB file stream.
 {
@@ -130,6 +151,29 @@ Check("addresses: newest when none is fresh", AddressBook.Current(new List<strin
     fileGot = new TaskCompletionSource<(ClipItem, string?)>();
     client.SendFile(src, badHeader, "f2", System.Net.IPAddress.Loopback).Wait();
     Check("file with a wrong secret refused", !fileGot.Task.Wait(1500) && !File.Exists(Path.Combine(dir, ".earhop-f2.part")));
+    var batch = Guid.NewGuid().ToString("D");
+    var copied = ClipCodec.Encode(new ClipItem("f3", "wa", "clip-file", "application/octet-stream",
+        Proto.NowMs(), meta, "wb", batch), "k")!;
+    long progress = 0;
+    fileGot = new TaskCompletionSource<(ClipItem, string?)>();
+    Check("clipboard file sends with progress", client.SendFile(src, copied, "f3", System.Net.IPAddress.Loopback,
+        n => progress = n).Result && progress == bytes.Length);
+    Check("clipboard file preserves batch", fileGot.Task.Wait(3000) && fileGot.Task.Result.Item1.After == batch &&
+        fileGot.Task.Result.Item2 is string copiedPath && File.ReadAllBytes(copiedPath).SequenceEqual(bytes));
+    var invalidBatch = ClipCodec.Encode(new ClipItem("f5", "wa", "clip-file", "application/octet-stream",
+        Proto.NowMs(), meta, "wb", "not-a-uuid"), "k")!;
+    fileGot = new TaskCompletionSource<(ClipItem, string?)>();
+    client.SendFile(src, invalidBatch, "f5", System.Net.IPAddress.Loopback).Wait();
+    Check("clipboard file with incompatible batch refused", !fileGot.Task.Wait(500));
+    var badSize = Encoding.UTF8.GetBytes("{\"name\":\"bad.bin\",\"size\":1}");
+    var shortHeader = ClipCodec.Encode(new ClipItem("f4", "wa", "file", "application/octet-stream",
+        Proto.NowMs(), badSize), "k")!;
+    fileGot = new TaskCompletionSource<(ClipItem, string?)>();
+    client.SendFile(src, shortHeader, "f4", System.Net.IPAddress.Loopback).Wait();
+    Check("file size mismatch cleans incomplete file", fileGot.Task.Wait(3000) && fileGot.Task.Result.Item2 == null &&
+        !File.Exists(Path.Combine(dir, ".earhop-f4.part")));
+    Check("cancelled file cannot connect", !client.SendFile(src, header, "f1", System.Net.IPAddress.Loopback,
+        cancellation: new CancellationToken(canceled: true)).Result);
     server.Allowed = _ => false;
     frameGot = new TaskCompletionSource<byte[]>();
     client.Send(clipFrame, System.Net.IPAddress.Loopback).Wait();

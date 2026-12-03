@@ -285,6 +285,18 @@ sealed class HandoffSim
             w.UserPlay(mac); w.UserPlay(phone); w.Run(10);
             check("tie goes to the higher priority device", w.Holder == "mac");
         }
+        { // Own reading unknown, the owner reports the same earbuds worn: that counts (same as SimTests.swift).
+            var w = new HandoffSim(); var mac = w.Add("mac", true); var phone = w.Add("phone");
+            mac.Ear = EarReading.Unknown;
+            w.Holder = "phone"; w.UserPlay(phone); w.Run(5);
+            w.UserPlay(mac); w.Run(15);
+            check("owner ear: mac takes them with its own reading unknown", w.Holder == "mac" && phone.Pauses == 1);
+            var w2 = new HandoffSim(); var mac2 = w2.Add("mac", true); var phone2 = w2.Add("phone");
+            mac2.Ear = EarReading.Unknown; phone2.Ear = EarReading.Unknown;
+            w2.Holder = "phone"; w2.UserPlay(phone2); w2.Run(5);
+            w2.UserPlay(mac2); w2.Run(10);
+            check("owner ear: nobody knows, the mac does not claim", mac2.Claims == 0 && w2.Holder != "mac");
+        }
         { // Windows: the PC joins as a fourth device with no ear reading; the phone owns, the PC starts playing.
             var w = new HandoffSim(); var phone = w.Add("phone");
             var pc = w.Add("pc", false, s => s.RequireEar = false);

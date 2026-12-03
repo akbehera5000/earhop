@@ -1,13 +1,13 @@
 #!/bin/bash
 # Builds a complete EarHop.app (universal: Apple silicon and Intel) into the folder given as $1.
 # Used by build_app.sh (install into ~/Applications) and make_dmg.sh (installer disk image).
-set -e
+set -eo pipefail
 cd "$(dirname "$0")"
 OUT="${1:?usage: package.sh <output folder>}"
 VERSION="$(cat VERSION)"
 BUILD="$(date +%Y%m%d%H%M)"
 
-swift build -c release --arch arm64 --arch x86_64 2>&1 | grep -v "x86_64 architecture is deprecated" | tail -1
+swift build -c release --arch arm64 --arch x86_64
 BIN="$(swift build -c release --arch arm64 --arch x86_64 --show-bin-path)/EarHop"
 
 APP="$OUT/EarHop.app"

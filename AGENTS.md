@@ -100,13 +100,15 @@ C# in `windows/EarHop.Core/HandoffCore.cs`) and to all three simulators.
 | `EarMonitor.swift` | CoreBluetooth scan, AirPods proximity beacon, per source smoothed signal strength, battery. |
 | `Beacon.swift` | Pure AirPods beacon parser and `pick()` (which beacons count). |
 | `BudsWear.swift` | Galaxy Buds serial channel (RFCOMM) on the Mac: `BudsProtocol` (framing, checksum, status parsing, commands, Find My Buds safety) and `BudsWear` (connection, wear reading, controls). |
+| `AirPodsControl.swift` | Exact AirPods battery (left, right, case) from macOS's private IOBluetoothDevice battery properties while they are connected to this Mac. No noise control: macOS returns 0 for `listeningMode` and `setListeningMode:` from EarHop did not change the AirPods (2026-11-30). |
 | `AudioMonitor.swift` | Playing detection (CoreAudio device running plus per process output list on macOS 14.2+), microphone use, Play/Pause key, `MediaControl` (explicit Pause and Play through MediaRemote; never presses the toggle key on its own), `CallDetector`. |
 | `Config.swift` | `Config` (Codable with a tolerant decoder: every field optional when reading), `Log` (file log with rotation, `tail`, Copy log). |
 | `AppState.swift` | ObservableObject shared by the UI and the tick. Accent colours. |
 | `PopoverView.swift` | Menu bar popover: earbuds switcher in the header, picture, switching stages, hold and failure notes, Take and Release, last switch with Undo, switching and clipboard tiles, a wrapping grid of every device, footer (Settings, Copy Log, Quit). |
 | `Devices.swift` | `DeviceKind` (mac, phone, tablet, iphone, ipad, windows, linux, other: title, SF Symbol, guess from the name), `DeviceName` (pretty names, kind and icon from announced, hand-picked or guessed kinds), `Hello` (the "hello" control message). |
 | `QRScanner.swift` | Scan With Camera on the Pairing page: AVCaptureSession plus a Core Image QR detector, mirrored preview, nothing saved. |
-| `SettingsView.swift` | Settings window: General, Devices (every device, priority, per device sheet), Earbuds (one page for both pairs and the Buds controls), Switching (rules, calls, attention, volume, quiet hours, Wi-Fi list, apps, timing, Live), Clipboard (`ClipView.swift`), Pairing (name, secret, QR, Scan With Camera), Connection (link mode, link checks, port), History, Log (with Copy Diagnostics). Each setting is on one page only. |
+| `SettingsView.swift` | Settings window: Overview, Earbuds, Switching, Devices, Clipboard, Notifications, Pairing, Connection, General, Activity (history and log). Each page opens with a picture card. Pages draw from `SettingsFeed` (throttled, never observe AppState directly) so scrolling stays smooth. Each setting is on one page only. |
+| `SettingsKit.swift` | Settings design kit: `SettingsFeed`, sidebar icon, page, hero card, group, row, toggle, slider, state chip, choice tile, battery ring, device map, switch timeline, quiet hours clock, link lanes. |
 | `Clipboard.swift` | Clipboard sync: `ClipCodec` (AES-256-GCM frame), `ClipChunks` (Bluetooth chunks), `ClipTcp` (Wi-Fi, port 47475), `ClipBle` (GATT service and client), `ClipSync` (watch, send, apply). |
 | `ConnectionView.swift` | `LinkMode` and `ConnectionControl`: the Bluetooth / Both / Wi-Fi switch with live link dots, used in the popover and on the Settings Connection page. |
 | `Glass.swift` | Liquid Glass helpers (`glassCard`, `glassCapsule`, `glassButton`, `GlassGroup`) with fallbacks before macOS 26. |
@@ -120,8 +122,8 @@ Mac specifics worth knowing:
 * Pause and play: `MediaControl` sends explicit MediaRemote Pause or Play only. EarHop never presses the Play/Pause
   toggle on its own (only in the "Play/Pause key only" setting): browsers keep their output open after pausing, so any
   "still playing" check is wrong and the key would restart the music. The 6 s check after a command only logs.
-* A call on the Mac means microphone and speaker busy together for 2 s (`CallDetector`). Microphone alone (dictation)
-  is not a call.
+* On Mac, call priority requires input and output from the same recognized calling app (`CallDetector`).
+  Dictation and voice tools are separate from call detection.
 * `--selftest` and `--snapshot` set `Config.readOnly = true` and `Log.toFile = false`. Keep it that way (section 9).
 
 ## 5. Android app (`android/app/src/main/kotlin/com/earhop/logger`)
@@ -140,7 +142,8 @@ Mac specifics worth knowing:
 | `Claimer.kt` | Connect and disconnect through the hidden `BluetoothA2dp.connect/disconnect` by reflection; optional root fallback. Returns `true`, `false` or `null` (blocked). |
 | `RootShell.kt`, `RootBt.kt` | Optional root helper (`su` plus `app_process`) used only if the user enabled root and the normal call was blocked. |
 | `EarScanner.kt` | AirPods beacon scan, per source smoothed signal strength, readings with confidence. |
-| `AacpClient.kt` | Experimental AirPods direct channel. Refused without root on the phone; gives up quietly. |
+| `AacpClient.kt` | AirPods direct channel (classic L2CAP PSM 0x1001): exact in-ear state per bud. Opened through the hidden classic socket (`createInsecureL2capSocket`, AndroidHiddenApiBypass); works without root on the phone (Android 17, 2026-11-30). The public `createL2capChannel` is LE only and never works for it. Gives up after 6 failures (`aacp_unsupported_classic`) and the beacon stays. |
+| `AacpProtocol.kt` | AirPods direct channel messages (pure, tested): settings `04 00 04 00 09 00 <id> <value> 00 00 00` both ways (0x0D noise 1 off 2 cancellation 3 transparency 4 adaptive, 0x1A press and hold cycle bits, 0x1B one AirPod, 0x26 Personalized Volume, 0x28 Conversation Awareness, 0x2E Adaptive level 0 to 100, 0x34 Allow Off which Off needs, sent first by `setNoise`; on/off are 1 and 2), battery opcode 0x04, ear opcode 0x06. `AacpClient` keeps the reported values (`settings`, `battery`) and sends changes; the UI shows only reported values. |
 | `BudsProtocol.kt`, `BudsClient.kt` | Galaxy Buds channel (RFCOMM UUID `2e73a4ad-332d-41fc-90e2-16bef06523f2`), same rules as the Mac. |
 | `Devices.kt` | `DeviceKind` (same ids as the Mac), `DeviceBook` (every known device, announced and chosen kinds, Forget, names), `Hello` (the "hello" control message). |
 | `Rules.kt` | `RuleStore` (priority, quiet hours, Wi-Fi list, Do Not Disturb, volume profile; the gate is cached 0.5 s), `AppRules` (ignored and preferred apps through notification access). |
@@ -148,8 +151,10 @@ Mac specifics worth knowing:
 | `Earbuds.kt` | Active profile (AirPods or Buds) and the Bluetooth name filter. |
 | `EhLog.kt` | Log (memory plus rotated file), `EhState` (live state shared by service and UI), `PeerState`. |
 | `HelperStarter.kt` | Starts and stops the clipboard helper through Shizuku (`newProcess` by reflection, shell uid only). |
+| `ClipHelper.kt` (`ClipKeyboardProvider`) | Receives copies from EarHop Keyboard, a separate GPL-3.0 app (`../earhop-keyboard`, HeliBoard fork, app id `com.earhop.keyboard`) signed with the same key; signature permission `com.earhop.permission.CLIP`, checked in `call()`. Method "keyboard". |
 | `ClipAccessibilityService.kt` | Optional copy trigger (method "accessibility"): copy confirmations and System UI's clipboard preview open `ClipActivity`. `state()` is on only while the service is bound. |
 | `Glass.kt` | The look: dot grid page, graphite cards (`surface`), glowing colour cards (`aurora`, `hero`), white pill buttons, state outlines (`statePill`, `switchTrack`, `knob`, `dot`), tab bar, header. |
+| `Infographics.kt` | Interactive pictures: `DeviceMapView`, `LinkLanesView`, `QuietClockView`, `HoldStripView`. Pure drawing and touch; MainActivity passes the data and saves the changes. Redraw only on change. |
 | `DotViews.kt` | `DotText` (dot-matrix digits for battery levels) and `DotBar` (dotted level bar). |
 | `MainActivity.kt` | Whole UI built in code: six pages (Home, Buds, Clipboard, Devices, Settings, Activity), a glass tab bar with a sliding highlight and a header that appears on scroll; `card(title, footer)` makes a glass section (hiding the body hides the section); `switchRow()` and `segmented()` stay in sync through `syncs`; parts that list things rebuild only when their signature changes (`*Sig`), never every second. |
 | `Tiles.kt` | Quick settings tiles Take, Release, Auto switching and Noise control with live state; `Tiles.refreshAll`; `TileActions` (routes through the controller when the service runs). |
@@ -161,7 +166,7 @@ Android specifics worth knowing:
 * Owner check: the A2DP proxy's `connectedDevices` contains a device whose name contains the profile filter
   ("Buds2 Pro" or "AirPods").
 * Playing: `AudioManager.isMusicActive`, optionally narrowed by notification access app rules.
-* Call: ringtone or in call mode immediately; in communication mode (also used for voice messages) after 2 s.
+* Call: ringtone or in-call mode, or communication mode with an active call notification. Voice input alone does not claim earbuds.
 * Default device name is `tab` on tablets (smallest width 600 dp or more), `phone` otherwise.
 * The hidden connect works on the phone. It may be blocked on the tablet (that is what the root fallback is for).
 * Battery restrictions on some phones kill the service unless battery is set to "No restrictions".
@@ -279,7 +284,11 @@ States: `idle`, `ownerIdle`, `playingWithoutEarbuds`, `claimPending`, `ownerPlay
 
 Ear reading sources and confidence: `buds-rfcomm` high, `airpods-beacon` high on the Mac, on Android `none` high and
 `one` or `both` medium (the second bud's removal can arrive 24 to 33 s late), `airpods-direct` high, `last-known` low
-(20 s after a Buds channel closes), `assumed` low.
+(20 s after a Buds channel closes), `assumed` low. A beacon whose bud battery reads 0xF (a bud not reporting) is unknown,
+never "one out"; "out" from the beacon must hold 1 s; the last beacon reading stays 30 s after beacons stop.
+Ownership goes through `OwnerFilter` (loss after 2 s, at once after EarHop let go or when another device has them).
+Automatic earbuds: `AutoPair.pick` / `Earbuds.autoPick` from the current pair, positive readings only, 3.5 s confirm,
+10 s between changes, never during a claim or release; a change calls `earbudsChanged` (ear baseline reset).
 
 ## 8. Build and test
 
@@ -341,7 +350,11 @@ Tooling notes:
     prefers reliability over speed.
 12. **Changing the BLE payload or the JSON canonical string breaks the other devices** until all are updated. Update
     Swift, Kotlin and `tools/earhop_tool.py` together, with new vectors.
-13. **Never press the Play/Pause toggle automatically.** A "still playing after the pause" check once pressed it and
+13. **A paused app is not a new start.** Browsers keep and even reopen their audio output after a pause without sound;
+    that once took the earbuds back from the phone (2026-11-30). Apps EarHop paused stay out of "playing" until the
+    user presses a media key or uses that app (key or click while it is in front), or EarHop resumes them (`PausedApps`,
+    `MediaControl.pausedApps`). Any key anywhere was too weak: the owner types on the Mac while testing.
+13a. **Never press the Play/Pause toggle automatically.** A "still playing after the pause" check once pressed it and
     restarted music on the speakers after every release, because browsers keep audio output open while paused.
 14. **Both links deliver the same status.** Any new field or rule must go through `PeerOrder`, or a stale copy from
     the slower link will undo a newer one.
@@ -349,8 +362,8 @@ Tooling notes:
     real devices report "packets from phone refused" for a few minutes. Use a name like `test` or stop it at once.
 16. **Android blocks background clipboard reading (Android 10 and later).** Do not add hidden workarounds that read
     the clipboard without the user's action; sending from Android goes through the tile, notification, Share or the
-    button. Never send items marked sensitive (Android) or concealed or transient (Mac password managers), and never log
-    clipboard contents, only kinds and sizes. On rooted devices only, `ClipSync.startRootWatch` watches the system log as root for
+    button. Send items marked sensitive (Android) or concealed or transient (macOS) only with the user's
+    Sync sensitive copies opt-in. Never log clipboard contents, only kinds and sizes. On rooted devices only, `ClipSync.startRootWatch` watches the system log as root for
     "Denying clipboard access to com.earhop.logger" and opens `ClipActivity` (auto) as root; that is the sanctioned way on rooted devices. Without root
     the same watch runs with READ_LOGS (granted once with adb) and the overlay permission (`startRootWatch(root = false)`).
 17. **The phone never logs "Denying clipboard access"**, so the log watch cannot work there (checked with adb on
@@ -372,12 +385,15 @@ Tooling notes:
 20. **Automatic switching can be off or paused on both apps** (`autoSwitch` and a non-saved pause on Mac, `auto` and
     `autoPausedUntil` on Android). Off or paused means no core tick at all; Take and Release still run.
 21. **Earbuds are detected automatically** (`earbudsMode` "auto" on both apps): the pair connected to this device, else the
-    `prof` of the fresh peer that has the earbuds, else no change. Android swaps the Buds channel or AirPods scanner live
+    `prof` of the fresh peer that has the earbuds, else (Mac) the AirPods when they are worn nearby and nobody holds
+    earbuds, else no change (`AutoPair.pick`, `Earbuds.autoPick`). A claim of the active pair that fails while nobody
+    holds earbuds tries the other pair once and switches to it if it connects (2026-11-30: the Mac kept trying the Buds
+    with the AirPods in both ears, failed three times and paused). Android swaps the Buds channel or AirPods scanner live
     in `EarService.detectEarbuds`; never restart the service for it. A pair picked by hand sets the mode to manual.
 22. **Do not count on the clipboard helper surviving a restart.** `ClipSync.watchHelper` restarts it through Shizuku when
     Shizuku runs as the shell user (uid 2000; as root the helper's shell package calls fail). Without Shizuku only a
     computer can start it (`tools/phone_clip.sh`).
-23. **One automatic sending method at a time** (`clipAutoMethod`: root, helper, accessibility, read through
+23. **One automatic sending method at a time** (`clipAutoMethod`: root, helper, accessibility, keyboard, read through
     `ClipSync.autoMethod`). Change it only with `ClipSync.setAutoMethod`, which stops the others; otherwise the root
     watch, the helper and the accessibility trigger can all send the same copy. The accessibility service is the owner's
     explicit choice (mistake 16): it never reads window contents and never logs event text. Do not show it as On from
@@ -397,7 +413,8 @@ Tooling notes:
     STATE_ON) and the `BleLink` watchdog set it up again; anything new that registers with Bluetooth must be added there.
 26. **Clipboard Wi-Fi needs current addresses.** They come only from Wi-Fi status packets, so those go out whenever
     clipboard sync is on, also with the switching link on "Bluetooth" (then they only teach addresses, the handoff
-    ignores them). Never send clips to every address ever learned: use the fresh ones (`current()`, `peerHostsByDev()`).
+    ignores them). Never send clips to every address ever learned: use the fresh ones (`current()`, `peerHostsByDev()`),
+    and only those on a network this device is on now (`LocalNets.reachable`, Mac and Android).
 27. **Automatic clipboard sends must skip EarHop's own writes.** Putting a received clip on the Android clipboard shows
     Android's clipboard preview, which the accessibility trigger takes for a copy. `sendClip(auto = true)` skips clips
     labelled EarHop, writes within 3 s, and content equal to the last received or sent clip, for images as well as text.
@@ -423,6 +440,10 @@ Tooling notes:
     the camera screen ran.
 36. **Never cap the number of devices.** Lists (Home strip, Devices, priority) take any device name; mac, phone and tab
     are only defaults. Per device choices (clipboard, kind, priority) live on the Devices page of each app.
+37. **Do not slow the Bluetooth LE advertisement because this device hears nobody.** Hearing is not symmetric: the Mac
+    hears the phone while the phone misses the Mac. Advertising stays balanced at high power; only the scan slows down.
+    When counting drop-outs in the Mac log, leave out the times the Mac slept ("bluetooth state 4"), 184 of 262 on
+    2026-11-30.
 
 ## 10. Working rules from the owner
 

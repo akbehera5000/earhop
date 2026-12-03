@@ -8,7 +8,7 @@ namespace EarHop.Win;
 /// <summary>Clipboard sync on Windows over Wi-Fi: watches the clipboard, sends text and images to the other devices,
 /// applies what arrives, answers with receipts and diagnostics, opens links and saves files (ClipSync in
 /// Clipboard.swift). Never logs clipboard contents, only kinds and sizes.</summary>
-sealed class ClipSync : IDisposable
+sealed partial class ClipSync : IDisposable
 {
     public const int MaxText = 1024 * 1024;
     public const int MaxImage = 10 * 1024 * 1024;
@@ -39,6 +39,7 @@ sealed class ClipSync : IDisposable
         this.cfg = cfg;
         this.link = link;
         ui = SynchronizationContext.Current ?? new SynchronizationContext();
+        LoadFileHistory();
     }
 
     public Config Cfg { set { cfg = value; tcp.Secret = value.Secret; } }
@@ -67,6 +68,8 @@ sealed class ClipSync : IDisposable
     public List<string> Devices() => Targets(null).Select(t => t.Dev).Concat(BleTargets(null).Select(p => p.Dev)).Distinct().OrderBy(x => x, StringComparer.Ordinal).ToList();
     public List<string> WifiDevices() => Targets(null).Select(t => t.Dev).Distinct().ToList();
     public List<string> BleDevices() => BleTargets(null).Select(p => p.Dev).Distinct().ToList();
+    public HashSet<string> DeviceControlPeers() => link.PeerHostsByDev().Select(p => p.Dev).Concat(BlePeers().Select(p => p.Dev))
+        .Where(dev => dev != cfg.DeviceName).ToHashSet();
 
     private List<(string Dev, ulong Address)> BleTargets(ICollection<string>? only)
     {
@@ -78,11 +81,13 @@ sealed class ClipSync : IDisposable
     /// device's fallback, images over Wi-Fi. Returns the devices it went to and the links used.</summary>
     private (List<string> Devs, string Via) Deliver(byte[] frame, string kind, ICollection<string>? only)
     {
+        bool deviceControl = ClipRoute.IsDeviceControl(kind);
+        if (deviceControl && only == null) only = DeviceControlPeers();
         var wifi = Targets(only);
         var ble = BleTargets(only);
         var now = DateTime.UtcNow;
         var names = wifi.Select(t => t.Dev).Concat(ble.Select(p => p.Dev)).ToHashSet();
-        var route = ClipRoute.Plan(kind, frame.Length, cfg.ClipTransport, names,
+        var route = ClipRoute.Plan(kind, frame.Length, deviceControl ? "both" : cfg.ClipTransport, names,
                                    ble.Where(p => Ble.Health.Usable(p.Dev, now)).Select(p => p.Dev), wifi.Select(t => t.Dev));
         void ViaWifi(string dev)
         {
@@ -147,14 +152,15 @@ sealed class ClipSync : IDisposable
         {
             var data = Clipboard.GetDataObject();
             if (data == null) return;
-            // Password managers mark secrets so clipboard tools leave them alone: never send those.
-            if (data.GetDataPresent("ExcludeClipboardContentFromMonitorProcessing") || data.GetDataPresent("Clipboard Viewer Ignore")
-                || (data.GetData("CanIncludeInClipboardHistory") is MemoryStream m && m.Length >= 4 && BitConverter.ToInt32(m.ToArray(), 0) == 0))
+            if (!cfg.ClipSensitive && (data.GetDataPresent("ExcludeClipboardContentFromMonitorProcessing") || data.GetDataPresent("Clipboard Viewer Ignore")
+                || (data.GetData("CanIncludeInClipboardHistory") is MemoryStream m && m.Length >= 4 && BitConverter.ToInt32(m.ToArray(), 0) == 0)))
             {
                 Log.Write("clip: skipped an item marked private (password manager)");
                 return;
             }
-            if (Clipboard.ContainsText())
+            if (cfg.ClipFiles && Clipboard.ContainsFileDropList())
+                QueueFiles(Clipboard.GetFileDropList().Cast<string>(), null, Guid.NewGuid().ToString("D"));
+            else if (Clipboard.ContainsText())
             {
                 var t = Clipboard.GetText();
                 if (t.Length == 0) return;
@@ -193,37 +199,6 @@ sealed class ClipSync : IDisposable
         Receipts.Track(item.Id, targets, DateTime.UtcNow);
         outbox[item.Id] = (frame, kind, DateTime.UtcNow);
         OnEvent?.Invoke($"Sent {(kind == "text" ? "text" : "an image")}");
-    }
-
-    /// <summary>Sends files (any size, Wi-Fi only) to the given devices, one stream per device.</summary>
-    public void SendFiles(IList<string> paths, ICollection<string>? only)
-    {
-        var targets = Targets(only).GroupBy(t => t.Dev).ToList();
-        if (targets.Count == 0) { OnNotify?.Invoke("Not sent", "No other device is on Wi-Fi right now."); Log.Write("file: not sent, no device on Wi-Fi"); return; }
-        foreach (var path in paths)
-        {
-            long size = new FileInfo(path).Length;
-            string name = FileCrypt.SafeName(Path.GetFileName(path));
-            string id = ClipCodec.NewId();
-            Receipts.Track(id, targets.Select(g => g.Key), DateTime.UtcNow);
-            foreach (var g in targets)
-            {
-                var meta = System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(new Dictionary<string, object> { ["name"] = name, ["size"] = size });
-                var item = new ClipItem(id, cfg.DeviceName, "file", "application/octet-stream", Proto.NowMs(), meta, g.Key);
-                if (ClipCodec.Encode(item, cfg.Secret) is not byte[] header) continue;
-                string dev = g.Key;
-                var hosts = g.Select(x => x.Host).ToList();
-                Log.Write($"file: sending {name} ({size / 1024} KB) to {dev}");
-                _ = Task.Run(async () =>
-                {
-                    bool ok = false;
-                    foreach (var h in hosts) if (ok = await tcp.SendFile(path, header, id, h)) break;
-                    Log.Write($"file: {name} to {dev} {(ok ? "sent, waiting for the receipt" : "failed")}");
-                    if (!ok) ui.Post(_ => OnNotify?.Invoke("Not sent", $"{name} could not be sent to {DeviceNames.Pretty(dev)}."), null);
-                });
-            }
-        }
-        OnEvent?.Invoke(paths.Count == 1 ? $"Sending {Path.GetFileName(paths[0])}" : $"Sending {paths.Count} files");
     }
 
     /// <summary>Opens a web link on another device ("continue on").</summary>
@@ -285,6 +260,7 @@ sealed class ClipSync : IDisposable
             {
                 case "ack":
                     var id = Encoding.UTF8.GetString(item.Data);
+                    ConfirmFile(id, item.Dev);
                     if (Receipts.Ack(id, item.Dev)) Log.Write($"clip: {DeviceNames.Pretty(item.Dev)} confirmed {(outbox.TryGetValue(id, out var o) ? o.Kind : "a file")}");
                     break;
                 case "diag-req":
@@ -342,34 +318,12 @@ sealed class ClipSync : IDisposable
 
     public string DownloadDir => cfg.DownloadFolder.Length > 0 ? cfg.DownloadFolder : Native.DownloadsFolder();
 
-    private string? AcceptFile(ClipItem item)
+    public void Dispose()
     {
-        if (!cfg.ClipSync || !cfg.ClipReceive || Paused || item.Dev == cfg.DeviceName || (item.To.Length > 0 && item.To != cfg.DeviceName)
-            || !ClockGuard.Shared.Fresh(item.Dev, item.Ts, Proto.NowMs(), ClipCodec.MaxAgeMs)) return null;
-        try { Directory.CreateDirectory(DownloadDir); } catch { return null; }
-        return Path.Combine(DownloadDir, $".earhop-{item.Id}.part");
+        foreach (var transfer in fileTransfers.Where(t => t.Active).ToArray()) CancelFile(transfer);
+        tcp.Dispose();
+        Ble.Dispose();
     }
-
-    private void FileDone(ClipItem item, string? part)
-    {
-        string name = "file";
-        try
-        {
-            using var doc = System.Text.Json.JsonDocument.Parse(item.Data);
-            if (doc.RootElement.TryGetProperty("name", out var n) && n.GetString() is string s) name = s;
-        }
-        catch (System.Text.Json.JsonException) { }
-        name = FileCrypt.SafeName(name);
-        if (part == null) { Log.Write($"file: {name} from {item.Dev} broke off"); return; }
-        var dest = FileCrypt.FreePath(Path.GetDirectoryName(part)!, name);
-        try { File.Move(part, dest); File.SetAttributes(dest, FileAttributes.Normal); }
-        catch (IOException e) { Log.Write($"file: could not save {name}: {e.Message}"); return; }
-        Log.Write($"file: received {Path.GetFileName(dest)} from {item.Dev}");
-        SendControl("ack", Encoding.UTF8.GetBytes(item.Id), item.Dev);
-        OnFileReceived?.Invoke(dest, item.Dev);
-    }
-
-    public void Dispose() { tcp.Dispose(); Ble.Dispose(); }
 }
 
 static class Native
