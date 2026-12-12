@@ -11,16 +11,35 @@ plugins {
 val signingFile = File(System.getProperty("user.home"), ".earhop/android-signing.properties")
 val signing = Properties().apply { if (signingFile.exists()) signingFile.inputStream().use { load(it) } }
 
+val tabletBuild = providers.gradleProperty("earhopTablet").orNull == "true"
+
 android {
     namespace = "com.earhop.logger"
     compileSdk = 34
+
+    buildFeatures.buildConfig = true
+    if (tabletBuild) {
+        ndkVersion = "28.0.13004108"
+        sourceSets.getByName("main").apply {
+            java.srcDir("src/tablet/java")
+            resources.srcDir("src/tablet/resources")
+        }
+        externalNativeBuild.cmake {
+            path = file("src/tablet/cpp/CMakeLists.txt")
+            version = "3.22.1"
+        }
+        packaging.jniLibs.useLegacyPackaging = false
+    }
 
     defaultConfig {
         applicationId = "com.earhop.logger"
         minSdk = 26
         targetSdk = 34
-        versionCode = 18
-        versionName = "1.4.3"
+        versionCode = if (tabletBuild) 66 else 65
+        versionName = if (tabletBuild) "1.5.11-tablet" else "1.5.10"
+        buildConfigField("boolean", "TABLET_BUILD", tabletBuild.toString())
+        resValue("string", "earhop_app_name", if (tabletBuild) "EarHop Tablet" else "EarHop")
+        if (tabletBuild) ndk.abiFilters += "arm64-v8a"
     }
 
     signingConfigs {
@@ -53,6 +72,7 @@ android {
 }
 
 dependencies {
+    if (tabletBuild) compileOnly("io.github.libxposed:api:102.0.0")
     // Shizuku (Apache-2.0): lets EarHop start its clipboard helper as the shell user without a computer.
     implementation("dev.rikka.shizuku:api:13.1.5")
     implementation("dev.rikka.shizuku:provider:13.1.5")

@@ -18,44 +18,68 @@ struct BatteryAlerts {
     }
 }
 
-/// Speaker fallback: with the earbuds connected but out of your ears, audio you play comes from the Mac's built-in
-/// speakers; putting a bud back in moves the sound to the earbuds again without stopping playback.
-///
-/// Unlike Android, the Mac cannot reliably tell that audio stopped: Music and other players keep their output open after
-/// a pause, so "playing" stays true and a later press of play is not seen as a start. So the Mac moves the output while
-/// it is silent instead: once EarHop has paused because both buds came out, the output goes to the speakers, and the
-/// next press of play is heard there. Audio started with the buds already out (nothing was paused) moves as on Android.
+enum MediaOutput {
+    case speaker, earbuds, other, unknown
+
+    func blocksHandoff(settling: Bool, stableFor: TimeInterval) -> Bool {
+        self == .other && (!settling || stableFor >= 0.5)
+    }
+}
+
 struct SpeakerPolicy {
     enum Action { case toSpeaker, toEarbuds }
 
-    /// True while EarHop has sent the sound to the speakers.
-    private(set) var onSpeaker = false
-    private var wasPlaying = false
-    private var outSince: Date?
+    static let budsWearSettle: TimeInterval = 1.5
+    static let budsOutputSettle: TimeInterval = 0.5
 
-    /// Records what the app did: a switch that failed leaves the sound where it was.
+    private(set) var onSpeaker = false
+    private var wear: Ear = .unknown
+    private var lastKnownWear: Ear = .unknown
+    private var wearSince = Date.distantPast
+    private var attempted: Action?
+    private var attempts = 0
+    private var retryAt = Date.distantPast
+    private var pending: Action?
+
     mutating func routed(_ action: Action, ok: Bool) {
-        onSpeaker = action == .toSpeaker ? ok : (!ok && onSpeaker)
+        guard pending == action else { return }
+        pending = nil
+        if ok { onSpeaker = action == .toSpeaker; attempts = 2 }
     }
 
-    /// earPaused: EarHop paused playback because the earbuds came out (the ear pause is waiting to resume).
-    mutating func update(now: Date, enabled: Bool, owner: Bool, ear: EarReading, playing: Bool, call: Bool, earPaused: Bool = false) -> Action? {
-        let out = ear.trusted && ear.ear == .none
-        let inEar = ear.trusted && (ear.ear == .both || ear.ear == .one)
-        if out { if outSince == nil { outSince = now } } else if ear.ear != .unknown { outSince = nil }
-        let started = playing && !wasPlaying
-        wasPlaying = playing
-        if onSpeaker {
-            // The earbuds left this Mac: the sound is on the speakers anyway, nothing to undo.
-            if !owner { onSpeaker = false; return nil }
-            return inEar || !enabled ? .toEarbuds : nil
+    mutating func update(now: Date, enabled: Bool, owner: Bool, ear: EarReading, output: MediaOutput, call: Bool,
+                         wearSettle: TimeInterval = 1) -> Action? {
+        guard owner else { self = SpeakerPolicy(); return nil }
+        let verifiedWear: Ear = !ear.trusted ? .unknown : (ear.ear == .none ? .none : .both)
+        if verifiedWear != wear {
+            if verifiedWear != .unknown && verifiedWear != lastKnownWear {
+                lastKnownWear = verifiedWear
+                attempted = nil
+                attempts = 0
+                pending = nil
+            }
+            wear = verifiedWear
+            wearSince = now
         }
-        guard enabled, owner, !call, out, let since = outSince else { return nil }
-        let outFor = now.timeIntervalSince(since)
-        // Paused by EarHop with both buds out: move while silent (1 s after the pause, so it has landed).
-        if earPaused && outFor >= 1 { return .toSpeaker }
-        // A real start with the buds already out, at least 1.5 s after they came out so the pause is never mistaken for it.
-        return started && outFor >= 1.5 ? .toSpeaker : nil
+        if output == .other || (output == .earbuds && onSpeaker) {
+            onSpeaker = false
+            if wear == .none {
+                attempted = .toSpeaker
+                attempts = 2
+            }
+        }
+        guard !call, output != .unknown, now.timeIntervalSince(wearSince) >= wearSettle else { return nil }
+        let action: Action
+        if enabled && wear == .none && output == .earbuds { action = .toSpeaker }
+        else if onSpeaker && output == .speaker && (!enabled || wear == .both) { action = .toEarbuds }
+        else { return nil }
+        guard pending == nil, attempted != action || attempts < 2 && now >= retryAt else { return nil }
+        if attempted != action { attempts = 0 }
+        attempted = action
+        attempts += 1
+        retryAt = now.addingTimeInterval(2)
+        pending = action
+        return action
     }
 }
 
@@ -82,7 +106,11 @@ enum OutputRoute {
     }
 
     private static func hasOutput(_ id: AudioDeviceID) -> Bool {
-        var a = prop(kAudioDevicePropertyStreams, kAudioObjectPropertyScopeOutput)
+        hasStreams(id, scope: kAudioObjectPropertyScopeOutput)
+    }
+
+    private static func hasStreams(_ id: AudioDeviceID, scope: AudioObjectPropertyScope) -> Bool {
+        var a = prop(kAudioDevicePropertyStreams, scope)
         var size: UInt32 = 0
         return AudioObjectGetPropertyDataSize(id, &a, 0, nil, &size) == noErr && size > 0
     }
@@ -96,16 +124,47 @@ enum OutputRoute {
     }
 
     static var defaultOutput: AudioDeviceID {
-        var a = prop(kAudioHardwarePropertyDefaultOutputDevice)
+        defaultDevice(kAudioHardwarePropertyDefaultOutputDevice)
+    }
+
+    static var defaultInput: AudioDeviceID {
+        defaultDevice(kAudioHardwarePropertyDefaultInputDevice)
+    }
+
+    private static func defaultDevice(_ selector: AudioObjectPropertySelector) -> AudioDeviceID {
+        var a = prop(selector)
         var id = AudioDeviceID(0)
         var size = UInt32(MemoryLayout<AudioDeviceID>.size)
         AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &a, 0, nil, &size, &id)
         return id
     }
 
+    static func mediaOutput(for address: String) -> MediaOutput {
+        let current = defaultOutput
+        if current == 0 { return .unknown }
+        if matches(current, address: address) { return .earbuds }
+        if current == speakers { return .speaker }
+        // Core Audio can still select an endpoint whose properties have disappeared during a route change.
+        var alive: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        var property = prop(kAudioDevicePropertyDeviceIsAlive)
+        guard AudioObjectGetPropertyData(current, &property, 0, nil, &size, &alive) == noErr,
+              alive != 0, hasOutput(current), !uid(current).isEmpty else { return .unknown }
+        return .other
+    }
+
     /// The Mac's own speakers.
     static var speakers: AudioDeviceID? {
         devices().first { transport($0) == kAudioDeviceTransportTypeBuiltIn && hasOutput($0) }
+    }
+
+    static var builtInMic: AudioDeviceID? {
+        devices().first { transport($0) == kAudioDeviceTransportTypeBuiltIn && hasStreams($0, scope: kAudioObjectPropertyScopeInput) }
+    }
+
+    static func setInput(_ id: AudioDeviceID) -> Bool {
+        guard devices().contains(id), hasStreams(id, scope: kAudioObjectPropertyScopeInput) else { return false }
+        return setDevice(id, selector: kAudioHardwarePropertyDefaultInputDevice)
     }
 
     static func matches(_ device: AudioDeviceID, address: String) -> Bool {
@@ -123,26 +182,39 @@ enum OutputRoute {
 
     @discardableResult
     private static func setDefault(_ id: AudioDeviceID) -> Bool {
-        var a = prop(kAudioHardwarePropertyDefaultOutputDevice)
+        setDevice(id, selector: kAudioHardwarePropertyDefaultOutputDevice) && defaultOutput == id
+    }
+
+    private static func setDevice(_ id: AudioDeviceID, selector: AudioObjectPropertySelector) -> Bool {
+        var a = prop(selector)
         var dev = id
         let r = AudioObjectSetPropertyData(AudioObjectID(kAudioObjectSystemObject), &a, 0, nil, UInt32(MemoryLayout<AudioDeviceID>.size), &dev)
-        return r == noErr && defaultOutput == id
+        return r == noErr
     }
 
     /// The default output's volume, 0 to 1 (nil when the device has no volume control).
     static var volume: Float? {
-        get {
-            var a = prop(kAudioHardwareServiceDeviceProperty_VirtualMainVolume, kAudioObjectPropertyScopeOutput)
-            var v = Float32(0)
-            var size = UInt32(MemoryLayout<Float32>.size)
-            return AudioObjectGetPropertyData(defaultOutput, &a, 0, nil, &size, &v) == noErr ? v : nil
-        }
-        set {
-            guard let n = newValue else { return }
-            var a = prop(kAudioHardwareServiceDeviceProperty_VirtualMainVolume, kAudioObjectPropertyScopeOutput)
-            var v = Float32(min(1, max(0, n)))
-            AudioObjectSetPropertyData(defaultOutput, &a, 0, nil, UInt32(MemoryLayout<Float32>.size), &v)
-        }
+        get { volume(of: defaultOutput) }
+        set { if let newValue { _ = setVolume(newValue, on: defaultOutput) } }
+    }
+
+    static func volume(of id: AudioDeviceID) -> Float? {
+        var a = prop(kAudioHardwareServiceDeviceProperty_VirtualMainVolume, kAudioObjectPropertyScopeOutput)
+        var v = Float32(0)
+        var size = UInt32(MemoryLayout<Float32>.size)
+        return AudioObjectGetPropertyData(id, &a, 0, nil, &size, &v) == noErr ? v : nil
+    }
+
+    static func setVolume(_ volume: Float, on id: AudioDeviceID) -> Bool {
+        var a = prop(kAudioHardwareServiceDeviceProperty_VirtualMainVolume, kAudioObjectPropertyScopeOutput)
+        var v = Float32(min(1, max(0, volume)))
+        return AudioObjectSetPropertyData(id, &a, 0, nil, UInt32(MemoryLayout<Float32>.size), &v) == noErr
+    }
+
+    static func restore(_ original: AudioDeviceID, ifUsing address: String) {
+        guard matches(defaultOutput, address: address), original != 0,
+              !matches(original, address: address), devices().contains(original), hasOutput(original) else { return }
+        if setDefault(original) { Log.write("speaker: restored previous output after an unconfirmed handoff") }
     }
 
     static func toSpeakers() -> Bool {

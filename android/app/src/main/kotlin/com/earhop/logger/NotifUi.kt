@@ -36,9 +36,10 @@ object NotifUi {
         val holder = EhState.peers.values.firstOrNull { it.owner && now - it.seenAt < 5000 }?.name
         val auto = ctx.getSharedPreferences("earhop", Context.MODE_PRIVATE).getBoolean("auto", true)
         val isBuds = Earbuds.isBuds(ctx)
-        val fresh = EhState.showEarbudBattery(isBuds, now) && now - EhState.batAt < 60000
+        val (left, right) = EhState.earbudLevels(isBuds, now)
+        val lastReported = isBuds && EhState.lastReportedBudsBattery(now)
         return listOf(EhState.owner, EhState.playing, EhState.stage, EhState.safeMode, EhState.phase, holder, auto, EhState.call,
-            EhState.batA, EhState.batB, EhState.caseLevel(isBuds), fresh, sn?.noise, EhState.aacpClient?.takeIf { it.connected }?.noise(), EhState.lastFailure, isBuds).joinToString("|")
+            left, right, EhState.caseLevel(isBuds), lastReported, sn?.noise, EhState.aacpClient?.takeIf { it.connected }?.noise(), EhState.lastFailure?.forProfile(isBuds), isBuds).joinToString("|")
     }
 
     fun build(ctx: Context): Notification {
@@ -69,14 +70,16 @@ object NotifUi {
             "anc" -> "Noise cancelling"; "ambient" -> "Ambient"; "transparency" -> "Transparency"; "adaptive" -> "Adaptive"
             "off" -> "Noise control off"; else -> null
         }
-        val sub = listOfNotNull(where, word, noiseWord).joinToString(" · ")
-        val note = EhState.lastFailure?.let { "Last switch failed: $it" } ?: EhState.holdReason?.takeIf { !EhState.owner }?.let { "Not switching: $it" }
         val isBuds = Earbuds.isBuds(ctx)
-        val fresh = EhState.showEarbudBattery(isBuds, now) && now - EhState.batAt < 60000
-        fun pct(v: Int) = if (fresh && v >= 0) "$v%" else "-"
-        val caseLevel = EhState.caseLevel(isBuds).takeIf { fresh || !isBuds } ?: -1
+        val (left, right) = EhState.earbudLevels(isBuds, now)
+        val batteryStatus = "Battery last reported".takeIf { isBuds && EhState.lastReportedBudsBattery(now) }
+        val sub = listOfNotNull(where, word, noiseWord, batteryStatus).joinToString(" · ")
+        val note = EhState.lastFailure?.forProfile(isBuds)?.let { "Last switch failed: $it" }
+            ?: EhState.holdReason?.takeIf { !EhState.owner }?.let { "Not switching: $it" }
+        fun pct(v: Int) = if (v >= 0) "$v%" else "-"
+        val caseLevel = EhState.caseLevel(isBuds)
         val batt = listOfNotNull(
-            "L ${pct(EhState.batA)}  R ${pct(EhState.batB)}".takeIf { fresh && (EhState.batA >= 0 || EhState.batB >= 0) },
+            "L ${pct(left)}  R ${pct(right)}".takeIf { left >= 0 || right >= 0 },
             "Case $caseLevel%".takeIf { caseLevel >= 0 },
         ).joinToString("  ")
         val auto = prefs.getBoolean("auto", true)
@@ -90,7 +93,7 @@ object NotifUi {
         val big = RemoteViews(pkg, R.layout.notif_expanded).apply {
             setTextViewText(R.id.n_title, label)
             setTextViewText(R.id.n_sub, if (note != null) "$sub\n$note" else sub)
-            val vals = listOf(EhState.batA.takeIf { fresh } ?: -1, EhState.batB.takeIf { fresh } ?: -1, caseLevel)
+            val vals = listOf(left, right, caseLevel)
             val names = listOf("Left", "Right", "Case")
             val bars = listOf(R.id.n_p0, R.id.n_p1, R.id.n_p2)
             val texts = listOf(R.id.n_b0, R.id.n_b1, R.id.n_b2)

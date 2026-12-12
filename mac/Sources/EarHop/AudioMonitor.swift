@@ -133,6 +133,41 @@ enum AudioMonitor {
     }
 }
 
+/// Tracks the default input only while AirPods are the output. Never changes an input the user selected.
+struct VoiceTypingInput {
+    private var previous: AudioDeviceID?
+    private var selected: AudioDeviceID?
+    private var verified = false
+    private var overridden = false
+
+    mutating func update(enabled: Bool, stereo: Bool, capturing: Bool, current: AudioDeviceID,
+                         currentIsAirPods: Bool, builtIn: AudioDeviceID?, set: (AudioDeviceID) -> Bool) -> Bool {
+        guard enabled else {
+            if let previous, current == selected { _ = set(previous) }
+            self = Self()
+            return false
+        }
+        if let selected {
+            if current == selected {
+                verified = true
+                return stereo
+            }
+            if verified || current != previous {
+                overridden = true
+                previous = nil
+                self.selected = nil
+            }
+            return false
+        }
+        guard stereo, !capturing, !overridden, currentIsAirPods, let builtIn, set(builtIn) else {
+            return stereo && current == builtIn
+        }
+        previous = current
+        selected = builtIn
+        return false
+    }
+}
+
 /// Pause and play for the Mac. The Play/Pause key is a toggle: pressing it when the audio is already paused starts it
 /// again, on the speakers once the earbuds are gone. So EarHop only sends explicit Pause and Play commands through the
 /// system media service; they cannot restart paused audio.
@@ -148,6 +183,40 @@ enum MediaControl {
               let p = dlsym(h, "MRMediaRemoteSendCommand") else { return nil }
         return unsafeBitCast(p, to: SendFn.self)
     }()
+    private typealias NowPlayingPID = @convention(c) (DispatchQueue, @escaping @convention(block) (pid_t) -> Void) -> Void
+    private static let playerPID: NowPlayingPID? = {
+        guard let library = dlopen("/System/Library/PrivateFrameworks/MediaRemote.framework/MediaRemote", RTLD_NOW),
+              let symbol = dlsym(library, "MRMediaRemoteGetNowPlayingApplicationPID") else { return nil }
+        return unsafeBitCast(symbol, to: NowPlayingPID.self)
+    }()
+    private typealias NowPlayingActivity = @convention(c) (DispatchQueue, @escaping @convention(block) (Bool) -> Void) -> Void
+    private static let playerPlaying: NowPlayingActivity? = {
+        guard let library = dlopen("/System/Library/PrivateFrameworks/MediaRemote.framework/MediaRemote", RTLD_NOW),
+              let symbol = dlsym(library, "MRMediaRemoteGetNowPlayingApplicationIsPlaying") else { return nil }
+        return unsafeBitCast(symbol, to: NowPlayingActivity.self)
+    }()
+
+    static func readPlayerPlaying(app: String, finished: @escaping (Bool) -> Void) {
+        guard let playerPlaying else { return }
+        playerPID?(.main) { pid in
+            guard pid > 0, NSRunningApplication(processIdentifier: pid)?.bundleIdentifier == app else { return }
+            playerPlaying(.main, finished)
+        }
+    }
+
+    private static var callPlayerPID: pid_t?
+    static func rememberCallPlayer(_ ticket: Int) {
+        callPlayerPID = nil
+        playerPID?(.main) { pid in
+            if generation == ticket, pid > 0 { callPlayerPID = pid }
+        }
+    }
+
+    static func otherPlaybackSincePause() -> Bool {
+        let outputs = SoundFilter.fixedPairPlayback(AudioMonitor.outputApps() ?? [])
+        return !PausedApps.playing(outputs, paused: pausedApps).isEmpty
+    }
+
     private static let play: Int32 = 0, pause: Int32 = 1
 
     static var useKeyOnly = false
@@ -172,6 +241,19 @@ enum MediaControl {
         return generation
     }
 
+    static func recordWearPause(sources: [String], at: Date) -> Int {
+        generation += 1
+        pausedApps = Set(sources)
+        pausedAt = at
+        return generation
+    }
+
+    static func finishWearResume(_ ticket: Int) {
+        guard generation == ticket else { return }
+        generation += 1
+        remember(paused: false)
+    }
+
     static func canResumeAfterAudioRouteChange(_ ticket: Int) -> Bool {
         generation == ticket && lastMediaKeyAt <= pausedAt
     }
@@ -185,53 +267,90 @@ enum MediaControl {
 
     static let kasetBundleIdentifier = "com.sertacozercan.Kaset"
 
-    static func resumeAfterCall(_ ticket: Int, kasetPID: pid_t?, routeReady: @escaping () -> Bool) -> Bool {
-        if let kasetPID, canResumeAfterAudioRouteChange(ticket) {
-            sendKasetCommand(0x706C6179, to: kasetPID, stillNeeded: { // play
-                canResumeAfterAudioRouteChange(ticket) && !isPlaying() && routeReady()
-            }) { status in
-                guard canResumeAfterAudioRouteChange(ticket) && routeReady() else { return }
-                if status == noErr {
-                    Log.write("media: sent Play directly to Kaset after call")
-                    generation += 1
-                    remember(paused: false)
-                } else if !isPlaying() {
-                    _ = resumeAfterAudioRouteChange(ticket)
+    static func resumeAfterCall(_ ticket: Int, kaset: KasetPlayback?, browser: PlaybackFocus.BrowserPlayback?,
+                                pausedSince: Date, routeReady: @escaping () -> Bool) -> Bool {
+        if let browser {
+            guard canResumeAfterAudioRouteChange(ticket), !isPlaying(), routeReady() else { return false }
+            browser.resume(pausedSince: pausedSince) { requested in
+                if requested {
+                    Log.write("media: requested Play on the interrupted browser video after call")
+                    if canResumeAfterAudioRouteChange(ticket) { remember(paused: false) }
+                } else {
+                    Log.write("media: post-call browser resume skipped because the interrupted video was no longer available")
+                }
+            }
+            return false
+        }
+        if let kaset, canResumeAfterAudioRouteChange(ticket) {
+            readKasetPlayback { current in
+                guard current?.canResume(kaset) == true else {
+                    Log.write("media: post-call Kaset resume skipped because the track or player changed")
+                    return
+                }
+                sendKasetCommand(0x706C6179, to: kaset.pid, stillNeeded: { // play
+                    canResumeAfterAudioRouteChange(ticket) && !isPlaying() && routeReady()
+                }) { status in
+                    guard canResumeAfterAudioRouteChange(ticket) && routeReady() else { return }
+                    if status == noErr {
+                        Log.write("media: sent Play directly to the interrupted Kaset track after call")
+                        generation += 1
+                        remember(paused: false)
+                    }
                 }
             }
             return true
         }
-        let sources = pausedApps
-        guard resumeAfterAudioRouteChange(ticket) else { return false }
-        let resumedGeneration = generation
-        let resumedAt = Date()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
-            guard generation == resumedGeneration, lastMediaKeyAt <= resumedAt,
-                  !isPlaying(), routeReady() else { return }
-            let current = SoundFilter.fixedPairPlayback(AudioMonitor.outputApps() ?? [])
-            guard !sources.isEmpty, !current.isEmpty,
-                  PausedApps.playing(current, paused: sources).isEmpty else { return }
-            Log.write("media: retrying Play after call on the same output source")
-            _ = command(play, wantPlaying: true, explicitOnly: true)
+        guard let expected = callPlayerPID, let playerPID else {
+            Log.write("media: post-call resume skipped because the interrupted player could not be identified")
+            return false
+        }
+        playerPID(.main) { current in
+            guard current == expected, canResumeAfterAudioRouteChange(ticket), !otherPlaybackSincePause(),
+                  !isPlaying(), routeReady() else {
+                Log.write("media: post-call resume skipped because playback or the route changed")
+                return
+            }
+            _ = resumeAfterAudioRouteChange(ticket)
         }
         return true
     }
 
+    struct KasetPlayback {
+        let pid: pid_t
+        let playing: Bool
+        let track: String?
+
+        func canResume(_ interrupted: Self) -> Bool {
+            !playing && interrupted.playing && pid == interrupted.pid && track != nil && track == interrupted.track
+        }
+    }
+
     static func kasetIsPlaying(_ finished: @escaping (Bool) -> Void) {
+        readKasetPlayback { finished($0?.playing == true) }
+    }
+
+    static func readKasetPlayback(_ finished: @escaping (KasetPlayback?) -> Void) {
         guard let player = NSRunningApplication.runningApplications(withBundleIdentifier: kasetBundleIdentifier).first else {
-            finished(false)
+            finished(nil)
             return
         }
         let pid = player.processIdentifier
         DispatchQueue.global(qos: .userInitiated).async {
             let target = NSAppleEventDescriptor(processIdentifier: pid)
+            guard AEDeterminePermissionToAutomateTarget(target.aeDesc, 0x4B617374, 0x696E666F, false) == noErr else {
+                DispatchQueue.main.async { finished(nil) }
+                return
+            }
             let event = NSAppleEventDescriptor(eventClass: 0x4B617374, eventID: 0x696E666F, targetDescriptor: target,
                                                returnID: AEReturnID(kAutoGenerateReturnID), transactionID: AETransactionID(kAnyTransactionID))
             let reply = try? event.sendEvent(options: [.waitForReply, .neverInteract], timeout: 1)
             let json = reply?.paramDescriptor(forKeyword: AEKeyword(keyDirectObject))?.stringValue?.data(using: .utf8)
             let state = json.flatMap { (try? JSONSerialization.jsonObject(with: $0)) as? [String: Any] }
-            let playing = state?["isPlaying"] as? Bool == true
-            DispatchQueue.main.async { finished(playing) }
+            let track = (state?["currentTrack"] as? [String: Any])?["videoId"] as? String
+            let playback = (state?["isPlaying"] as? Bool).map {
+                KasetPlayback(pid: pid, playing: $0, track: track?.isEmpty == false ? track : nil)
+            }
+            DispatchQueue.main.async { finished(playback) }
         }
     }
 
@@ -275,7 +394,7 @@ enum MediaControl {
 
     private static var lastActionSeen = Date.distantPast
 
-    private static var lastMediaKeyAt: Date {
+    static var lastMediaKeyAt: Date {
         let type = CGEventType(rawValue: 14) ?? .keyDown
         return Date().addingTimeInterval(-CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: type))
     }
@@ -435,7 +554,7 @@ enum SoundFilter {
     ]
 
     static func fixedPairPlayback(_ apps: [String]) -> [String] {
-        playback(apps).filter { !fixedPairSystemSounds.contains($0) }
+        playback(apps).filter { app in !fixedPairSystemSounds.contains { $0.caseInsensitiveCompare(app) == .orderedSame } }
     }
 
     /// Apps that never switch the earbuds (Settings, Switching). An app counts as ignored with its helper processes:

@@ -12,11 +12,17 @@ enum Notifier {
                                     withCompletionHandler done: @escaping (UNNotificationPresentationOptions) -> Void) {
             if #available(macOS 11.0, *) { done([.banner, .list, .sound]) } else { done([.alert, .sound]) }
         }
-        /// Clicking a "file received" notification shows the file in Finder.
+        /// Received files open on click and can also be revealed in Finder.
         func userNotificationCenter(_ c: UNUserNotificationCenter, didReceive r: UNNotificationResponse,
                                     withCompletionHandler done: @escaping () -> Void) {
-            if let p = r.notification.request.content.userInfo["file"] as? String, FileManager.default.fileExists(atPath: p) {
-                DispatchQueue.main.async { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: p)]) }
+            if let path = r.notification.request.content.userInfo["file"] as? String,
+               [UNNotificationDefaultActionIdentifier, "EARHOP_OPEN_FILE", "EARHOP_REVEAL_FILE"].contains(r.actionIdentifier) {
+                let reveal = r.actionIdentifier == "EARHOP_REVEAL_FILE"
+                DispatchQueue.main.async {
+                    Notifier.openFile(URL(fileURLWithPath: path), reveal: reveal)
+                    done()
+                }
+                return
             }
             done()
         }
@@ -30,6 +36,10 @@ enum Notifier {
     static func requestAuth() {
         let c = UNUserNotificationCenter.current()
         c.delegate = presenter
+        c.setNotificationCategories([UNNotificationCategory(identifier: "EARHOP_RECEIVED_FILE", actions: [
+                UNNotificationAction(identifier: "EARHOP_OPEN_FILE", title: "Open", options: [.foreground]),
+                UNNotificationAction(identifier: "EARHOP_REVEAL_FILE", title: "Show in Finder", options: [.foreground])
+            ], intentIdentifiers: [])])
         c.requestAuthorization(options: [.alert, .sound]) { ok, err in
             c.getNotificationSettings { s in
                 allowed = s.authorizationStatus == .authorized || s.authorizationStatus == .provisional
@@ -38,11 +48,36 @@ enum Notifier {
             }
         }
     }
+    static func moved(to name: String, token: String) {
+        let center = UNUserNotificationCenter.current()
+        let id = "earhop.move.\(token)"
+        center.getDeliveredNotifications { notifications in
+            center.removeDeliveredNotifications(withIdentifiers: notifications.map(\.request.identifier).filter {
+                $0.hasPrefix("earhop.move.") && $0 != id
+            })
+        }
+        let content = UNMutableNotificationContent()
+        content.title = "Moved to \(name)"
+        center.add(UNNotificationRequest(identifier: id, content: content, trigger: nil))
+        DispatchQueue.main.asyncAfter(deadline: .now() + 20) { center.removeDeliveredNotifications(withIdentifiers: [id]) }
+    }
+
+    static func openFile(_ url: URL, reveal: Bool = false) {
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            post("File unavailable", "\(url.lastPathComponent) may have been moved or deleted.")
+            return
+        }
+        if reveal || !NSWorkspace.shared.open(url) { NSWorkspace.shared.activateFileViewerSelecting([url]) }
+    }
+
     /// `id`: a notification with the same id replaces the previous one, so a series (earbud switches) does not pile up.
     static func post(_ title: String, _ body: String, file: URL? = nil, id: String? = nil) {
         let c = UNMutableNotificationContent()
         c.title = title; c.body = body; c.sound = sound ? .default : nil
-        if let file { c.userInfo = ["file": file.path] }
+        if let file {
+            c.categoryIdentifier = "EARHOP_RECEIVED_FILE"
+            c.userInfo = ["file": file.path]
+        }
         UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: id ?? UUID().uuidString, content: c, trigger: nil)) { err in
             if let err { Log.write("notifications: could not show \"\(title)\": \(err.localizedDescription)") }
         }
@@ -76,13 +111,27 @@ enum HotKey {
 }
 
 enum Setup {
-    struct Found { let name: String; let address: String; let model: Int? }
+    struct Found {
+        let name: String
+        let address: String
+        let model: Int?
+        let firmware: String?
+
+        var airPodsModel: String? {
+            switch model {
+            case 0x2014: return "AirPods Pro 2 (Lightning)"
+            case 0x2024: return "AirPods Pro 2 (USB-C)"
+            case let id?: return String(format: "Bluetooth model 0x%04X", id)
+            case nil: return nil
+            }
+        }
+    }
 
     /// Finds the currently connected AirPods through system_profiler.
-    static func detectConnectedAirPods(nameContains: String = "airpods") -> Found? {
+    static func detectConnectedAirPods(nameContains: String = "airpods", address: String? = nil) -> Found? {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/sbin/system_profiler")
-        p.arguments = ["SPBluetoothDataType", "-json"]
+        p.arguments = ["SPBluetoothDataType", "-json", "-detailLevel", "full", "-timeout", "5"]
         let out = Pipe()
         p.standardOutput = out
         p.standardError = Pipe()
@@ -93,11 +142,14 @@ enum Setup {
               let top = (root["SPBluetoothDataType"] as? [[String: Any]])?.first,
               let connected = top["device_connected"] as? [[String: Any]] else { return nil }
         for entry in connected {
-            for (name, v) in entry where name.localizedCaseInsensitiveContains(nameContains) {
+            for (name, v) in entry where address != nil || name.localizedCaseInsensitiveContains(nameContains) {
                 guard let d = v as? [String: Any], let addr = d["device_address"] as? String else { continue }
+                let normalized = addr.lowercased().replacingOccurrences(of: ":", with: "-")
+                if let address, address.lowercased().replacingOccurrences(of: ":", with: "-") != normalized { continue }
                 var model: Int?
                 if let pid = d["device_productID"] as? String { model = Int(pid.replacingOccurrences(of: "0x", with: ""), radix: 16) }
-                return Found(name: name, address: addr.lowercased().replacingOccurrences(of: ":", with: "-"), model: model)
+                let firmware = (d["device_firmwareVersion"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                return Found(name: name, address: normalized, model: model, firmware: firmware?.isEmpty == false ? firmware : nil)
             }
         }
         return nil

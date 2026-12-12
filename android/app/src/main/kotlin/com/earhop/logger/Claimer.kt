@@ -152,6 +152,20 @@ class Claimer(
         }.getOrDefault(false)
     }
 
+    @SuppressLint("MissingPermission")
+    fun requestCallLink(filter: String) {
+        val proxy = headset() ?: return
+        val device = find(filter) ?: return
+        runCatching {
+            if (proxy.getConnectionState(device) != android.bluetooth.BluetoothProfile.STATE_DISCONNECTED) return
+            val connect = android.bluetooth.BluetoothHeadset::class.java.getMethod("connect", BluetoothDevice::class.java)
+            EhLog.w("claim: call link connect returned ${connect.invoke(proxy, device)}")
+        }.onFailure {
+            val cause = it.cause ?: it
+            EhLog.w("claim: call link request unavailable (${cause.javaClass.simpleName})")
+        }
+    }
+
     /** true or false when the call ran, null when the phone blocked it and root is not in use. */
     fun take(filter: String): Boolean? = withRoot("connect", filter)
     fun release(filter: String): Boolean? {

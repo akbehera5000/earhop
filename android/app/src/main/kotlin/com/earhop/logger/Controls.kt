@@ -67,6 +67,7 @@ class ControlColors(val text: Int, val sub: Int, val fill: Int, val line: Int, v
 class NoiseSelector(ctx: Context, private val density: Float, private val c: ControlColors,
                     /** Galaxy Buds by default; AirPods pass ["off", "anc", "transparency", "adaptive"]. */
                     val modes: List<String> = listOf("anc", "off", "ambient"),
+                    private val confirmedOnly: Boolean = false,
                     private val onPick: (String) -> Unit) : View(ctx) {
     private val labels = modes.map {
         when (it) {
@@ -92,6 +93,8 @@ class NoiseSelector(ctx: Context, private val density: Float, private val c: Con
     private var press = 0f
     private var anim: ValueAnimator? = null
     var enabledChoice = true
+    var unavailableMode: String? = null
+        set(value) { if (field != value) { field = value; invalidate() } }
 
     init {
         isFocusable = true
@@ -104,7 +107,7 @@ class NoiseSelector(ctx: Context, private val density: Float, private val c: Con
         if (m == mode) return
         mode = m
         contentDescription = "Noise control: ${words.getOrElse(i) { "unknown" }}"
-        if (i < 0) { pos = -1f; invalidate(); return }
+        if (i < 0) { anim?.cancel(); pos = -1f; invalidate(); return }
         if (pos < 0 || !animate || !isShown) { pos = i.toFloat(); invalidate(); return }
         anim?.cancel()
         anim = Motion.spring(pos, i.toFloat()) { pos = it; invalidate() }
@@ -142,8 +145,9 @@ class NoiseSelector(ctx: Context, private val density: Float, private val c: Con
         }
         for (i in modes.indices) {
             val near = pos >= 0 && Math.abs(pos - i) < 0.5f
-            icon(cv, i, cx(i.toFloat()), cy, if (near) c.onSelected else c.text)
-            label.color = if (enabledChoice) c.text else c.sub
+            val available = enabledChoice && modes[i] != unavailableMode
+            icon(cv, i, cx(i.toFloat()), cy, if (near) c.onSelected else if (available) c.text else c.sub)
+            label.color = if (available) c.text else c.sub
             labels[i].forEachIndexed { n, line -> cv.drawText(line, cx(i.toFloat()), cy + r + dp(22f) + n * dp(17f), label) }
         }
     }
@@ -191,14 +195,17 @@ class NoiseSelector(ctx: Context, private val density: Float, private val c: Con
         when (e.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 pressed = modes.indices.minByOrNull { Math.abs(e.x - cx(it.toFloat())) }!!
-                if (Math.abs(e.x - cx(pressed.toFloat())) > r * 1.6f) { pressed = -1; return false }
+                if (modes[pressed] == unavailableMode || Math.abs(e.x - cx(pressed.toFloat())) > r * 1.6f) { pressed = -1; return false }
                 parent?.requestDisallowInterceptTouchEvent(true)
                 pressAnim(1f)
             }
             MotionEvent.ACTION_UP -> {
                 val i = pressed
                 pressAnim(0f)
-                if (i >= 0 && modes[i] != mode) { performHapticFeedback(android.view.HapticFeedbackConstants.VIRTUAL_KEY); setMode(modes[i]); onPick(modes[i]) }
+                if (i >= 0 && modes[i] != mode && modes[i] != unavailableMode) {
+                    performHapticFeedback(android.view.HapticFeedbackConstants.VIRTUAL_KEY)
+                    chooseMode(modes[i])
+                }
                 performClick()
             }
             MotionEvent.ACTION_CANCEL -> { pressAnim(0f); pressed = -1 }
@@ -211,17 +218,21 @@ class NoiseSelector(ctx: Context, private val density: Float, private val c: Con
     // Accessibility: one action per mode.
     override fun onInitializeAccessibilityNodeInfo(info: AccessibilityNodeInfo) {
         super.onInitializeAccessibilityNodeInfo(info)
-        if (enabledChoice) modes.forEachIndexed { i, _ ->
-            info.addAction(AccessibilityNodeInfo.AccessibilityAction(1000 + i, words[i]))
+        if (enabledChoice) modes.forEachIndexed { i, mode ->
+            if (mode != unavailableMode) info.addAction(AccessibilityNodeInfo.AccessibilityAction(1000 + i, words[i]))
         }
     }
 
     override fun performAccessibilityAction(action: Int, args: Bundle?): Boolean {
         val mode = modes.getOrNull(action - 1000)
-        if (!enabledChoice || mode == null) return super.performAccessibilityAction(action, args)
-        setMode(mode)
-        onPick(mode)
+        if (!enabledChoice || mode == null || mode == unavailableMode) return super.performAccessibilityAction(action, args)
+        chooseMode(mode)
         return true
+    }
+
+    private fun chooseMode(mode: String) {
+        if (!confirmedOnly) setMode(mode)
+        onPick(mode)
     }
 }
 
@@ -335,7 +346,7 @@ class EqButtons(ctx: Context, private val density: Float, private val c: Control
             MotionEvent.ACTION_UP -> {
                 val i = pressed
                 pressAnim(0f)
-                if (i >= 0 && i != index) { performHapticFeedback(android.view.HapticFeedbackConstants.VIRTUAL_KEY); setIndex(i); onPick(i) }
+                if (i >= 0 && i != index) { performHapticFeedback(android.view.HapticFeedbackConstants.VIRTUAL_KEY); onPick(i) }
                 performClick()
             }
             MotionEvent.ACTION_CANCEL -> { pressAnim(0f); pressed = -1 }

@@ -22,6 +22,7 @@ final class AppState: ObservableObject {
     @Published var wornAirPod: Beacon.Side?
     @Published var airPodsInCase: Set<Beacon.Side> = []
     @Published var owner = false
+    @Published var earbudsPinned = false
     @Published var peers: [Controller.PeerInfo] = []
     /// Not published: a log line every few milliseconds redrew the popover and Settings each time. The Activity page
     /// reads it on its own refresh.
@@ -31,6 +32,7 @@ final class AppState: ObservableObject {
     @Published var phase: HandoffPhase = .idle
     @Published var stage: HandoffStage?
     @Published var holdReason: String?
+    @Published var audioMoveBanner: (device: String, token: String)?
     @Published var lastFailure: String?
     @Published var earReading = EarReading.unknown
     /// The other device that holds the earbuds right now, if any.
@@ -43,10 +45,66 @@ final class AppState: ObservableObject {
     /// True while EarHop has moved the sound to the Mac's speakers because the earbuds are out (speaker fallback).
     @Published var onSpeaker = false
     @Published var playingApps: [String] = []
+    @Published var earbudPicturePlaying = false
+    @Published var peerBudsPresentation: PeerBudsPresentation?
     @Published var airPodsConnected = false
-    @Published var battery: (Int, Int)?
-    var visibleAirPodsBattery: (Int, Int)? { airPodsConnected ? battery : nil }
+    @Published var airPodsInfo: Setup.Found?
+    @Published var airPodsRoute: (device: String, kind: String, at: Date)?
+    @Published var localAirPodsRoute: String?
+    var airPodsCaseReadAt: Date?
+    @Published var airPodsCaseEstimated = false
+    var airPodsRouteText: String {
+        if owner, localAirPodsRoute == "stereo" { return "This Mac · Stereo verified" }
+        if !owner, let route = airPodsRoute, route.device == holder, Date().timeIntervalSince(route.at) < 20 {
+            let kind = route.kind == "call" ? "Call audio verified"
+                : route.kind == "media" ? "Media route selected" : "Stereo verified"
+            return "\(DeviceName.pretty(route.device)) · \(kind)"
+        }
+        if owner { return "This Mac · Audio route unverified" }
+        if let holder { return "\(DeviceName.pretty(holder)) · Audio route unverified" }
+        return "No AirPods audio route"
+    }
+    @Published var voiceTypingStereoReady = false
+    @Published var airPodsBeaconBattery: (Int, Int)?
     @Published var caseBattery: Int?
+
+    func airPodsBatteryPart(left: Bool) -> (level: Int, source: String, at: Date?, charging: Bool)? {
+        guard airPodsConnected else { return nil }
+        if owner, let local = pods.map({ left ? $0.left : $0.right }), local >= 0 {
+            return (local, "From macOS · Report time unavailable", nil, false)
+        }
+        if let peer = visibleRemoteBattery, Date().timeIntervalSince(peer.at) < 120 {
+            let level = left ? peer.l : peer.r
+            let at = left ? peer.airPodsLeftAt : peer.airPodsRightAt
+            if level >= 0 {
+                let charging = (left ? peer.cl : peer.cr) && at.map { Date().timeIntervalSince($0) < 120 } == true
+                return (level, "Last reported by \(DeviceName.pretty(peer.dev))", at, charging)
+            }
+            if at != nil { return nil }
+        }
+        if let level = airPodsBeaconBattery.map({ left ? $0.0 : $0.1 }), level >= 0 {
+            return (level, "Bluetooth estimate", nil, false)
+        }
+        return nil
+    }
+
+    var airPodsCaseCharging: Bool {
+        guard !owner, !airPodsCaseEstimated, let level = caseBattery, let peer = visibleRemoteBattery,
+              let at = airPodsCaseReadAt, Date().timeIntervalSince(at) < 120,
+              Date().timeIntervalSince(peer.at) < 120 else { return false }
+        return peer.c == level && peer.cc
+    }
+
+    var airPodsBatteryNote: String? {
+        var notes: [String] = []
+        for left in [true, false] {
+            if let source = airPodsBatteryPart(left: left)?.source, !source.hasPrefix("From macOS") {
+                notes.append("\(left ? "Left" : "Right") · \(source)")
+            }
+        }
+        if caseBattery != nil { notes.append(airPodsCaseEstimated ? "Case Bluetooth estimate" : "Case last reported") }
+        return notes.isEmpty ? nil : notes.joined(separator: " · ")
+    }
     /// AirPods connected to this Mac: exact battery from macOS (AirPodsControl).
     @Published var pods: AirPodsControl.State?
     /// Earbud battery levels shared by the device that holds the earbuds (a "batt" message), for the picture here.
@@ -55,9 +113,31 @@ final class AppState: ObservableObject {
         guard let r = remoteBattery, r.fresh, r.profile == cfg.earbuds, r.dev == holder else { return nil }
         return r
     }
+    var remoteAirPodsModeNote: String? {
+        guard !cfg.isBuds, !owner, let r = visibleRemoteBattery,
+              Date().timeIntervalSince(r.at) < 120, let mode = r.airPodsMode else { return nil }
+        return "\(mode) · Last reported by \(DeviceName.pretty(r.dev))"
+    }
+    @Published var budsBatterySender: String?
+    var displayedRemoteBattery: RemoteBattery? {
+        guard cfg.isBuds else { return visibleRemoteBattery }
+        guard !owner, let r = remoteBattery, r.fresh, r.profile == "buds", r.dev == budsBatterySender else { return nil }
+        return r
+    }
     @Published var budsStatus = "off"
     @Published var keysAllowed = true
     @Published var buds = BudsProtocol.State()
+    @Published var budsSettingsNote: String?
+    @Published var budsSettingsPending = false
+    @Published var budsBatteryLive = false
+    @Published var budsCaseLevel = -1
+    var budsBatteryNote: String? {
+        if let r = displayedRemoteBattery { return "Last reported by \(DeviceName.pretty(r.dev))" }
+        if owner && budsConnected && budsCaseLevel >= 0 && (!buds.caseLive || !budsBatteryLive) { return "Case last reported" }
+        return nil
+    }
+    @Published var budsFitActive = false
+    @Published var budsFitMessage = ""
     @Published var budsFindActive = false
     @Published var budsFindMessage = ""
     /// Set by the app; the Buds views call its commands directly.
@@ -103,7 +183,6 @@ final class AppState: ObservableObject {
     var switchPaused: Bool { switchPausedUntil > Date() }
     @Published var wifiLive = false
     @Published var discovered: [String] = []
-    var onUndo: (() -> Void)?
     var onClearSafe: (() -> Void)?
     var onDetect: (() -> Void)?
     @Published var paired: [BlueUtil.Paired] = []
@@ -126,6 +205,7 @@ final class AppState: ObservableObject {
     var onSleep: ((Int) -> Void)?
     var onTake: (() -> Void)?
     var onRelease: (() -> Void)?
+    var onPin: ((Bool) -> Void)?
     var onRestart: (() -> Void)?
     var onOpenSettings: (() -> Void)?
     /// Asks the Settings window to show a page (set by the popover or another page; cleared once shown).
@@ -205,6 +285,9 @@ struct RemoteBattery {
     var dev: String
     var at: Date
     var profile: String
+    var airPodsMode: String? = nil
+    var airPodsLeftAt: Date? = nil
+    var airPodsRightAt: Date? = nil
     /// Fresh enough to show: from the last 10 minutes.
     var fresh: Bool { Date().timeIntervalSince(at) < 600 }
 }

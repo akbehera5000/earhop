@@ -256,17 +256,18 @@ class Receipts {
     }
 
     fun sentAt(id: String): Long? = entries[id]?.sentAt
+    fun isClipboard(id: String): Boolean = entries[id]?.lifetime == ClipCodec.MAX_AGE_MS
 
     /** "Delivered to Mac ✓, Tablet ✓", plus who is still waited for or did not answer. */
-    @Synchronized fun words(id: String, now: Long, pretty: (String) -> String): String {
+    @Synchronized fun words(id: String, now: Long, pretty: (String) -> String, clipboard: Boolean = false): String {
         val e = entries[id] ?: return ""
         val rest = (e.targets - e.delivered - e.stale).sorted()
         val over = now - e.sentAt >= e.lifetime
         val parts = ArrayList<String>()
-        if (e.delivered.isNotEmpty()) parts += "Delivered to " + e.delivered.sorted().joinToString(", ") { pretty(it) + " ✓" }
+        if (e.delivered.isNotEmpty()) parts += (if (clipboard) "Ready to paste on " else "Delivered to ") + e.delivered.sorted().joinToString(", ") { pretty(it) + " ✓" }
         if (e.stale.isNotEmpty()) parts += "newer clipboard on " + e.stale.sorted().joinToString(", ", transform = pretty)
-        if (rest.isNotEmpty()) parts += (if (over) "not delivered to " else "sending to ") + rest.joinToString(", ") { pretty(it) }
-        if (parts.isEmpty()) return ""
+        if (rest.isNotEmpty()) parts += (if (over) "not delivered to " else if (clipboard) "waiting for " else "sending to ") + rest.joinToString(", ") { pretty(it) }
+        if (parts.isEmpty()) return if (!clipboard) "" else if (over) "Not delivered" else "Waiting for a device"
         parts[0] = parts[0].replaceFirstChar { it.uppercase() }
         return parts.joinToString("; ")
     }
@@ -280,7 +281,18 @@ class Receipts {
  */
 object ClipRoute {
     private val large = setOf("image", "diag")
-    fun isDeviceControl(kind: String) = kind == "airpods-case" || kind == "airpods-release" || kind == EarbudSelection.KIND
+    fun replaceable(kind: String) = kind in setOf(EarbudSelection.KIND, BudsPresentation.KIND,
+        "settings", "airpods-case", "airpods-route", "batt", "vol")
+
+    fun urgentHandoff(kind: String) = kind in setOf("airpods-release", "buds-release", "earbuds-pin", "audio-move")
+
+    fun logChannel(kind: String) = when {
+        isDeviceControl(kind) || kind in setOf("settings", "hello", "batt", "vol", "diag", "diag-req") -> "peer control"
+        kind == "file receipt" -> "file"
+        else -> "clip"
+    }
+
+    fun isDeviceControl(kind: String) = kind == BudsPresentation.KIND || kind == "audio-move" || kind == "airpods-case" || kind == "airpods-route" || kind == "airpods-release" || kind == "buds-release" || kind == "earbuds-pin" || kind == EarbudSelection.KIND
     fun plan(kind: String, size: Int, mode: String, wanted: Set<String>, ble: Set<String>, wifi: Set<String>, maxBle: Int): Pair<Set<String>, Set<String>> {
         val fits = size <= maxBle || kind == "text" && size <= ClipChunks.MAX_FRAME
         val b = wanted intersect ble
@@ -290,7 +302,8 @@ object ClipRoute {
             kind in large && mode == "ble" -> if (fits && b.isNotEmpty()) Pair(b, emptySet()) else Pair(emptySet(), w)
             kind in large -> Pair(if (fits) b - w else emptySet(), w)
             !fits -> Pair(emptySet(), w)
-            isDeviceControl(kind) && mode == "both" -> Pair(b, w)
+            (kind == "earbuds-pin" || kind == BudsPresentation.KIND) && mode == "both" -> Pair(b - w, w)
+            (isDeviceControl(kind) || kind == "settings" || kind == "batt") && mode == "both" -> Pair(b, w)
             mode == "ble" -> Pair(b, if (b.isEmpty()) w else emptySet())
             else -> Pair(b, w - b)
         }
@@ -336,12 +349,15 @@ class BleHealth {
 }
 
 object ClipRules {
+    fun waitingForPairing(bonded: Boolean, writing: Boolean, timedOut: Boolean) = !bonded && writing && timedOut
+
     /** Android clears the clipboard one hour after the last copy; a "copy" seen right then is that clear. Pure, tested. */
     fun isAutoClear(now: Long, lastChange: Long) = lastChange > 0 && now - lastChange in 3_590_000L..3_630_000L
 }
 
 /** The current text remains eligible for delivery while a peer reconnects. A newer clipboard item replaces it. */
-internal class TextDelivery(val id: String, val frame: ByteArray, val created: Long, val sensitive: Boolean = false) {
+internal class TextDelivery(val id: String, val frame: ByteArray, val created: Long, val sensitive: Boolean = false,
+                            val kind: String = "text") {
     private val resolved = HashSet<String>()
     private val tried = HashMap<String, Long>()
 

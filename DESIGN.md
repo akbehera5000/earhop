@@ -1,14 +1,19 @@
 # EarHop design contract
 
-EarHop helps one person move earbuds, clipboard items and files among their own devices. Prioritize seeing who holds the earbuds, taking or releasing them, and confirming where a transfer went. Keep the same feature names and progress, failure and recovery semantics across clients. Preserve EarHop's monochrome controls, recognizable earbud illustrations and status outlines. Keep decorative color in backgrounds. Avoid decorative glass over broad content, color-only status and layouts borrowed from another platform.
+EarHop helps one person move earbuds, clipboard items and files among their own devices. Prioritize seeing who holds the earbuds, taking or releasing them, and confirming where a transfer went. Keep the same feature names and progress, failure and recovery semantics across clients. In the existing switching status, explain when playback stays local because the earbuds are out or wear is unknown. Preserve EarHop's monochrome controls, recognizable earbud illustrations and status outlines. Keep decorative color in backgrounds. Avoid decorative glass over broad content, color-only status and layouts borrowed from another platform. Bluetooth connection and actual playback output are separate states. Show speaker fallback after route confirmation. Use the existing handoff status to explain waits for wear or fresh playback.
 
 ## Android
+
+- The dedicated tablet build uses the existing Compatibility page. Show Vector scope separately from a live direct AirPods report. Provide the local enable, disable, and restart actions. Keep the BLE advertising capacity message in Connections, since receiving peer status and sending an advertisement can fail independently.
 
 - In landscape with a smallest width of at least 600dp and available width of at least 840dp, the left column pairs the case animation with live sound controls for the active earbuds. Keep frequently used sound, touch and local locator controls beside the case. Advanced settings stay on Buds. Portrait and phone layouts retain their existing controls and placement.
 
 - Home is for current earbud ownership and quick actions. Buds is for the selected pair, sound, battery and locator. Clipboard puts sharing and recent copies ahead of configuration. Transfers owns file selection, queue and history. Devices opens on paired devices, with separate Pairing and Connections pages.
+- Wear & playback contains the voice-typing stereo toggle on devices with the compatible EarHop Keyboard. Its description identifies the on-device dictation it controls.
 - Settings indexes Switching, Wear & playback, Clipboard settings, Pairing and Connections, then device-local Appearance, Permissions, Shortcuts, Backup and Support. Feature tabs link to these same pages. Back from a detail page returns to its entry point and scroll position.
 - The rooted owner profile can open Compatibility under This device. Show Vector setup separately from the live AirPods channel. Keep explicit enable, disable and Bluetooth restart controls above the manual steps. Compatibility is device-local and is never applied automatically.
+- AirPods status lives with battery on Buds and in Mac Earbuds settings. Label the audio route as verified, selected or unverified. Show the source per battery component, distinguish missing report times from the case level last seen, and keep handoff errors on the corresponding earbud pair. Local model and firmware belong in the Mac's AirPods information group.
+- Android AirPods Settings groups the verified sound and stem controls, with existing sheets for EQ, chime level and timing choices. Battery care owns optional estimates, charge alerts and reset, separate from hardware sound settings.
 - The floating tab bar and compact scroll header share the existing AGSL backdrop renderer in `NavGlass`. Only the tab bar observes device light. Both sample the current app region and draw controls above the optical pass. Surfaces with labels, forms or long lists use graphite or porcelain cards. Unsupported devices use the solid tinted fallback.
 - Android segmented controls reuse the same optical pass through `GlassSegments`. The high-contrast selection follows a drag, commits on release and slides to a tapped option. Focusable labels remain above the lens and the multi-row layout stays available for larger text.
 
@@ -30,13 +35,21 @@ EarHop helps one person move earbuds, clipboard items and files among their own 
 
 ### Earbuds selection
 
+On macOS and Android, show a closed case with the earbuds hidden when the active pair is disconnected from all devices. During an active handoff or connection, keep the normal placement. The closed case is an illustration of the disconnected state. For a connected pair, both platforms follow the current owner’s placement and routed playback. Unknown wear stays neutral, and idle earbuds stay still. Match the motion timing on both platforms and reserve space around the Android case for the rings.
+
 Use the same `EarbudsPicker` in the popover and Settings. `GlassSegments` in `Glass.swift` also serves the popover navigation, connection modes, Buds noise control and Activity views. Its inset lens has a defined edge and a heavier selected label. Labels sit above the optical layer, and dragging applies the choice on release. The earbud illustration and connection status describe the pair currently in use.
+
+Show the temporary Pin earbuds here switch in the Buds controls of both apps while the current device owns the active pair. Use the existing switch row and explain that calls leave pinned earbuds in place, while manual Release lets them go. Keep it out of saved preferences.
 
 ### Playback and Transfers
 
-- The Buds tab keeps the playback switch within reach, with browser setup feedback beside it. Settings groups media apps, earbud removal behavior, sleep and media commands under Playback. Switching owns audio priority, handoff timing and automatic release.
-- The Transfers tab owns the file picker and shows progress, failed sends with recovery actions, and history. Transfers Settings shows the complete queue and links to Downloads and notification preferences. Clipboard keeps its own transport, history and forwarding controls.
+- A verified media handoff shows one silent “Moved to” notice on the source. Use the existing Mac popover banner while open and the native notification elsewhere. The notice is informational.
 
+- The Buds tab keeps the playback switch within reach, with browser setup feedback beside it. Settings groups media apps, earbud removal behavior, sleep and media commands under Playback. Switching owns audio priority, handoff timing and automatic release.
+- The Transfers tab owns the file picker and shows progress, failed sends with recovery actions, and history. Transfers Settings shows the complete queue and links to Downloads and notification preferences. Clipboard keeps its own transport, history and forwarding controls. Use the Clipboard status line and history for waiting, newer-copy rejection and confirmed paste readiness. Use the Transfers row for save progress, Cancel, Retry, Discard and Open. Give received-file opening to the native file viewer and offer Finder or Android Downloads as the fallback.
+
+
+- Shared or cached earbud battery readings carry provenance in the Earbuds views. Galaxy Buds controls retain the last confirmed selection while an inline status reports a pending or unconfirmed write. Voice Detect uses the existing sound controls and shows its return time when enabled. Show the reported Ambient Sound level in Ambient mode and keep the one-earbud noise toggle separate from playback pause. Group touch-and-hold assignments and edge double-tap in the Buds controls. The fit test shows a cancellable in-progress state and names both earbud results. Hardware controls reflect received reports; voice typing shows a readiness indicator only when the built-in input and AirPods stereo are both verified.
 
 ## Windows
 

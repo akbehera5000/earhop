@@ -13,7 +13,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <RootNamespace>EarHop.Win</RootNamespace>
     <AssemblyName>EarHop</AssemblyName>
-    <Version>1.4.6</Version>
+    <Version>1.4.18</Version>
     <Product>EarHop</Product>
     <ApplicationIcon>EarHop.ico</ApplicationIcon>
     <ApplicationManifest>app.manifest</ApplicationManifest>

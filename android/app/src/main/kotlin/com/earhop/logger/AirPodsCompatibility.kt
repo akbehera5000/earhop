@@ -19,22 +19,35 @@ internal object AirPodsCompatibility {
     private const val APK_SIZE = 13_608_565L
     private const val APK_SHA256 = "813e2e532b45cb6184a87908b9036e0984661f834a396cf7619d443f9b74db54"
 
-    enum class Status { VECTOR_MISSING, NOT_INSTALLED, OFF, ON, OTHER_SCOPE }
+    enum class Status { VECTOR_MISSING, NOT_INSTALLED, OFF, ON, OTHER_SCOPE, UNSUPPORTED, MODULE_CONFLICT }
+
+    private val activeModule get() = if (BuildConfig.TABLET_BUILD) "com.earhop.logger" else MODULE
 
     fun status(): Status {
+        if (BuildConfig.TABLET_BUILD && (android.os.Build.MODEL != "SM-T970" || android.os.Build.VERSION.SDK_INT != 33)) {
+            return Status.UNSUPPORTED
+        }
         if (!RootShell.run("[ -x $CLI ]").first) return Status.VECTOR_MISSING
         val modules = data(command("$CLI modules --json ls"))
-        if (!hasPackage(MODULE)) return Status.NOT_INSTALLED
-        val module = (0 until modules.length()).map(modules::getJSONObject)
-            .firstOrNull { it.optString("PACKAGE") == MODULE && it.optInt("UID", -1) in 0..99999 }
-        val scopeRows = data(command("$CLI scope --json ls $MODULE"))
-        val scope = (0 until scopeRows.length()).map { index ->
-            scopeRows.getJSONObject(index).let { it.optString("APP_PACKAGE") to it.optInt("USER_ID", -1) }
-        }
+        val ownerModules = (0 until modules.length()).map(modules::getJSONObject)
+            .filter { it.optInt("UID", -1) in 0..99999 }
+        if (BuildConfig.TABLET_BUILD && ownerModules.any {
+                it.optString("PACKAGE") == MODULE && it.optString("STATUS") == "enabled"
+            } && scope(MODULE).contains(BLUETOOTH to 0)) return Status.MODULE_CONFLICT
+        if (!hasPackage(activeModule)) return Status.NOT_INSTALLED
+        val module = ownerModules.firstOrNull { it.optString("PACKAGE") == activeModule }
+        val scope = scope(activeModule)
         if (scope.isNotEmpty() && !bluetoothOnly(scope)) return Status.OTHER_SCOPE
         return if (module?.optString("STATUS") == "enabled") {
             if (bluetoothOnly(scope)) Status.ON else Status.OTHER_SCOPE
         } else Status.OFF
+    }
+
+    private fun scope(module: String): List<Pair<String, Int>> {
+        val scopeRows = data(command("$CLI scope --json ls $module"))
+        return (0 until scopeRows.length()).map { index ->
+            scopeRows.getJSONObject(index).let { it.optString("APP_PACKAGE") to it.optInt("USER_ID", -1) }
+        }
     }
 
     internal fun bluetoothOnly(scope: List<Pair<String, Int>>): Boolean =
@@ -49,10 +62,10 @@ internal object AirPodsCompatibility {
             "Manage compatibility from the tablet’s owner profile."
         }
         val before = status()
-        if (before == Status.VECTOR_MISSING || before == Status.OTHER_SCOPE || (before == Status.ON) == enabled) return before
+        if (before !in setOf(Status.OFF, Status.ON, Status.NOT_INSTALLED) || (before == Status.ON) == enabled) return before
         if (enabled) {
             check(hasPackage(BLUETOOTH)) { "This device uses an unsupported Bluetooth service." }
-            if (before == Status.NOT_INSTALLED) {
+            if (!BuildConfig.TABLET_BUILD && before == Status.NOT_INSTALLED) {
                 val apk = File.createTempFile("airpods-compat-", ".apk", ctx.cacheDir)
                 try {
                     download(apk)
@@ -64,10 +77,10 @@ internal object AirPodsCompatibility {
                     apk.delete()
                 }
             }
-            command("$CLI scope set $MODULE $BLUETOOTH/0")
-            command("$CLI modules enable $MODULE")
+            command("$CLI scope set $activeModule $BLUETOOTH/0")
+            command("$CLI modules enable $activeModule")
         } else {
-            command("$CLI modules disable $MODULE")
+            command("$CLI modules disable $activeModule")
         }
         val after = status()
         check(after == if (enabled) Status.ON else Status.OFF) { "Vector did not confirm the change." }

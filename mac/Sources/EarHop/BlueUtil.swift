@@ -63,7 +63,8 @@ struct BlueUtil {
     static func peerOwners() -> String? { holdersLock.lock(); defer { holdersLock.unlock() }; return holders }
 
     /// True when CoreAudio lists a Bluetooth audio device for this address (present exactly while its audio is connected).
-    static func audioConnected(_ address: String, stereoOutput: Bool = false, selectedOutput: Bool = false) -> Bool {
+    static func audioConnected(_ address: String, stereoOutput: Bool = false, selectedOutput: Bool = false,
+                               checkAirPodsInput: Bool = true) -> Bool {
         let want = address.lowercased().filter { $0.isHexDigit }
         guard want.count == 12 else { return false }
         var a = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDevices, mScope: kAudioObjectPropertyScopeGlobal,
@@ -102,7 +103,7 @@ struct BlueUtil {
                 var fsz = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
                 guard AudioObjectGetPropertyData(id, &fs, 0, nil, &fsz, &format) == noErr,
                       format.mChannelsPerFrame >= 2, format.mSampleRate >= 44_100 else { continue }
-                if selectedOutput, AudioMonitor.inputIsRunning(on: address) { continue }
+                if selectedOutput, checkAirPodsInput, AudioMonitor.inputIsRunning(on: address) { continue }
                 if selectedOutput, !physicalStereo(ifAvailableOn: id) { continue }
             }
             return true
@@ -151,11 +152,20 @@ struct BlueUtil {
 
     /// Asks macOS to connect the earbuds, without waiting: the caller watches the link and moves on once it is up.
     /// macOS then brings up the audio profiles of a paired audio device by itself, as it does from the Bluetooth menu.
-    func startConnectInApp() {
+    func startConnectInApp(pageTimeout: BluetoothHCIPageTimeout? = nil, waiter: ConnectWaiter = .shared) {
         let addr = address
         DispatchQueue.main.async {
             guard let d = IOBluetoothDevice(addressString: addr) else { Log.write("connect: device \(addr) unknown to macOS"); return }
-            let r = d.openConnection(ConnectWaiter.shared)
+            let r: IOReturn
+            if let pageTimeout {
+                // Keep the callback target alive even if the claim is cancelled before macOS replies.
+                DispatchQueue.main.asyncAfter(deadline: .now() + 30) { withExtendedLifetime(waiter) {} }
+                r = d.openConnection(waiter, withPageTimeout: pageTimeout, authenticationRequired: false)
+                if r != kIOReturnSuccess { waiter.recordFailure() }
+                Log.write("connect: Buds first page timeout \(pageTimeout) Bluetooth slots")
+            } else {
+                r = d.openConnection(waiter)
+            }
             Log.write("connect: asked macOS to connect (status \(r))")
         }
     }
@@ -172,17 +182,27 @@ struct BlueUtil {
         return p
     }
     /// Disconnects in process first (fast), and falls back to blueutil only when the link is still up after 3 s.
-    func disconnect() {
+    @discardableResult
+    func disconnect() -> Bool {
         if let d = IOBluetoothDevice(addressString: address) {
             var r: IOReturn = kIOReturnError
             if Thread.isMainThread { r = d.closeConnection() } else { DispatchQueue.main.sync { r = d.closeConnection() } }
             for _ in 0 ..< 20 {
-                if !(fastConnected() ?? true) { Log.write("disconnect: closed in app (status \(r))"); return }
+                if !(fastConnected() ?? true) { Log.write("disconnect: closed in app (status \(r))"); return true }
                 Thread.sleep(forTimeInterval: 0.15)
             }
             Log.write("disconnect: still connected after in-app close (status \(r)), using blueutil")
         }
-        Log.write("blueutil disconnect: \(run(["--disconnect", address]) ?? "failed")")
+        let result = run(["--disconnect", address])
+        Log.write("blueutil disconnect: \(result ?? "failed")")
+        // Core Audio can retain the device after the Bluetooth link has gone down.
+        if fastConnected() == false { return true }
+        return Self.releaseConfirmed(nativeDisconnected: run(["--is-connected", address]) == "0",
+                                          selectedOutput: Self.audioConnected(address, selectedOutput: true))
+    }
+
+    static func releaseConfirmed(nativeDisconnected: Bool, selectedOutput: Bool) -> Bool {
+        nativeDisconnected && !selectedOutput
     }
 
     struct Paired: Identifiable { let name: String; let address: String; var id: String { address } }
@@ -219,7 +239,21 @@ struct BlueUtil {
 /// Receives the result of an in-app connect, for the log. The link itself is watched by the caller.
 final class ConnectWaiter: NSObject {
     static let shared = ConnectWaiter()
+    private let resultLock = NSLock()
+    private var didFail = false
+
+    var failed: Bool {
+        resultLock.lock(); defer { resultLock.unlock() }
+        return didFail
+    }
+
+    func recordFailure() {
+        resultLock.lock(); defer { resultLock.unlock() }
+        didFail = true
+    }
+
     @objc func connectionComplete(_ device: IOBluetoothDevice!, status: IOReturn) {
+        if status != kIOReturnSuccess { recordFailure() }
         let addr = device?.addressString ?? ""
         Log.write("connect: macOS finished connecting (status \(status)), IOBluetooth says \(device?.isConnected() ?? false), " +
             "audio device \(BlueUtil.audioConnected(addr) ? "present" : "not yet")")

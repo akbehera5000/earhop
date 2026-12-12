@@ -94,6 +94,7 @@ struct Config: Codable, Equatable {
     /// Automatic earbud switching. Off: only Take and Release move the earbuds.
     var autoSwitch: Bool = true
     var onePlayerAtATime = false
+    var keepStereoDuringVoiceTyping = false
     /// Audio started with the earbuds out of your ears plays on the Mac's speakers, and moves back when a bud goes in.
     var speakerFallback: Bool = true
     /// "auto": follow the earbuds in use (connected here, or the pair the device holding them reports).
@@ -149,6 +150,7 @@ struct Config: Codable, Equatable {
         opt(.autoSwitch, &base.autoSwitch); opt(.earbudsMode, &base.earbudsMode); opt(.speakerFallback, &base.speakerFallback)
         opt(.sharedEarbuds, &base.sharedEarbuds)
         opt(.onePlayerAtATime, &base.onePlayerAtATime)
+        opt(.keepStereoDuringVoiceTyping, &base.keepStereoDuringVoiceTyping)
         self = base
     }
 

@@ -132,6 +132,216 @@ final class HandoffSim {
 
 /// The handoff timelines from the integration brief, replayed without hardware.
 func runHandoffSimTests(_ check: (String, Bool) -> Void) {
+    do {
+        let start = Date()
+        let out = EarReading(ear: .none, source: "sim", confidence: .high)
+        let core = HandoffCore(settings: HandoffSettings())
+        func tick(_ elapsed: Double, owner: Bool) -> [HandoffAction] {
+            core.tick(.init(now: start + elapsed, playing: false, ear: out, owner: owner,
+                            inCall: false, peers: [], gate: nil))
+        }
+        _ = tick(0, owner: true)
+        check("unworn idle link releases after the full dwell", tick(121, owner: true).contains(.release(reason: "out of ears")))
+        core.releaseFinished(now: start + 122)
+        _ = tick(122, owner: false)
+        _ = tick(123, owner: true)
+        check("quick idle reconnect does not repeat the release", tick(128, owner: true).isEmpty)
+        check("unworn reconnected link still releases after the dwell", tick(244, owner: true).contains(.release(reason: "out of ears")))
+    }
+    check("provisional other output does not cancel a pending Mac claim", !MediaOutput.other.blocksHandoff(settling: true, stableFor: 0.25))
+    check("confirmed new output cancels the Mac claim", MediaOutput.other.blocksHandoff(settling: true, stableFor: 0.5))
+    check("a selected external output prevents a new claim", MediaOutput.other.blocksHandoff(settling: false, stableFor: 0))
+    check("a disappearing Core Audio endpoint cannot cancel a claim", !MediaOutput.unknown.blocksHandoff(settling: true, stableFor: 1))
+    check("a verified release shortens settle even when it arrives late",
+          Controller.airPodsReleaseDelay(verified: true, reported: true) <
+          Controller.airPodsReleaseDelay(verified: false, reported: true))
+    check("a fresh owner release is faster than losing contact",
+          Controller.airPodsReleaseDelay(verified: false, reported: true) <
+          Controller.airPodsReleaseDelay(verified: false, reported: false))
+    check("periodic battery and art can coalesce while clipboard and release frames remain distinct",
+          ClipRoute.replaceable("batt") && ClipRoute.replaceable(BudsPresentation.kind) &&
+          !ClipRoute.replaceable("text") && !ClipRoute.replaceable("airpods-release"))
+    do {
+        var config = Config(secret: "test")
+        config.liveMode = true
+        let settings = Controller.settings(config)
+        let start = Date(timeIntervalSince1970: 1_700_000_000)
+        let out = EarReading(ear: .none, source: "sim", confidence: .high)
+        var taking = HandoffCore(settings: settings)
+        func take(_ elapsed: Double, ear: EarReading = .unknown, playing: Bool = true,
+                  allowMedia: Bool = true, ownerWear: Ear = .unknown) -> [HandoffAction] {
+            let peer = HandoffPeer(name: "phone", playing: false, ear: ownerWear, owner: true,
+                                   call: false, seenAt: start + elapsed)
+            return taking.tick(.init(now: start + elapsed, playing: playing, ear: ear, owner: false,
+                                     inCall: false, peers: [peer], gate: nil, allowMediaClaim: allowMedia,
+                                     settlingMediaRoute: true))
+        }
+        _ = take(0)
+        check("Mac respects a different output", take(2, allowMedia: false).isEmpty)
+        check("unworn or unknown earbuds leave new playback on its current output",
+              take(2.5, ownerWear: .none).isEmpty && !taking.mediaReady && take(2.75).isEmpty)
+        check("Mac requests the pair after the owner reports wear",
+              take(3, ear: out, ownerWear: .one).contains(.claim(reason: "playing here", manual: false)))
+        _ = take(5.75, playing: false)
+        check("Mac keeps the pending request during a brief playback gap", taking.holdingMediaIntent)
+        _ = take(7, playing: false)
+        check("Mac withdraws the request after playback stops", taking.cancelMediaClaim && !taking.holdingMediaIntent)
+        taking = HandoffCore(settings: settings)
+        _ = take(0, ownerWear: .both)
+        _ = take(2, ownerWear: .both)
+        _ = take(3, ownerWear: .none)
+        check("a confirmed removal cancels a Mac takeover", taking.cancelMediaClaim && !taking.holdingMediaIntent)
+
+
+        let returning = HandoffCore(settings: settings)
+        let callReturn = HandoffInput(now: start, playing: true, ear: out, owner: false,
+                                      inCall: false, peers: [], gate: nil, callReturn: true)
+        _ = returning.tick(callReturn)
+        check("Mac call return still waits for wear", !returning.mediaReady)
+    }
+    do {
+        let start = Date(timeIntervalSince1970: 1_700_000_000)
+        let core = HandoffCore(settings: HandoffSettings())
+        func tick(_ elapsed: TimeInterval, owns: Bool, tabOwns: Bool, wear: Ear = .both) -> [HandoffAction] {
+            let now = start + elapsed
+            let peers = [
+                HandoffPeer(name: "tab", playing: false, ear: .both, owner: tabOwns, call: false, seenAt: now),
+                HandoffPeer(name: "phone", playing: true, ear: .unknown, owner: false, call: false, seenAt: now,
+                            playingSince: start, lastPlayingAt: now)
+            ]
+            return core.tick(.init(now: now, playing: false, ear: .init(ear: wear, source: "sim", confidence: .high),
+                                   owner: owns, inCall: false, peers: peers, gate: nil))
+        }
+        _ = tick(0.5, owns: false, tabOwns: true)
+        check("Mac waits for the earlier holder's release", tick(1.8, owns: true, tabOwns: true).isEmpty)
+        check("Mac still requires wear when the release arrives late",
+              tick(2.05, owns: true, tabOwns: false, wear: .none).isEmpty)
+        check("Mac yields an unsolicited reconnect when the old release arrives late",
+              tick(2.3, owns: true, tabOwns: false) ==
+              [.release(reason: "the earbuds came here by themselves while phone was taking them")])
+    }
+    do {
+        let start = Date(timeIntervalSince1970: 1_700_000_000)
+        var settings = HandoffSettings()
+        settings.live = true
+        settings.pauseOnWearChange = true
+        settings.minPlay = 1
+        for request in [false, true] {
+            let core = HandoffCore(settings: settings)
+            func tick(_ elapsed: TimeInterval, _ wear: Ear, _ playing: Bool, _ since: Date? = nil) -> [HandoffAction] {
+                let now = start + elapsed
+                let peer = HandoffPeer(name: "tab", playing: since != nil, ear: .unknown, owner: false,
+                                       call: false, seenAt: now, playingSince: since, lastPlayingAt: since)
+                return core.tick(.init(now: now, playing: playing, ear: .init(ear: wear, source: "sim", confidence: .high),
+                                       owner: true, inCall: false, peers: [peer], gate: nil))
+            }
+            _ = tick(0, .both, true)
+            _ = tick(1, .none, true)
+            _ = tick(6, .none, false)
+            check("Mac defers wear resume briefly for a reachable peer", tick(8, .both, false).isEmpty)
+            let since = request ? start + 9.2 : nil
+            check("Mac does not resume before the peer intent settles", tick(9.2, .both, false, since).isEmpty)
+            let actions = tick(10.5, .both, false, since)
+            check("Mac yields to the peer or resumes if nobody requested the pair",
+                  request ? actions == [.release(reason: "tab is playing")]
+                          : actions == [.resume(reason: "earbuds back in (both/sim/high)")])
+        }
+    }
+    do {
+        let w = HandoffSim()
+        let mac = w.add("mac"), phone = w.add("phone")
+        w.holder = "mac"; w.userPlay(mac); w.run(4)
+        phone.ear = EarReading(ear: .none, source: "sim", confidence: .high)
+        w.userPlay(phone); w.run(1.5)
+        check("owner worn overrides receiving device out", mac.releases == 1 && phone.claims == 1)
+    }
+    do {
+        let w = HandoffSim()
+        let phone = w.add("phone"), tab = w.add("tab")
+        w.holder = "phone"; phone.ear = .unknown; w.userPlay(phone); w.run(4)
+        w.userPlay(tab); w.run(15)
+        check("owner unknown blocks a device requesting the earbuds", w.holder == "phone" && tab.claims == 0)
+        phone.ear = EarReading(ear: .one, source: "sim", confidence: .high)
+        w.run(15)
+        check("the same playback request can take the earbuds after insertion", w.holder == "tab" && tab.claims == 1)
+    }
+    do {
+        let w = HandoffSim()
+        let mac = w.add("mac"), phone = w.add("phone")
+        w.holder = "mac"; w.userPlay(mac); w.run(5)
+        mac.core.setPinned(true, eligible: true)
+        mac.ear = EarReading(ear: .one, source: "sim", confidence: .high)
+        w.run(1)
+        mac.ear = EarReading(ear: .both, source: "sim", confidence: .high)
+        w.run(1)
+        check("pin preserves wear pause and resume", mac.pauses == 1 && mac.resumes == 1)
+        w.userPlay(phone); w.run(3)
+        check("pin holds automatic playback releases", w.holder == "mac" && mac.releases == 0)
+        phone.inCall = true; w.run(15)
+        check("remote call leaves a pinned owner and its playback alone", w.holder == "mac" && mac.core.pinned && mac.releases == 0)
+        mac.core.setPinned(false, eligible: true)
+        w.run(15)
+        check("call gets the earbuds after unpinning", w.holder == "phone")
+        phone.core.setPinned(true, eligible: true)
+        check("manual Release clears pin immediately", !phone.core.manualRelease(now: w.now).isEmpty && !phone.core.pinned)
+        phone.core.releaseFinished(now: w.now)
+        check("failed manual Release does not re-pin", !phone.core.pinned)
+        phone.core.setPinned(true, eligible: true)
+        w.holder = nil; w.run(1)
+        check("ownership loss clears pin", !phone.core.pinned)
+        mac.core.setPinned(true, eligible: true)
+        mac.core.earbudsChanged()
+        check("changing pairs clears pin", !mac.core.pinned)
+    }
+    do {
+        let core = HandoffCore(settings: HandoffSettings())
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        func actions(at seconds: Double, call: Bool = true, heard: Bool = true) -> [HandoffAction] {
+            let at = now.addingTimeInterval(seconds)
+            let peer = HandoffPeer(name: "phone", playing: false, ear: .both, owner: false,
+                                   call: call, seenAt: at, playingSince: nil, lastPlayingAt: nil)
+            return core.tick(HandoffInput(now: at, playing: true, ear: .init(ear: .both, source: "sim", confidence: .high), owner: true,
+                                          inCall: false, peers: heard ? [peer] : [], gate: nil))
+        }
+        func releases(_ actions: [HandoffAction]) -> Bool {
+            actions.contains { if case .release = $0 { return true }; return false }
+        }
+        check("first call release is immediate", releases(actions(at: 0)))
+        core.releaseFinished(now: now.addingTimeInterval(0.5), stillConnected: true)
+        check("call release retries once the retry delay elapses", !releases(actions(at: 1)) && releases(actions(at: 1.5)))
+        core.releaseFinished(now: now.addingTimeInterval(2), stillConnected: true)
+        check("call release retries a second time", releases(actions(at: 3)))
+        core.releaseFinished(now: now.addingTimeInterval(3.5), stillConnected: true)
+        check("call retry budget is bounded", !releases(actions(at: 5)))
+        _ = actions(at: 11, heard: false)
+        check("a Bluetooth gap does not reset call release attempts", !releases(actions(at: 12)))
+        _ = actions(at: 13, call: false)
+        check("a new call gets a fresh retry budget", releases(actions(at: 14)))
+    }
+    do {
+        let core = HandoffCore(settings: HandoffSettings())
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        func actions(after seconds: Double, calling: Bool) -> [HandoffAction] {
+            let at = now.addingTimeInterval(seconds)
+            let peer = HandoffPeer(name: "phone", playing: false, ear: .both, owner: true,
+                                   call: false, seenAt: at, pinned: true)
+            return core.tick(HandoffInput(now: at, playing: true, ear: .init(ear: .both, source: "sim", confidence: .high),
+                                          owner: false, inCall: calling, peers: [peer], gate: nil))
+        }
+        _ = actions(after: 0, calling: false)
+        check("peer pin blocks automatic playback claim", actions(after: 3, calling: false).isEmpty)
+        check("peer pin blocks a local priority call", actions(after: 4, calling: true).isEmpty)
+        check("native disconnect beats stale audio enumeration only away from the selected buds",
+              BlueUtil.releaseConfirmed(nativeDisconnected: true, selectedOutput: false) &&
+              !BlueUtil.releaseConfirmed(nativeDisconnected: true, selectedOutput: true) &&
+              !BlueUtil.releaseConfirmed(nativeDisconnected: false, selectedOutput: false))
+        let clock: Int64 = 1_700_000_000_000
+        check("expired and future pin announcements are rejected",
+              pinLeaseValid(stamp: clock, now: clock) && !pinLeaseValid(stamp: clock - 12_000, now: clock) &&
+              !pinLeaseValid(stamp: clock + 2_001, now: clock))
+        let settings = ClipRoute.plan(kind: "settings", size: 256, mode: "both", wanted: ["phone"], ble: ["phone"], wifi: ["phone"], maxBle: 1024)
+        check("settings use Wi-Fi alongside Bluetooth in Both mode", settings.ble == ["phone"] && settings.wifi == ["phone"])
+    }
     // 1. Mac owns and plays, the phone starts playing.
     do {
         let w = HandoffSim()
@@ -192,24 +402,24 @@ func runHandoffSimTests(_ check: (String, Bool) -> Void) {
         let mac = w.add("mac", toggle: true), phone = w.add("phone")
         w.holder = "mac"; mac.online = false
         w.userPlay(phone); w.run(90)
-        check("sim7 failed claims stop in safe mode", phone.core.safeMode && phone.claims == 3)
+        check("sim7 failed claim does not repeat during speaker playback", phone.claims == 1)
         _ = phone.core.manualClaim(now: w.now)
-        check("sim7 manual take still allowed in safe mode", phone.core.pending == .claim)
+        check("sim7 manual take still allowed after automatic failure", phone.core.pending == .claim)
     }
     // 7b. Safe mode ends by itself after two minutes (the earbuds were only in the case), so switching resumes.
     do {
         let w = HandoffSim()
-        let mac = w.add("mac", toggle: true), phone = w.add("phone")
+        let mac = w.add("mac", toggle: true), phone = w.add("phone") { $0.safeModeAfter = 1 }
         w.holder = "mac"; mac.online = false
         w.userPlay(phone); w.run(90)
         check("sim7b in safe mode first", phone.core.safeMode)
         w.run(120)
-        check("sim7b safe mode ends by itself and claims resume", phone.claims > 3)
+        check("sim7b safe mode expires without interrupting the same playback", !phone.core.safeMode && phone.claims == 1)
     }
     // 7c. Safe mode ends at once when a device has the earbuds again.
     do {
         let w = HandoffSim()
-        let mac = w.add("mac", toggle: true), phone = w.add("phone")
+        let mac = w.add("mac", toggle: true), phone = w.add("phone") { $0.safeModeAfter = 1 }
         w.holder = "mac"; mac.online = false
         w.userPlay(phone); w.run(90)
         mac.online = true
@@ -249,7 +459,7 @@ func runHandoffSimTests(_ check: (String, Bool) -> Void) {
         w.userPlay(phone); w.run(0.25)
         mac.ear.ear = .none; w.run(15)
         check("sim11 single pause during removal and handoff", mac.pauses == 1 && !mac.playerOn)
-        check("sim11 phone gets the earbuds", w.holder == "phone")
+        check("sim11 confirmed owner removal leaves the second player playing on speakers", w.holder == "mac" && phone.claims == 0 && phone.playerOn)
     }
     // 12. Quick Connect moves the earbuds without EarHop.
     do {
@@ -335,8 +545,8 @@ func runHandoffSimTests(_ check: (String, Bool) -> Void) {
         let mac2 = w2.add("mac", toggle: true), phone2 = w2.add("phone")
         mac2.ear = .unknown; phone2.ear = .unknown
         w2.holder = "phone"; w2.userPlay(phone2); w2.run(5)
-        w2.userPlay(mac2); w2.run(10)
-        check("owner ear: nobody knows, the mac does not claim", mac2.claims == 0 && w2.holder != "mac")
+        w2.userPlay(mac2); w2.run(15)
+        check("Mac stays on speakers when both devices report unknown wear", mac2.claims == 0 && w2.holder == "phone")
     }
     // Priority breaks a near tie only.
     do {

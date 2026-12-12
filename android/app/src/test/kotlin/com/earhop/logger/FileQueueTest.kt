@@ -108,6 +108,30 @@ class FileQueueTest {
         assertEquals(FileState.SENT, queue.snapshot().last().state)
     }
 
+    @Test fun restartKeepsReceivedUrisAndAllowsFailedSendingToBeDiscarded() {
+        val first = FileQueue { _, _ -> }
+        var journal = emptyList<FileDelivery>()
+        first.restore(emptyList()) { journal = it }
+        first.add(FileDelivery("in:mac:id", "report.txt", "mac", 4, incoming = true, state = FileState.RECEIVING))
+        first.update("in:mac:id", FileState.RECEIVED, 4, location = "content://test/report")
+        first.clearHistory()
+        first.add(FileDelivery("out", "test.txt", "mac", 5, state = FileState.SENDING, staged = "out-temp.part"))
+        first.add(FileDelivery("clip", "clipboard.txt", "mac", 5, clipboard = true))
+        val second = FileQueue { _, _ -> }
+        second.restore(journal) { journal = it }
+        assertEquals("content://test/report", second.delivery("in:mac:id")?.location)
+        assertEquals(FileState.FAILED, second.delivery("out")?.state)
+        assertEquals(listOf("out"), second.snapshot().map { it.id })
+        val inbox = FileInbox()
+        inbox.restore(journal.filter { it.state == FileState.RECEIVED }.map { it.id })
+        assertEquals(FileInbox.Admission.COMPLETED, inbox.begin("in:mac:id"))
+        var released = false
+        second.attach("out", { released = true }) { _, _, _, _, _ -> }
+        second.discard("out")
+        assertTrue(released)
+        assertEquals(listOf("in:mac:id"), journal.map { it.id })
+    }
+
     @Test fun incomingDuplicatesDoNotSaveAgain() {
         val inbox = FileInbox()
         assertEquals(FileInbox.Admission.NEW, inbox.begin("mac:one"))

@@ -11,6 +11,99 @@ import org.junit.Test
 class FeaturesTest {
     private fun hex(s: String) = ByteArray(s.length / 2) { s.substring(it * 2, it * 2 + 2).toInt(16).toByte() }
 
+    @Test fun remoteIllustrationFollowsTheOwnersPlacementAndPlayback() {
+        val shared = BudsPresentation("wearing", "case", true)
+        assertEquals("airpods" to shared, BudsPresentation.decode(shared.encode("airpods")))
+        assertEquals(shared, shared.forPeer("one", true))
+        assertFalse(shared.forPeer("one", false).playing)
+        assertEquals(BudsPresentation.fallback("none", false), shared.forPeer("none", false))
+        assertNull(BudsPresentation.decode("airpods,wearing,case,2"))
+        assertEquals(setOf("tab") to setOf("phone"), ClipRoute.plan(BudsPresentation.KIND, 180, "both",
+            setOf("phone", "tab"), setOf("phone", "tab"), setOf("phone"), 65_536))
+    }
+
+    @Test fun disconnectedIllustrationStowsBudsWithoutChangingConnectedPlacement() {
+        val bud = BudsView.Bud(battery = 80, place = "wearing")
+        assertEquals("case", BudsView.Model(stowed = true).place(bud))
+        assertEquals("wearing", BudsView.Model(here = true).place(bud))
+        assertEquals("wearing", BudsView.Model().place(bud))
+    }
+
+    @Test fun tabS7PlusManualAirPodsRetryCanFinishAfterTheNormalTimeout() {
+        val usualPolls = 40
+        val observedConnectionOnRetry = 64
+        assertTrue(airPodsTakePolls("SM-T970", true, true, true, usualPolls) >= observedConnectionOnRetry)
+        assertEquals(usualPolls, airPodsTakePolls("SM-T970", true, true, false, usualPolls))
+        assertEquals(usualPolls, airPodsTakePolls("SM-T970", false, true, true, usualPolls))
+        assertEquals(usualPolls, airPodsTakePolls("SM-T970", true, false, true, usualPolls))
+        assertEquals(usualPolls, airPodsTakePolls("V2413", true, true, true, usualPolls))
+    }
+
+    @Test fun airPodsReleaseSettlesSoonerWhenThePeerConfirms() {
+        val now = 20_000L
+        val peer = PeerState("mac", false, "both", false, false, "ble", now - 100, prof = "airpods")
+        assertEquals(750L, airPodsReleaseDelay(peer.copy(via = "handoff"), now))
+        assertEquals(1250L, airPodsReleaseDelay(peer, now))
+        assertEquals(2250L, airPodsReleaseDelay(peer.copy(owner = true), now))
+        assertEquals(2250L, airPodsReleaseDelay(peer.copy(prof = "buds"), now))
+        assertEquals(2250L, airPodsReleaseDelay(peer.copy(seenAt = now - 5000), now))
+        assertEquals(2250L, airPodsReleaseDelay(null, now))
+    }
+
+    @Test fun stalledAirPodsConnectionRetriesBeforeTheFullFirstAttempt() {
+        val connecting = android.bluetooth.BluetoothProfile.STATE_CONNECTING
+        val connected = android.bluetooth.BluetoothProfile.STATE_CONNECTED
+        assertFalse(retryStalledAirPodsLink(connecting, 3_599))
+        assertTrue(retryStalledAirPodsLink(connecting, 3_600))
+        assertFalse(retryStalledAirPodsLink(connected, 6_000))
+        assertFalse(retryStalledAirPodsLink(null, 6_000))
+    }
+
+    @Test fun connectedAirPodsGetTimeForLateCallAudioAndCanClearItsFailure() {
+        assertFalse(waitingForCallRoute(3250, false))
+        assertTrue(waitingForCallRoute(3250, true))
+        assertTrue(waitingForCallRoute(10_600, true))
+        assertFalse(waitingForCallRoute(12_000, true))
+        val previous = EhState.lastFailure
+        try {
+            EhState.lastFailure = HandoffFailure("buds", "Buds call", callRoute = true)
+            assertFalse(EhState.confirmAirPodsCallRoute())
+            EhState.lastFailure = HandoffFailure("airpods", "Release failed")
+            assertFalse(EhState.confirmAirPodsCallRoute())
+            EhState.lastFailure = HandoffFailure("airpods", "Call route pending", callRoute = true)
+            assertTrue(EhState.confirmAirPodsCallRoute())
+            assertNull(EhState.lastFailure)
+        } finally {
+            EhState.lastFailure = previous
+        }
+    }
+
+    @Test fun newerBeaconDoesNotReplaceExactAirPodBatteryOrExplicitDisconnect() {
+        val beacon = AirPodBatteryReading(70, 90_000L, estimated = true)
+        val shared = AirPodBatteryReading(76, 2000L, peer = "mac")
+        assertEquals(AirPodBatteryReading(74, 1000L), airPodBatteryReading(74, 1000, false, shared, beacon))
+        assertEquals(shared, airPodBatteryReading(-1, 0, false, shared, beacon))
+        assertEquals(beacon, airPodBatteryReading(-1, 0, false, null, beacon))
+        assertEquals(-1, airPodBatteryReading(-1, 1000, false, shared, beacon)?.level)
+    }
+
+    @Test fun handoffFailureBelongsToItsEarbudPair() {
+        assertNull(HandoffFailure("airpods", "AirPods error").forProfile(buds = true))
+        assertEquals("Buds error", HandoffFailure("buds", "Buds error").forProfile(buds = true))
+        assertNull(HandoffFailure("buds", "Buds error").forProfile(buds = false))
+    }
+
+    @Test fun sharedBudsBatterySurvivesMissedHeartbeatButClearsOnRelease() {
+        val now = 100_000L
+        val mac = PeerState("mac", false, "both", true, false, "ble", now - 11_000L, prof = "buds")
+        assertEquals(11_000L, budsBatteryPeerAge("mac", mapOf("mac" to mac), now))
+        assertNull(budsBatteryPeerAge("mac", mapOf("mac" to mac.copy(owner = false)), now))
+        assertNull(budsBatteryPeerAge("mac", mapOf("mac" to mac.copy(seenAt = now - 40_000)), now))
+        assertNull(budsBatteryPeerAge("mac", mapOf("mac" to mac.copy(prof = "airpods")), now))
+        val laptop = mac.copy(name = "laptop", seenAt = now)
+        assertNull(budsBatteryPeerAge("mac", mapOf("mac" to mac, "laptop" to laptop), now))
+    }
+
     @Test fun fileRecordFromTheMacOpens() {
         // Sealed by CryptoKit on the Mac: "hello file", file id "f1", record 0, nonce 00..0b.
         val rec = hex("000102030405060708090a0b1e589965a78e7f55c48da2ac5359585d3fe780ec850d3fcbd019")
@@ -73,6 +166,8 @@ class FeaturesTest {
     @Test fun releaseStatusUsesBothLinksAndOldOwnerCannotOverwriteIt() {
         val peers = setOf("mac")
         assertEquals(peers to peers, ClipRoute.plan("airpods-release", 320, "both", peers, peers, peers, 65536))
+        val reachable = peers + "tab"
+        assertEquals(peers to peers, ClipRoute.plan("buds-release", 320, "both", peers, reachable, reachable, 65536))
         assertFalse(PeerOrder.accept(41, 40, true, 2000, 2400).first)
         assertTrue(PeerOrder.accept(41, 42, true, 2000, 2400).first)
     }

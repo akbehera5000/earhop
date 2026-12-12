@@ -7,7 +7,18 @@ import Foundation
 enum ClipRoute {
     static let large: Set<String> = ["image", "diag"]
     static func isDeviceControl(_ kind: String) -> Bool {
-        kind == "airpods-case" || kind == "airpods-release" || kind == EarbudSelection.kind
+        kind == BudsPresentation.kind || kind == "audio-move" || kind == "airpods-case" || kind == "airpods-route" || kind == "airpods-release" || kind == "buds-release" || kind == "earbuds-pin" || kind == EarbudSelection.kind
+    }
+
+    static func replaceable(_ kind: String) -> Bool {
+        [BudsPresentation.kind, "airpods-case", "airpods-route", "batt", "vol"].contains(kind)
+    }
+
+    static func logChannel(_ kind: String) -> String {
+        if isDeviceControl(kind) || ["batt", "vol", "hello", "settings", "diag", "diag-req"].contains(kind) {
+            return "peer control"
+        }
+        return kind == "file receipt" ? "file" : "clip"
     }
 
     static func plan(kind: String, size: Int, mode: String, wanted: Set<String>, ble: Set<String>, wifi: Set<String>,
@@ -20,7 +31,8 @@ enum ClipRoute {
             return (fits ? b.subtracting(w) : [], w)
         }
         if !fits { return ([], w) }
-        if isDeviceControl(kind), mode == "both" { return (b, w) }
+        if kind == "earbuds-pin" || kind == BudsPresentation.kind, mode == "both" { return (b.subtracting(w), w) }
+        if isDeviceControl(kind) || kind == "settings" || kind == "batt", mode == "both" { return (b, w) }
         if mode == "ble" { return (b, b.isEmpty ? w : []) }
         return (b, w.subtracting(b))
     }
@@ -75,6 +87,7 @@ struct TextDelivery {
     let frame: Data
     let created: Int64
     let sensitive: Bool
+    let kind: String
     private(set) var confirmed: Set<String> = []
     private var declined: Set<String> = []
     private var tried: [String: Int64] = [:]
@@ -101,11 +114,12 @@ struct TextDelivery {
         return true
     }
 
-    init(id: String, frame: Data, created: Int64, sensitive: Bool = false) {
+    init(id: String, frame: Data, created: Int64, sensitive: Bool = false, kind: String = "text") {
         self.id = id
         self.frame = frame
         self.created = created
         self.sensitive = sensitive
+        self.kind = kind
     }
 }
 

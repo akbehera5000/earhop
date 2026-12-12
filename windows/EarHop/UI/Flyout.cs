@@ -59,6 +59,19 @@ sealed class Flyout : Window
     private readonly Border noiseSeg;
     private readonly UniformGrid1 eqChips = new(3) { Rows = 2 };
     private readonly WpfCheckBox touch;
+    private readonly StackPanel touchGestures = new();
+    private readonly WpfCheckBox holdGesture, edgeVolume;
+    private readonly Border holdGestureRow, edgeVolumeRow;
+    private readonly WpfButton leftHold, rightHold, fitButton;
+    private readonly TextBlock fitStatus = Kit.Text("", 12, "Text2", wrap: true);
+    private readonly StackPanel fitPanel = new();
+    private readonly WpfCheckBox voiceDetect;
+    private readonly WpfCheckBox oneEarNoise;
+    private readonly Border oneEarNoiseRow;
+    private readonly WpfButton ambientLevel;
+    private readonly StackPanel voiceControls = new();
+    private readonly StackPanel voiceDurationRow = new();
+    private readonly Border voiceDuration;
     private readonly TextBlock controlsHint = Kit.Text("", 12, "Text2", wrap: true);
     private readonly StackPanel controlsBody = new();
     private readonly Border banner = new() { CornerRadius = new CornerRadius(8), BorderThickness = new Thickness(1.5), Padding = new Thickness(12, 10, 12, 10), Margin = new Thickness(0, 0, 0, 10), Visibility = Visibility.Collapsed };
@@ -176,7 +189,7 @@ sealed class Flyout : Window
         budsPage.Children.Add(heroCard);
 
         // Galaxy Buds controls (through the Buds' own channel while they are connected here).
-        noiseSeg = Kit.Segmented(new[] { "Off", "ANC", "Ambient" }, 0, i => app.Buds.SetNoise(BudsProtocol.NoiseModes[i]));
+        noiseSeg = Kit.Segmented(new[] { "Off", "ANC", "Ambient" }, -1, i => app.Buds.SetNoise(BudsProtocol.NoiseModes[i]));
         touch = Kit.Toggle(true, v => app.Buds.SetTouch(v));
         // Folded into one line by default, so the flyout stays small; a click opens noise control, equalizer and touch.
         var ch = new StackPanel();
@@ -223,6 +236,57 @@ sealed class Flyout : Window
         touch.HorizontalAlignment = WpfHA.Right;
         touchRow.Children.Add(touch);
         controlsBody.Children.Add(touchRow);
+        ambientLevel = Kit.Button("Ambient Sound level", () => ShowAmbientLevels());
+        ambientLevel.HorizontalAlignment = WpfHA.Stretch;
+        ambientLevel.Margin = new Thickness(0, 4, 0, 10);
+        controlsBody.Children.Insert(2, ambientLevel);
+        oneEarNoise = Kit.Toggle(false, app.Buds.SetOneEarNoise);
+        System.Windows.Automation.AutomationProperties.SetName(oneEarNoise, "Noise controls with one earbud");
+        oneEarNoiseRow = Kit.Row("", "Noise controls with one earbud", "Allows noise cancellation and Ambient Sound with one Bud in.", oneEarNoise);
+        controlsBody.Children.Add(oneEarNoiseRow);
+        touchGestures.Margin = new Thickness(0, 8, 0, 0);
+        holdGesture = Kit.Toggle(false, app.Buds.SetHoldEnabled);
+        edgeVolume = Kit.Toggle(false, app.Buds.SetEdgeVolume);
+        System.Windows.Automation.AutomationProperties.SetName(holdGesture, "Touch and hold");
+        System.Windows.Automation.AutomationProperties.SetName(edgeVolume, "Edge double-tap volume");
+        holdGestureRow = Kit.Row("", "Touch and hold", null, holdGesture);
+        edgeVolumeRow = Kit.Row("", "Edge double-tap volume", "Left lowers the volume. Right raises it.", edgeVolume);
+        leftHold = Kit.Button("Left touch and hold", () => ShowHoldActions(true));
+        rightHold = Kit.Button("Right touch and hold", () => ShowHoldActions(false));
+        touchGestures.Children.Add(holdGestureRow);
+        touchGestures.Children.Add(leftHold);
+        touchGestures.Children.Add(rightHold);
+        touchGestures.Children.Add(edgeVolumeRow);
+        controlsBody.Children.Add(touchGestures);
+
+        fitPanel.Margin = new Thickness(0, 10, 0, 0);
+        fitPanel.Children.Add(Kit.Text("Ear-tip Fit Test", 13));
+        fitPanel.Children.Add(fitStatus);
+        fitButton = Kit.Button("Start fit test", () =>
+        {
+            if (app.Buds.FitActive) app.Buds.CancelFit();
+            else if (app.Owner && !app.InCall) _ = app.Buds.StartFit();
+        });
+        fitButton.Margin = new Thickness(0, 4, 0, 0);
+        fitPanel.Children.Add(fitButton);
+        controlsDetail.Children.Add(fitPanel);
+        voiceControls.Margin = new Thickness(0, 8, 0, 0);
+        voiceDetect = Kit.Toggle(false, v => app.Buds.SetVoiceDetect(v));
+        var voiceHeader = new Grid();
+        voiceHeader.Children.Add(Kit.Text("Voice Detect", 13));
+        voiceDetect.HorizontalAlignment = WpfHA.Right;
+        System.Windows.Automation.AutomationProperties.SetName(voiceDetect, "Voice Detect");
+        voiceHeader.Children.Add(voiceDetect);
+        voiceControls.Children.Add(voiceHeader);
+        voiceControls.Children.Add(Kit.Text("Turns on Ambient sound and lowers media volume when you speak.", 12, "Text2", wrap: true));
+        var durationLabel = Kit.Text("Return after silence", 12, "Text2");
+        durationLabel.Margin = new Thickness(0, 8, 0, 4);
+        voiceDurationRow.Children.Add(durationLabel);
+        voiceDuration = Kit.Segmented(BudsProtocol.VoiceSeconds.Select(seconds => $"{seconds} seconds").ToArray(), -1,
+            i => app.Buds.SetVoiceDuration(BudsProtocol.VoiceSeconds[i]));
+        voiceDurationRow.Children.Add(voiceDuration);
+        voiceControls.Children.Add(voiceDurationRow);
+        controlsBody.Children.Add(voiceControls);
         controlsDetail.Children.Add(controlsBody);
         ch.Children.Add(controlsDetail);
         controls = Kit.Card(ch, new Thickness(14, 10, 14, 10));
@@ -366,6 +430,39 @@ sealed class Flyout : Window
     }
 
     /// <summary>Reads the live state from the tray app and updates every part of the flyout.</summary>
+    private void ShowHoldActions(bool left)
+    {
+        if (app.Buds.State.HoldActions is not int pair) return;
+        int current = left ? pair >> 4 : pair & 15;
+        var anchor = left ? leftHold : rightHold;
+        var menu = new WpfMenu { PlacementTarget = anchor, FontFamily = Fluent.Font,
+            Placement = System.Windows.Controls.Primitives.PlacementMode.Bottom };
+        for (int i = 1; i < BudsProtocol.HoldActions.Length; i++)
+        {
+            int action = i;
+            var item = new WpfMenuItem { Header = BudsProtocol.HoldActions[action], IsChecked = current == action };
+            item.Click += (_, _) => { if (current != action) app.Buds.SetHoldAction(left, action); };
+            menu.Items.Add(item);
+        }
+        menu.Items.Add(new WpfMenuItem { Header = "Volume assigns both Buds", IsEnabled = false });
+        menu.IsOpen = true;
+    }
+
+    private void ShowAmbientLevels()
+    {
+        var state = app.Buds.State;
+        var menu = new WpfMenu { PlacementTarget = ambientLevel, FontFamily = Fluent.Font,
+            Placement = System.Windows.Controls.Primitives.PlacementMode.Bottom };
+        for (var i = 0; i < (state.ExtraHighAmbient ? 4 : 3); i++)
+        {
+            int level = i;
+            var item = new WpfMenuItem { Header = BudsProtocol.AmbientLevels[level], IsChecked = state.AmbientLevel == level };
+            item.Click += (_, _) => { if (state.AmbientLevel != level) app.Buds.SetAmbientLevel(level); };
+            menu.Items.Add(item);
+        }
+        menu.IsOpen = true;
+    }
+
     public void Refresh()
     {
         var cfg = app.Cfg;
@@ -377,40 +474,70 @@ sealed class Flyout : Window
 
         // Battery: from this PC's Buds channel, or what the device that holds them reported.
         var bs = app.Buds.State;
-        string bk = $"{cfg.IsBuds}{app.Buds.Open}{bs.BattL},{bs.BattR},{bs.BattCase},{bs.ChargeL},{bs.ChargeR},{bs.ChargeCase}|{app.LastBattery}";
+        string bk = $"{cfg.IsBuds}{app.LiveBudsBattery}{bs.CaseLive}|{app.LastBattery}";
         if (bk != batteryKey)
         {
         batteryKey = bk;
         battery.Children.Clear();
-        if (cfg.IsBuds && app.Buds.Open && (bs.BattL >= 0 || bs.BattR >= 0))
+        if (cfg.IsBuds && app.LiveBudsBattery)
         {
             if (bs.BattL >= 0) battery.Children.Add(BattPill("L", bs.BattL, bs.ChargeL));
-            if (bs.BattCase >= 0) battery.Children.Add(BattPill("Case", bs.BattCase, bs.ChargeCase));
+            if (app.BudsCaseLevel >= 0) battery.Children.Add(BattPill(bs.CaseLive ? "Case" : "Case · last reported", app.BudsCaseLevel, bs.CaseLive && bs.ChargeCase));
             if (bs.BattR >= 0) battery.Children.Add(BattPill("R", bs.BattR, bs.ChargeR));
         }
         else if (app.LastBattery is string lb)
         {
-            var t = Kit.Text(lb, 12, "Text2");
+            var t = Kit.Text(lb, 12, "Text2", wrap: true);
             battery.Children.Add(t);
         }
         }
 
         // Buds controls: live only while the Buds' channel is open on this PC.
         controls.Visibility = cfg.IsBuds ? Visibility.Visible : Visibility.Collapsed;
-        bool budsLive = app.Buds.Open && bs.Revision >= 0 || app.Buds.Open && bs.Noise != "unknown";
-        controlsBody.IsEnabled = budsLive;
+        bool budsLive = app.Owner && app.Buds.Open;
+        var settingMessage = app.Buds.SettingMessage;
+        controlsBody.IsEnabled = budsLive && !app.Buds.SettingPending && !app.Buds.FitActive;
         controlsBody.Opacity = budsLive ? 1 : 0.45;
-        controlsSummary.Text = budsLive ? $"{(bs.Noise == "anc" ? "ANC" : bs.Noise == "ambient" ? "Ambient" : "Noise off")}, {(bs.Eq == "off" ? "Normal" : bs.Eq)}" : "Not connected here";
-        controlsHint.Text = budsLive ? (bs.Wearing == 2 ? "In both ears." : bs.Wearing == 1 ? "In one ear." : "Out of your ears.")
-                          : app.Owner ? "Connecting to the Buds' controls..." : "Available while the Buds are connected to this PC.";
-        if (budsLive)
+        controlsSummary.Text = !budsLive ? "Not connected here"
+            : app.Buds.SettingPending ? "Awaiting confirmation"
+            : settingMessage != null ? "Change unconfirmed"
+            : bs.Noise == "anc" ? "ANC" : bs.Noise == "ambient" ? "Ambient" : bs.Noise == "off" ? "Noise off" : "Reading controls";
+        controlsHint.Text = settingMessage ?? (budsLive ? (bs.Wearing == 2 ? "In both ears." : bs.Wearing == 1 ? "In one ear." : "Out of your ears.")
+                          : app.Owner ? "Connecting to the Buds’ controls…" : "Available while the Buds are connected to this PC.");
+        noiseSeg.IsEnabled = bs.Noise != "unknown";
+        eqChips.IsEnabled = bs.Eq != "unknown";
+        touch.IsEnabled = bs.TouchOn != null;
+        Kit.SetSegment(noiseSeg, Array.IndexOf(BudsProtocol.NoiseModes, bs.Noise));
+        ambientLevel.Visibility = budsLive && bs.Noise == "ambient" && bs.AmbientLevel.HasValue ? Visibility.Visible : Visibility.Collapsed;
+        if (bs.AmbientLevel is int level) ambientLevel.Content = $"Ambient Sound level: {BudsProtocol.AmbientLevels[level]}";
+        oneEarNoiseRow.Visibility = budsLive && bs.OneEarNoise.HasValue ? Visibility.Visible : Visibility.Collapsed;
+        bool gestures = budsLive && bs.HoldActions.HasValue;
+        touchGestures.Visibility = gestures ? Visibility.Visible : Visibility.Collapsed;
+        holdGestureRow.Visibility = bs.TouchOn == true ? Visibility.Visible : Visibility.Collapsed;
+        edgeVolumeRow.Visibility = bs.EdgeVolume.HasValue ? Visibility.Visible : Visibility.Collapsed;
+        leftHold.Visibility = rightHold.Visibility = bs.TouchOn == true && bs.Hold ? Visibility.Visible : Visibility.Collapsed;
+        if (bs.HoldActions is int pair)
         {
-            int ni = Array.IndexOf(BudsProtocol.NoiseModes, bs.Noise);
-            if (ni >= 0) Kit.SetSegment(noiseSeg, ni);
-            foreach (System.Windows.Controls.RadioButton chip in eqChips.Children)
-                if ((string)chip.Tag == bs.Eq && chip.IsChecked != true) { Kit.Quiet = true; chip.IsChecked = true; Kit.Quiet = false; }
-            if (bs.TouchOn is bool tOn && touch.IsChecked != tOn) { Kit.Quiet = true; touch.IsChecked = tOn; Kit.Quiet = false; }
+            string Name(int value) => BudsProtocol.HoldActions.ElementAtOrDefault(value) ?? "Other action";
+            leftHold.Content = $"Left touch and hold: {Name(pair >> 4)}";
+            rightHold.Content = $"Right touch and hold: {Name(pair & 15)}";
         }
+        fitPanel.Visibility = gestures ? Visibility.Visible : Visibility.Collapsed;
+        fitStatus.Text = app.Buds.FitMessage.Length == 0 ? "Wear both Buds and pause media to check the seal in each ear." : app.Buds.FitMessage;
+        fitButton.Content = app.Buds.FitActive ? "Cancel test" : "Start fit test";
+        fitButton.IsEnabled = app.Buds.FitActive || !app.Buds.SettingPending && !app.InCall;
+        voiceControls.Visibility = budsLive && bs.VoiceDetect.HasValue ? Visibility.Visible : Visibility.Collapsed;
+        voiceDurationRow.Visibility = bs.VoiceDetect == true && bs.VoiceDuration.HasValue ? Visibility.Visible : Visibility.Collapsed;
+        Kit.SetSegment(voiceDuration, Array.IndexOf(BudsProtocol.VoiceSeconds, bs.VoiceDuration ?? 0));
+        Kit.Quiet = true;
+        holdGesture.IsChecked = bs.Hold;
+        edgeVolume.IsChecked = bs.EdgeVolume == true;
+        oneEarNoise.IsChecked = bs.OneEarNoise == true;
+        voiceDetect.IsChecked = bs.VoiceDetect == true;
+        foreach (System.Windows.Controls.RadioButton chip in eqChips.Children)
+            chip.IsChecked = (string)chip.Tag == bs.Eq;
+        touch.IsChecked = bs.TouchOn == true;
+        Kit.Quiet = false;
         var ctl = app.Controller;
         bool here = app.Owner;
         string name = cfg.IsBuds ? "Galaxy Buds2 Pro" : "AirPods Pro";

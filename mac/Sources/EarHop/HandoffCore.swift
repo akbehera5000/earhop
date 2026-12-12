@@ -56,6 +56,7 @@ struct HandoffPeer {
     var att: Bool = false
     /// That device reports the same earbuds as this one (or does not say which), so its ear reading is about them.
     var sameEarbuds: Bool = true
+    var pinned: Bool = false
 }
 
 struct HandoffSettings {
@@ -80,6 +81,10 @@ struct HandoffSettings {
     var callNeedsPlaying = false
 }
 
+func pinLeaseValid(stamp: Int64, now: Int64) -> Bool {
+    stamp > 0 && stamp > now - 12_000 && stamp <= now + 2_000
+}
+
 struct HandoffInput {
     var now: Date
     var playing: Bool
@@ -93,18 +98,21 @@ struct HandoffInput {
     var onSpeaker: Bool = false
     /// The user was active on this device (unlocked it or typed) in the last 30 s.
     var attention: Bool = false
+    var earbudOutput: Bool? = nil
+    var callReturn = false
+    var allowMediaClaim = true
+    var settlingMediaRoute = false
+    var settlingWearReturn = false
 }
 
 /// Pause and resume on ear removal, the same rules as Android's EarPolicy. Only trusted readings count.
 struct EarPolicy {
-    enum Action: Equatable { case none, pause, removedAlreadyStopped, removedNotPlaying, resume, alreadyPlaying, expired }
+    enum Action: Equatable { case none, pause, removedNotPlaying, resume, expired }
 
     var lastKnown: Ear = .unknown
     var lastKnownAt = Date.distantPast
-    var lastPlayingAt = Date.distantPast
     var pausedAt: Date?
     var pausedFromNone = true
-    var pausedByKey = false
 
     var waiting: Bool { pausedAt != nil }
     mutating func clear() { pausedAt = nil }
@@ -114,7 +122,6 @@ struct EarPolicy {
     static func isOut(_ e: Ear, pauseOnOne: Bool) -> Bool { e == .none || (pauseOnOne && e == .one) }
 
     mutating func update(now: Date, reading: EarReading, playing: Bool, owner: Bool, pauseOnOne: Bool, resumeWithin: TimeInterval) -> Action {
-        if playing { lastPlayingAt = now }
         let ear = reading.trusted ? reading.ear : .unknown
         let was = lastKnown, wasAt = lastKnownAt
         if ear != .unknown { lastKnown = ear; lastKnownAt = now }
@@ -124,12 +131,10 @@ struct EarPolicy {
         let becameNone = ear == .none && was != .none && was != .unknown
         if was != .unknown, ear != .unknown, now.timeIntervalSince(wasAt) < 30,
            (!out(was) && out(ear)) || (becameNone && pausedAt == nil) {
-            let playedRecently = playing || now.timeIntervalSince(lastPlayingAt) < 6
-            guard playedRecently else { return .removedNotPlaying }
+            guard playing else { return .removedNotPlaying }
             pausedAt = now
             pausedFromNone = ear == .none
-            pausedByKey = playing
-            return playing ? .pause : .removedAlreadyStopped
+            return .pause
         }
         if let at = pausedAt {
             if now.timeIntervalSince(at) > resumeWithin { pausedAt = nil; return .expired }
@@ -138,12 +143,8 @@ struct EarPolicy {
             let back = pausedFromNone ? (ear == .one || ear == .both) : ear == .both
             if back {
                 pausedAt = nil
-                // After our own pause, players such as Music keep their output open, so "playing" stays true for as
-                // long as they are paused. Trust our pause until the buds are back: the resume is an explicit play
-                // command, never a toggle, so it cannot stop audio that the user started meanwhile.
-                let trustKey = pausedByKey
-                pausedByKey = false
-                return (!playing || trustKey) ? .resume : .alreadyPlaying
+                // Core Audio can report the paused player's stream as active until it closes.
+                return .resume
             }
         }
         return .none
@@ -190,8 +191,18 @@ final class HandoffCore {
     private var playingSince: Date?
     private var lastLocalPlayingAt = Date.distantPast
     private var earOutSince: Date?
+    private var wearResumeReadyAt: Date?
     private var lastHandoff = Date.distantPast
     private var prevOwner = false
+    private var playedOnEarbuds = false
+    private var preserveOnLossUntil = Date.distantPast
+    private var mediaAttempted = false
+    private var confirmedOut = false
+    private var pendingMedia = false
+    var holdingMediaIntent: Bool { pendingMedia && mediaReady && !cancelMediaClaim }
+    private(set) var mediaReady = false
+    private(set) var mediaClaimCancellation: String?
+    var cancelMediaClaim: Bool { mediaClaimCancellation != nil }
     private var blockedAt = Date.distantPast
     private var lastPauseAt = Date.distantPast
     private var lastReleaseAt = Date.distantPast
@@ -199,40 +210,47 @@ final class HandoffCore {
     /// When this device last became the owner. An idle owner only lets go for playback that started after this.
     private var ownerSince: Date?
     private var yieldedForCall: String?
+    private var callReleaseAttempts = 0
+    private var lastCallReleasePeer: (name: String, seen: Date)?
+    private var callReleaseRetryAt = Date.distantPast
     private var gateLoggedAt = Date.distantPast
     private var inCallPhase = false
     /// The earbuds reconnect by themselves to a device they know when the owner lets go. If that happens here while
     /// another device is taking them, this device did not ask for them and gives them up at once.
     private var claimStartedAt = Date.distantPast
+    private var claimWearFromOwner = false
+    private var claimHasWearProof = false
+    private(set) var handoffWearHold: String?
     private var strayOwner = false
     private var peerOwners = Set<String>()
     private var peerLetGoAt = Date.distantPast
 
+    private(set) var pinned = false
+
+    func setPinned(_ value: Bool, eligible: Bool) {
+        pinned = value && eligible && settings.live && pending == nil
+    }
+
     init(settings: HandoffSettings) { self.settings = settings }
 
     private func prio(_ n: String) -> Int { settings.priority.firstIndex(of: n) ?? Int.max }
-
-    private func earIn(_ r: EarReading) -> Bool {
-        r.ear == .both || r.ear == .one || (!settings.requireEar && r.ear == .unknown)
-    }
-
-    /// Worn, for taking the earbuds. When this device hears no beacon for a moment (its reading is unknown), the
-    /// device holding the same earbuds knows whether they are worn: the Mac sat 7 s on "not in your ears" with the
-    /// AirPods in both ears while the phone held them (2026-11-30).
-    private func earInForClaim(_ i: HandoffInput, _ fresh: [HandoffPeer]) -> Bool {
-        if earIn(i.ear) { return true }
-        return i.ear.ear == .unknown && fresh.contains { $0.owner && $0.sameEarbuds && ($0.ear == .both || $0.ear == .one) }
-    }
 
     /// After a failed claim the wait doubles (2, 4, 8 s) so a failing claim cannot loop quickly.
     private var cooldownNow: TimeInterval { settings.cooldown * pow(2, Double(min(failures, 3))) }
 
     private func block(_ now: Date) { claimBlocked = true; blockedAt = now }
 
-    private func startClaim(_ reason: String, manual: Bool, _ now: Date) -> [HandoffAction] {
+    private func startClaim(_ reason: String, manual: Bool, _ now: Date, wearFromOwner: Bool = false) -> [HandoffAction] {
         guard pending == nil else { return [] }
         lastHandoff = now
         claimStartedAt = now
+        claimWearFromOwner = wearFromOwner
+        claimHasWearProof = !manual
+        if reason == "playing here", settings.live {
+            mediaAttempted = true
+            pendingMedia = true
+            mediaClaimCancellation = nil
+        }
         if settings.live { pending = .claim }
         return [.claim(reason: reason, manual: manual)]
     }
@@ -240,6 +258,7 @@ final class HandoffCore {
     private func startRelease(_ reason: String, _ now: Date) -> [HandoffAction] {
         guard pending == nil else { return [] }
         lastHandoff = now
+        pinned = false
         if settings.live { pending = .release; block(now); lastReleaseAt = now }
         return [.release(reason: reason)]
     }
@@ -260,10 +279,16 @@ final class HandoffCore {
     /// The active pair changed (Automatic earbuds): the old pair's ear state and "out of ears" time no longer apply.
     /// Without this, a change of pair read as an earbud removal and paused, then resumed (2026-12-01).
     func earbudsChanged() {
+        pinned = false
+        claimHasWearProof = false
         ears.newPair()
+        wearResumeReadyAt = nil
         earOutSince = nil
         ownerSince = nil
         pairChanged = true
+        confirmedOut = false
+        mediaAttempted = false
+        playedOnEarbuds = false
     }
 
     private var pairChanged = false
@@ -275,9 +300,12 @@ final class HandoffCore {
 
     func claimFinished(ok: Bool, manual: Bool, failure: String?, now: Date) -> [HandoffAction] {
         if pending == .claim { pending = nil }
+        pendingMedia = false
+        mediaClaimCancellation = nil
         lastHandoff = now
         if ok {
             failures = 0
+            mediaAttempted = false
             claimBlocked = false
             if manual && safeMode { safeMode = false; return [.safeMode(false)] }
             return []
@@ -292,27 +320,41 @@ final class HandoffCore {
         return out
     }
 
-    func releaseFinished(now: Date) {
+    func releaseFinished(now: Date, stillConnected: Bool = false) {
+        if stillConnected, yieldedForCall != nil, callReleaseAttempts < 3 {
+            yieldedForCall = nil
+            callReleaseRetryAt = now.addingTimeInterval(1)
+        }
         if pending == .release { pending = nil }
         lastHandoff = now
         lastReleaseAt = now
     }
 
+    func preserveMediaOnDisconnect(now: Date) { preserveOnLossUntil = now.addingTimeInterval(8) }
+
     func claimCancelled() {
         if pending == .claim { pending = nil }
+        pendingMedia = false
+        mediaClaimCancellation = nil
     }
+
+    func cancelWearResume() { ears.clear() }
 
     func clearSafeMode() { safeMode = false; failures = 0 }
 
     /// What this device tells the others. Right after it let go or lost the earbuds its audio is stale (still fading,
     /// or moving to the speakers), so it does not announce "playing": the others must not take that as a new start.
-    func advertisedPlaying(_ playing: Bool) -> Bool { playing && !claimBlocked }
+    func advertisedPlaying(_ playing: Bool) -> Bool {
+        playing && !claimBlocked && (!mediaAttempted || pendingMedia)
+    }
 
     // MARK: tick
 
     func tick(_ i: HandoffInput) -> [HandoffAction] {
         let now = i.now
+        let earbudOutput = i.earbudOutput ?? i.owner
         var out: [HandoffAction] = []
+        if !i.owner { pinned = false }
         if pairChanged {
             prevOwner = i.owner
             strayOwner = false
@@ -320,6 +362,7 @@ final class HandoffCore {
         }
         defer {
             prevOwner = i.owner
+            playedOnEarbuds = i.owner && earbudOutput
             phase = computePhase(i)
         }
 
@@ -330,19 +373,53 @@ final class HandoffCore {
         if claimBlocked, !i.playing, now.timeIntervalSince(lastLocalPlayingAt) >= 2, now.timeIntervalSince(blockedAt) >= 4 {
             claimBlocked = false
         }
+        if !i.playing, pending == nil, now.timeIntervalSince(lastLocalPlayingAt) >= 2 { mediaAttempted = false }
         if i.playing { lastLocalPlayingAt = now; if playingSince == nil { playingSince = now } } else { playingSince = nil }
-        if i.ear.ear == .none { if earOutSince == nil { earOutSince = now } } else { earOutSince = nil }
+        if i.ear.trusted, i.ear.ear == .none { if earOutSince == nil { earOutSince = now } } else { earOutSince = nil }
         if i.owner { if ownerSince == nil { ownerSince = now } } else { ownerSince = nil }
         let fresh = i.peers.filter { now.timeIntervalSince($0.seenAt) < 5 }
+        let wearOwners = fresh.filter { $0.owner && $0.sameEarbuds }
+        let ownerWear: Ear? = i.owner || wearOwners.isEmpty ? nil : wearOwners.count == 1 ? wearOwners[0].ear : .unknown
+        let wear = ownerWear ?? (i.ear.trusted ? i.ear.ear : .unknown)
+        let worn = wear == .one || wear == .both
+        let reportedOut = wearOwners.contains { $0.ear == .none } ||
+            (wear == .none && (i.owner || !claimWearFromOwner || pending != .claim))
+        // The original report can bridge teardown. A confirmed removal by either holder ends the claim.
+        let bridgingRelease = claimHasWearProof && pending == .claim &&
+            now.timeIntervalSince(claimStartedAt) < 15 && !reportedOut
+        handoffWearHold = reportedOut ? "earbuds are out of your ears" :
+            (worn || bridgingRelease ? nil : "waiting for the earbuds to be worn")
+        let locallyWorn = i.ear.trusted && (i.ear.ear == .one || i.ear.ear == .both)
+        if wear == .none { confirmedOut = true }
+        if confirmedOut && (wear == .one || wear == .both) { mediaAttempted = false; confirmedOut = false }
+        let eligibleMedia = handoffWearHold == nil && (i.callReturn || i.allowMediaClaim)
+        func peerWantsEarbuds(_ peer: HandoffPeer) -> Bool {
+            locallyWorn && !peer.owner && peer.playing && peer.sameEarbuds
+        }
+        func newMediaTaker(_ peer: HandoffPeer) -> Bool {
+            guard peerWantsEarbuds(peer), let since = peer.playingSince else { return false }
+            return ownerSince.map { since > $0 } ?? true
+        }
         // A fresh device that had the earbuds a tick ago and has them no more let go of them just now.
-        let ownersNow = Set(fresh.filter(\.owner).map(\.name))
-        if peerOwners.subtracting(ownersNow).contains(where: { n in fresh.contains { $0.name == n } }) { peerLetGoAt = now }
+        let ownersNow = Set(wearOwners.map(\.name))
+        let peerJustLetGo = peerOwners.subtracting(ownersNow).contains { name in
+            fresh.contains { $0.name == name && !$0.owner && $0.sameEarbuds }
+        }
+        if peerJustLetGo { peerLetGoAt = now }
         peerOwners = ownersNow
-        if i.owner && !prevOwner {
-            let asked = pending == .claim || now.timeIntervalSince(claimStartedAt) < 30
+        let asked = pending == .claim || now.timeIntervalSince(claimStartedAt) < 30
+        if !i.owner { strayOwner = false }
+        else if !prevOwner {
             let handoffJustNow = now.timeIntervalSince(peerLetGoAt) < 15 || now.timeIntervalSince(lastReleaseAt) < 15
             strayOwner = !asked && handoffJustNow
-        } else if !i.owner { strayOwner = false }
+        } else if peerJustLetGo, !asked, !i.playing, let ownerSince, now.timeIntervalSince(ownerSince) < 5,
+                  fresh.contains(where: { peer in
+                      guard !peer.owner, peer.playing, peer.sameEarbuds, let since = peer.playingSince else { return false }
+                      return since <= ownerSince
+                  }) {
+            // The old owner's BLE release can arrive after our unsolicited reconnect.
+            strayOwner = true
+        }
         // Safe mode is a pause, not a stop: it ends after safeModeSeconds, or as soon as some device has the earbuds,
         // which shows they work again (they were often just in the case while a call tried to take them).
         if safeMode, now.timeIntervalSince(safeSince) >= settings.safeModeSeconds || i.owner || fresh.contains(where: { $0.owner }) {
@@ -352,38 +429,75 @@ final class HandoffCore {
         }
         let cooled = now.timeIntervalSince(lastHandoff) >= cooldownNow
         inCallPhase = false
+        let peerCall = fresh.first { $0.call }
+        let canRequestMedia = i.gate == nil && !safeMode && !claimBlocked && !i.inCall && peerCall == nil
+        mediaReady = canRequestMedia && eligibleMedia && (!mediaAttempted || pendingMedia || i.callReturn)
+        if pendingMedia, !cancelMediaClaim {
+            // Starting Bluetooth can briefly remove the player's output while it recreates its stream.
+            let quietFor = now.timeIntervalSince(lastLocalPlayingAt)
+            if i.inCall || peerCall != nil { mediaClaimCancellation = "call priority" }
+            else if !canRequestMedia { mediaClaimCancellation = "automatic switching is held" }
+            else if let handoffWearHold { mediaClaimCancellation = handoffWearHold }
+            else if !i.allowMediaClaim && !i.callReturn { mediaClaimCancellation = "selected output changed" }
+            else if !i.playing && quietFor >= (i.settlingMediaRoute ? 4 : 1) { mediaClaimCancellation = "playback stopped" }
+        }
+        if cancelMediaClaim { mediaReady = false }
 
-        // A call anywhere gets the earbuds. The device with the call has priority.
-        if let cp = fresh.first(where: { $0.call }), !i.inCall {
+        let pinnedPeer = i.peers.first { $0.owner && $0.sameEarbuds && $0.pinned }
+        // A call can interrupt playback, but a pinned owner keeps the link.
+        if let cp = peerCall, !i.inCall, !(i.owner && pinned) {
             inCallPhase = true
             ears.clear()
             holdReason = "call on \(cp.name)"
-            if i.owner, yieldedForCall != cp.name, pending == nil {
+            if lastCallReleasePeer?.name != cp.name {
+                yieldedForCall = nil
+                callReleaseAttempts = 0
+                callReleaseRetryAt = .distantPast
+            }
+            lastCallReleasePeer = (cp.name, now)
+            if i.owner, locallyWorn, cp.sameEarbuds, (!cp.owner || (i.playing && earbudOutput)), callReleaseAttempts < 3, yieldedForCall != cp.name, pending == nil, now >= callReleaseRetryAt {
+                callReleaseAttempts += 1
                 yieldedForCall = cp.name
-                if i.playing { out += pauseBeforeRelease("call on \(cp.name)", now) }
+                if i.playing && earbudOutput { out += pauseBeforeRelease("call on \(cp.name)", now) }
                 out += startRelease("call on \(cp.name)", now)
             }
             return out
         }
-        yieldedForCall = nil
+        if let last = lastCallReleasePeer,
+           fresh.contains(where: { $0.name == last.name && !$0.call }) || now.timeIntervalSince(last.seen) >= 15 {
+            lastCallReleasePeer = nil
+            yieldedForCall = nil
+            callReleaseAttempts = 0
+            callReleaseRetryAt = .distantPast
+        }
         if i.inCall {
             inCallPhase = true
             ears.clear()
-            holdReason = nil
-            if !i.owner, i.playing || !settings.callNeedsPlaying, cooled, pending == nil, !safeMode, !claimBlocked, i.gate == nil, earInForClaim(i, fresh) {
-                out += startClaim("call here", manual: false, now)
+            holdReason = pinnedPeer.map { "earbuds pinned on \($0.name)" } ?? (i.owner ? nil : handoffWearHold)
+            if !i.owner, pinnedPeer == nil, i.playing || !settings.callNeedsPlaying, cooled, pending == nil, !safeMode, handoffWearHold == nil {
+                out += startClaim("call here", manual: false, now, wearFromOwner: ownerWear != nil)
             }
             return out
         }
 
         // macOS handles AirPods Automatic Ear Detection.
         if settings.pauseOnWearChange {
-            switch ears.update(now: now, reading: i.ear, playing: i.playing, owner: i.owner,
+            if i.owner && i.onSpeaker && !earbudOutput && i.playing { ears.clear() }
+            // Keep a removal pause pending while the speaker fallback restores the earbud route.
+            let waitingForRoute = ears.waiting && (!earbudOutput || i.settlingWearReturn) && i.ear.ear != .none
+            // The next device can announce playback only after receiving this owner's in-ear report.
+            if !i.owner || !ears.waiting || !locallyWorn { wearResumeReadyAt = nil }
+            else if wearResumeReadyAt == nil { wearResumeReadyAt = now }
+            let waitingForPeer = wearResumeReadyAt.map { readyAt in
+                settings.live && !pinned && (pending == .release || (!i.playing && fresh.contains {
+                    newMediaTaker($0) || (!$0.owner && $0.sameEarbuds && now.timeIntervalSince(readyAt) < 2.5)
+                }))
+            } ?? false
+            switch ears.update(now: now, reading: waitingForRoute || waitingForPeer ? .unknown : i.ear,
+                               playing: i.playing && earbudOutput, owner: i.owner && (earbudOutput || ears.waiting),
                                pauseOnOne: settings.pauseWhenOneOut, resumeWithin: settings.resumeWithin) {
             case .pause: out.append(pause("earbud removed (\(i.ear.summary))", now))
-            case .removedAlreadyStopped: out.append(.info("earbud removed, playback already stopped, will resume when back"))
             case .resume: out.append(.resume(reason: "earbuds back in (\(i.ear.summary))"))
-            case .alreadyPlaying: out.append(.info("earbuds back in, audio is already playing"))
             case .expired: out.append(.info("resume window expired"))
             case .removedNotPlaying, .none: break
             }
@@ -394,20 +508,25 @@ final class HandoffCore {
             lostAt = now
             // Play/Pause is a toggle on the Mac. After our own pause or release the audio is already paused and the
             // output only looks busy; a second key would start the music again on the speakers.
-            let ours = pending == .release || now.timeIntervalSince(lastReleaseAt) < 15
+            let preserveMedia = now < preserveOnLossUntil
+            preserveOnLossUntil = .distantPast
+            let ours = preserveMedia || pending == .release || now.timeIntervalSince(lastReleaseAt) < 15
             let pausedRecently = now.timeIntervalSince(lastPauseAt) < 6
             // The output often drops out for a moment as the sound moves to the speakers, so "playing a moment ago" counts.
-            if playedJustNow && !ours && !pausedRecently {
+            if playedOnEarbuds && playedJustNow && !ours && !pausedRecently {
                 out.append(pause("lost the earbuds", now))
-            } else if playedJustNow {
+            } else if playedOnEarbuds && playedJustNow && !preserveMedia {
                 out.append(.info("earbuds left, audio was already paused by EarHop, no second key"))
             }
-            block(now)
+            if playedOnEarbuds && !preserveMedia { block(now) }
         }
 
+        if i.owner && pinned { holdReason = nil; return out }
+
         // The current owner blocks a claim only while it still plays and started after us, or played a moment ago.
-        let ownerBusy = fresh.first { p in
+        let ownerBusy = pinnedPeer ?? fresh.first { p in
             guard p.owner else { return false }
+            if p.pinned && p.sameEarbuds { return true }
             // Follow my attention: the user is here and not on the owner, so the owner's audio does not hold the earbuds.
             if settings.followAttention, i.attention, !p.att { return false }
             if p.playing {
@@ -419,7 +538,8 @@ final class HandoffCore {
         }
         // Priority only breaks a near tie (both started within 2.5 s). Otherwise the newest playback wins.
         let outranker = fresh.first { p in
-            guard !p.owner, p.playing, p.ear == .both || p.ear == .one, prio(p.name) < prio(settings.deviceName),
+            guard !p.owner, p.playing, p.sameEarbuds,
+                  prio(p.name) < prio(settings.deviceName),
                   let theirs = p.playingSince, let mine = playingSince else { return false }
             return abs(theirs.timeIntervalSince(mine)) <= 2.5
         }
@@ -433,38 +553,41 @@ final class HandoffCore {
             else if claimBlocked { holdReason = "just let go, waiting for this device's audio to stop" }
             else if let p = ownerBusy { holdReason = "\(p.name) is still playing" }
             else if let p = outranker { holdReason = "\(p.name) has priority" }
-            else if !earInForClaim(i, fresh) { holdReason = "earbuds are not in your ears" }
+            else if mediaAttempted && !i.callReturn { holdReason = "waiting for new playback or earbud insertion" }
+            else if !i.allowMediaClaim { holdReason = "keeping the selected audio output" }
+            else if let handoffWearHold { holdReason = handoffWearHold }
             else if let g = i.gate { holdReason = "held: \(g)" }
             else if !cooled { holdReason = "cooling down after the last switch" }
             else if !playedLongEnough { holdReason = "waiting for playback to settle" }
         }
 
         if !i.owner, i.playing, cooled, pending == nil, !safeMode, !claimBlocked, ownerBusy == nil, outranker == nil,
-           earInForClaim(i, fresh), playedLongEnough {
+           eligibleMedia, (!mediaAttempted || i.callReturn), playedLongEnough {
             if let g = i.gate {
                 if now.timeIntervalSince(gateLoggedAt) > 60 { gateLoggedAt = now; out.append(.info("auto claim held: \(g)")) }
             } else {
-                out += startClaim("playing here", manual: false, now)
+                out += startClaim("playing here", manual: false, now, wearFromOwner: ownerWear != nil)
             }
-        } else if i.owner, cooled, pending == nil, let eo = earOutSince, now.timeIntervalSince(eo) >= settings.releaseAfterOut,
+        } else if i.owner, cooled, pending == nil, let eo = earOutSince, let heldSince = ownerSince,
+                  now.timeIntervalSince(max(eo, heldSince)) >= settings.releaseAfterOut,
                   // While the sound plays on the speakers (speaker fallback) the earbuds stay, so it can move back to
                   // them; once that has been quiet as long, they are let go as usual.
                   !i.onSpeaker || now.timeIntervalSince(lastLocalPlayingAt) >= settings.releaseAfterOut {
             out += startRelease("out of ears", now)
         } else if i.owner, cooled, pending == nil, i.playing, let mine = playingSince,
                   let taker = fresh.first(where: { p in
-                      !p.owner && p.playing && p.ear != .none
+                      peerWantsEarbuds(p)
                           && (p.playingSince.map { now.timeIntervalSince($0) >= relNeed
                               && (($0 > mine.addingTimeInterval(1) && $0 > (ownerSince ?? .distantPast))
                                   // Follow my attention: the user moved to that device and is not on this one.
                                   || (settings.followAttention && p.att && !i.attention)) } ?? false)
                   }) {
             // Another device started after this one: pause first, then let go, so the two never stream together.
-            out += pauseBeforeRelease("\(taker.name) started playing", now)
+            if earbudOutput { out += pauseBeforeRelease("\(taker.name) started playing", now) }
             out += startRelease("\(taker.name) started playing", now)
         } else if i.owner, strayOwner, pending == nil, !i.playing, let os = ownerSince, now.timeIntervalSince(os) < 20,
                   let taker = fresh.first(where: { p in
-                      !p.owner && p.playing && p.ear != .none && (p.playingSince.map { now.timeIntervalSince($0) >= relNeed } ?? false)
+                      peerWantsEarbuds(p) && (p.playingSince.map { now.timeIntervalSince($0) >= relNeed } ?? false)
                   }) {
             // The earbuds came here by themselves in the middle of a handoff (seen with Galaxy Buds on 2026-11-08: the
             // Mac let go for the phone and the Buds reconnected to the idle tablet first). Hand them on at once.
@@ -472,10 +595,10 @@ final class HandoffCore {
             out += startRelease("the earbuds came here by themselves while \(taker.name) was taking them", now)
         } else if i.owner, cooled, pending == nil, !i.playing, now.timeIntervalSince(lastLocalPlayingAt) >= settings.quiet,
                   let taker = fresh.first(where: { p in
-                      guard !p.owner, p.playing, p.ear != .none, let since = p.playingSince else { return false }
+                      guard newMediaTaker(p), let since = p.playingSince else { return false }
                       // Audio that was already playing when this device got the earbuds (Quick Connect, a manual take)
                       // is not a new start, so it does not pull them away.
-                      return now.timeIntervalSince(since) >= relNeed && since > (ownerSince ?? .distantPast)
+                      return now.timeIntervalSince(since) >= relNeed
                   }) {
             out += startRelease("\(taker.name) is playing", now)
         }

@@ -136,6 +136,21 @@ sealed class HandoffSim
     /// <summary>The handoff timelines, the same as runHandoffSimTests in SimTests.swift.</summary>
     public static void RunAll(Action<string, bool> check)
     {
+        {
+            var start = DateTime.UnixEpoch;
+            var core = new HandoffCore(new HandoffSettings());
+            var outOfEar = new EarReading(Ear.None, "sim", EarConfidence.High);
+            var peers = new List<HandoffPeer>();
+            IEnumerable<HandoffAction> Tick(double elapsed, bool owner) =>
+                core.Tick(new HandoffInput(start.AddSeconds(elapsed), false, outOfEar, owner, false, peers, null));
+            Tick(0, true);
+            check("unworn idle link releases after the full dwell", Tick(121, true).Any(a => a is HandoffAction.Release));
+            core.ReleaseFinished(start.AddSeconds(122));
+            Tick(122, false);
+            Tick(123, true);
+            check("quick idle reconnect does not repeat the release", !Tick(128, true).Any());
+            check("unworn reconnected link still releases after the dwell", Tick(244, true).Any(a => a is HandoffAction.Release));
+        }
         { // 1. Mac owns and plays, the phone starts playing.
             var w = new HandoffSim(); var mac = w.Add("mac", true); var phone = w.Add("phone");
             w.Holder = "mac"; w.UserPlay(mac); w.Run(5);
@@ -222,7 +237,7 @@ sealed class HandoffSim
             w.UserPlay(phone); w.Run(0.25);
             mac.Ear = mac.Ear with { Ear = Ear.None }; w.Run(15);
             check("sim11 single pause during removal and handoff", mac.Pauses == 1 && !mac.PlayerOn);
-            check("sim11 phone gets the earbuds", w.Holder == "phone");
+            check("sim11 confirmed owner removal blocks the switch", w.Holder == "mac" && phone.Claims == 0);
         }
         { // 12. Quick Connect moves the earbuds without EarHop.
             var w = new HandoffSim(); var mac = w.Add("mac", true); w.Add("phone");
@@ -305,8 +320,12 @@ sealed class HandoffSim
             w.UserPlay(pc); w.Run(15);
             check("pc takes the earbuds without an ear reading", w.Holder == "pc");
             check("pc: phone paused once", phone.Pauses == 1 && !phone.PlayerOn);
-            w.UserPlay(phone); w.Run(15);
-            check("pc lets go when the phone starts again", w.Holder == "phone" && pc.Pauses == 1);
+            w.UserPlay(phone); w.Run(3);
+            check("phone waits when the PC owner has no wear report", w.Holder == "pc" && phone.Claims == 0);
+            pc.Ear = new EarReading(Ear.Both, "sim", EarConfidence.High);
+            phone.Ear = new EarReading(Ear.None, "sim", EarConfidence.High);
+            w.Run(15);
+            check("PC owner wear lets the phone take the earbuds", w.Holder == "phone" && pc.Pauses == 1);
         }
     }
 }

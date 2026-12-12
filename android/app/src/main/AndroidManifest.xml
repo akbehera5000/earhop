@@ -54,7 +54,7 @@
         android:allowBackup="false"
         android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher_round"
-        android:label="EarHop"
+        android:label="@string/earhop_app_name"
         android:theme="@android:style/Theme.DeviceDefault.Light.NoActionBar">
 
         <!-- The QR scanner (ZXing Android Embedded) is fixed to landscape by its own manifest; here it follows how the
@@ -90,7 +90,7 @@
         <receiver
             android:name=".EarWidget"
             android:exported="true"
-            android:label="EarHop">
+            android:label="@string/earhop_app_name">
             <intent-filter>
                 <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
             </intent-filter>
@@ -211,6 +211,20 @@
             </intent-filter>
         </activity>
 
+        <activity
+            android:name=".ReceivedFileActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.received-files"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data android:name="android.support.FILE_PROVIDER_PATHS" android:resource="@xml/received_file_paths" />
+        </provider>
+
         <provider
             android:name=".ClipImageProvider"
             android:authorities="com.earhop.logger.clip"
@@ -231,7 +245,7 @@
         <service
             android:name=".EarMediaListener"
             android:exported="true"
-            android:label="EarHop"
+            android:label="@string/earhop_app_name"
             android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
             <intent-filter>
                 <action android:name="android.service.notification.NotificationListenerService" />

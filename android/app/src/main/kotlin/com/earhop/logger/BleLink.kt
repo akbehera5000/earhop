@@ -186,13 +186,24 @@ class BleLink(private val ctx: Context, private val secret: String, private val 
         private set
     val lastScanStart: Long get() = scanStartedAt
 
+    @Volatile var advertisingCapacityLimited = false
+        private set
+    @Volatile private var nextAdvertiserRetry = 0L
+
     private val advCb = object : AdvertiseCallback() {
         override fun onStartFailure(errorCode: Int) {
             // Already started counts as working.
             advertisingOk = errorCode == ADVERTISE_FAILED_ALREADY_STARTED
-            if (!advertisingOk) EhLog.w("ble: advertise failed code=$errorCode")
+            advertisingCapacityLimited = BuildConfig.TABLET_BUILD && errorCode == ADVERTISE_FAILED_TOO_MANY_ADVERTISERS
+            if (advertisingCapacityLimited) {
+                nextAdvertiserRetry = android.os.SystemClock.elapsedRealtime() + 30_000
+                EhLog.w("ble: Android has no free advertising instance; keeping the peer scan running")
+            } else if (!advertisingOk) EhLog.w("ble: advertise failed code=$errorCode")
         }
-        override fun onStartSuccess(settingsInEffect: android.bluetooth.le.AdvertiseSettings?) { advertisingOk = true }
+        override fun onStartSuccess(settingsInEffect: android.bluetooth.le.AdvertiseSettings?) {
+            advertisingOk = true
+            advertisingCapacityLimited = false
+        }
     }
 
     @SuppressLint("MissingPermission")
@@ -281,7 +292,8 @@ class BleLink(private val ctx: Context, private val secret: String, private val 
         }
         announcedOwnerProfile = ownerProfile
         val fast = (s.owner && now < ownershipBurstUntil) || (now < burstUntil && !(s.owner && s.playing))
-        if (key == lastKey && fast == fastNow && now - lastAdvertAt < 60_000) return
+        if (android.os.SystemClock.elapsedRealtime() < nextAdvertiserRetry) return
+        if (!advertisingCapacityLimited && key == lastKey && fast == fastNow && now - lastAdvertAt < 60_000) return
         fastNow = fast
         lastKey = key
         lastAdvertAt = now

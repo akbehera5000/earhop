@@ -34,7 +34,7 @@ struct FileTransfersView: View {
 
     private func row(_ file: FileDelivery) -> some View {
         let peer = DeviceName.pretty(file.peer)
-        let size = file.size < 0 ? "Unknown size" : ByteCountFormatter.string(fromByteCount: file.size, countStyle: .file)
+        let size = file.size < 0 ? "Source unavailable" : ByteCountFormatter.string(fromByteCount: file.size, countStyle: .file)
         return VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .center, spacing: 10) {
                 VStack(alignment: .leading, spacing: 3) {
@@ -54,8 +54,17 @@ struct FileTransfersView: View {
                         .accessibilityLabel("Cancel \(file.name) to \(peer)")
                         .help("Stop sending this file. A file already saved on the other device stays there.")
                 } else if !file.incoming, file.state == .failed {
-                    Button("Resend") { queue.retry(file.id) }
-                        .accessibilityLabel("Resend \(file.name) to \(peer)")
+                    if queue.canRetry(file.id) {
+                        Button("Retry") { queue.retry(file.id) }
+                            .accessibilityLabel("Resend \(file.name) to \(peer)")
+                    }
+                    Button("Discard") { queue.discard(file.id) }
+                        .accessibilityLabel("Discard failed transfer of \(file.name)")
+                        .help("Remove this transfer and its staged copy. Your original file stays where it is.")
+                } else if file.state == .received, let url = file.location {
+                    Button("Open") { Notifier.openFile(url) }
+                        .accessibilityLabel("Open \(file.name)")
+                        .contextMenu { Button("Show in Finder") { Notifier.openFile(url, reveal: true) } }
                 }
             }
             if file.state.showsProgress, let fraction = file.fraction {

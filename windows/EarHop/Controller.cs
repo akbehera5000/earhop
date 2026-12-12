@@ -28,6 +28,7 @@ sealed class Controller
     public Func<Task<bool>>? Nudge;
     /// <summary>Runs on the UI thread right before a release (closes the Buds status channel first).</summary>
     public Action? BeforeRelease;
+    public (string Peer, DateTime At)? BudsRelease;
     private readonly SynchronizationContext ui;
 
     public Controller(Config cfg, BtAudio bt)
@@ -105,6 +106,23 @@ sealed class Controller
         }
     }
 
+    public string? PeerProfile(string sender)
+    {
+        lock (gate) return peers.TryGetValue(sender, out var peer) ? peer.Status.Prof : null;
+    }
+
+    public bool BudsBatteryOwner(string sender)
+    {
+        lock (gate)
+        {
+            var now = DateTime.UtcNow;
+            return peers.TryGetValue(sender, out var source) && source.Status.Owner && source.Status.Prof == "buds" &&
+                (now - source.SeenAt).TotalSeconds < 40 &&
+                !peers.Values.Any(p => p.Status.Dev != sender && p.Status.Owner && p.Status.Prof == "buds" &&
+                    (now - p.SeenAt).TotalSeconds < 5 && p.SeenAt > source.SeenAt);
+        }
+    }
+
     // MARK: events and actions
 
     private void Emit(string kind, string text, bool dry = false)
@@ -140,6 +158,17 @@ sealed class Controller
         string name = cfg.EarbudsShort;
         if (!cfg.LiveMode) { Emit("claim", $"would claim {name} ({reason})", true); return; }
         Emit("info", $"claiming {name} ({reason})");
+        bool verifyStereo = cfg.IsBuds && reason == "playing here";
+        string filter = bt.NameFilter;
+        bool Ready() => verifyStereo ? bt.SelectedStereo(filter) : bt.Connected();
+        bool SamePair() => !verifyStereo || filter == bt.NameFilter;
+        bool Confirmed()
+        {
+            if (!SamePair() || !Ready()) return false;
+            if (!verifyStereo) return true;
+            Thread.Sleep(150);
+            return SamePair() && Ready();
+        }
         Task.Run(() =>
         {
             bool ok = false;
@@ -156,15 +185,17 @@ sealed class Controller
                     {
                         Stage = $"Waiting for {holder} to let go";
                         double waited = 0;
-                        while (waited < 8 && OwnerPeer() != null && !bt.Connected()) { Thread.Sleep(150); waited += 0.15; }
+                        while (waited < 8 && OwnerPeer() != null && !Ready()) { Thread.Sleep(150); waited += 0.15; }
                         Log.Write($"claim: waited {waited:0.0} s for {holder} to let go");
                     }
+                    if (verifyStereo && !manual && OwnerPeer() is string current && !Ready())
+                        throw new InvalidOperationException($"{current} is still connected to the {name}");
                     var started = DateTime.UtcNow;
                     // First a plain connect request, given 6 s. Then, if the earbuds did not come, the link is brought up
                     // another way (the Buds' serial channel) and the request is sent again, with the full wait.
-                    for (int attempt = 1; attempt <= 3 && !ok; attempt++)
+                    for (int attempt = 1; attempt <= 3 && !ok && SamePair(); attempt++)
                     {
-                        if (bt.Connected()) { ok = true; break; }
+                        if (Confirmed()) { ok = true; break; }
                         Stage = "Connecting here";
                         if (attempt == 2 && Nudge != null)
                         {
@@ -182,15 +213,16 @@ sealed class Controller
                         }
                         // The first request gets 4 s (Windows' own Connect takes about 2 to 4 s), later ones the full wait.
                         int waits = attempt == 1 ? 40 : cfg.IsBuds ? 150 : 80;
-                        for (int i = 0; i < waits; i++)
+                        for (int i = 0; i < waits && SamePair(); i++)
                         {
                             Thread.Sleep(100);
-                            if (i == 10) Stage = "Confirming connection";
-                            if (bt.Connected()) { ok = true; break; }
+                            if (i == 10) Stage = verifyStereo ? "Confirming stereo output" : "Confirming connection";
+                            if (Confirmed()) { ok = true; break; }
                         }
                         if (!ok && attempt < 3) Log.Write($"connect: not connected yet after attempt {attempt}, trying again ({attempt + 1} of 3)");
                     }
-                    if (ok) Log.Write($"claim: link up {(DateTime.UtcNow - started).TotalSeconds:0.0} s after connect started");
+                    if (ok) Log.Write($"claim: {(verifyStereo ? "stereo confirmed" : "link up")} {(DateTime.UtcNow - started).TotalSeconds:0.0} s after connect started");
+                    else if (verifyStereo && bt.Connected()) why = $"the {name} connected, but Windows has not selected them for stereo playback";
                     else why = OwnerPeer() is string h ? $"{h} is still connected to the {name}" : $"the {name} did not accept the connection. Connect them from Bluetooth settings";
                 }
             }
@@ -198,6 +230,7 @@ sealed class Controller
             ui.Post(_ =>
             {
                 Stage = null;
+                if (!SamePair()) { Core.CancelClaim(); return; }
                 LastFailure = ok ? null : why;
                 Run(Core.ClaimFinished(ok, manual, why, DateTime.UtcNow));
                 if (ok) Emit("claim", $"{name} connected ({reason})");
@@ -209,6 +242,10 @@ sealed class Controller
     {
         string name = cfg.EarbudsShort;
         if (!cfg.LiveMode) { Emit("release", $"would release {name} ({reason})", true); return; }
+        bool buds = cfg.IsBuds;
+        string filter = bt.NameFilter;
+        string? destination = buds ? PeerInfos().FirstOrDefault(p => p.Age < 5 &&
+            (reason == $"{p.Name} started playing" || reason == $"{p.Name} is playing" || reason == $"call on {p.Name}"))?.Name : null;
         Stage = $"Releasing {name}";
         try { BeforeRelease?.Invoke(); } catch (Exception e) { Log.Write($"release: {e.Message}"); }
         Task.Run(() =>
@@ -222,7 +259,9 @@ sealed class Controller
             ui.Post(_ =>
             {
                 Stage = null;
-                Core.ReleaseFinished(DateTime.UtcNow);
+                Core.ReleaseFinished(DateTime.UtcNow, retryCallRelease: buds && still && filter == bt.NameFilter);
+                if (buds && filter != bt.NameFilter) return;
+                if (!still && destination != null) BudsRelease = (destination, DateTime.UtcNow);
                 if (still) { LastFailure = $"the {name} are still connected to this PC"; Emit("info", $"release: {name} still connected after {took:0.0} s ({n} profiles asked)"); }
                 else { LastFailure = null; Emit("release", $"{name} disconnected ({reason}) in {took:0.0} s"); }
             }, null);

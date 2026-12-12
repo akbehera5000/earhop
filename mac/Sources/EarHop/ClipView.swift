@@ -5,7 +5,7 @@ enum ClipMode: String {
     case ble, both, wifi
     var explanation: String {
         switch self {
-        case .both: return "Text goes over Bluetooth LE and Wi-Fi at the same time and the first copy to arrive wins. Images go over Wi-Fi. Recommended."
+        case .both: return "Text prefers Bluetooth LE and falls back to Wi-Fi. Images prefer Wi-Fi."
         case .ble: return "Text goes over Bluetooth LE only, so it works without Wi-Fi, within about one room. Large images require Wi-Fi."
         case .wifi: return "Everything goes over Wi-Fi. The devices must be on the same network. Works across rooms and is fastest for long text."
         }
@@ -58,13 +58,15 @@ struct ClipRecentRow: View {
                 }
                 VStack(alignment: .leading, spacing: 1) {
                     Text(preview).font(.caption).lineLimit(1).truncationMode(.tail)
-                    if r.sent, !r.receipt.isEmpty {
+                    if r.kind == "file", r.availableFile == nil {
+                        Text("File is no longer available").font(.caption2).foregroundStyle(.secondary)
+                    } else if r.sent, !r.receipt.isEmpty {
                         Text(r.receipt).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
                     }
                 }
                 Spacer(minLength: 4)
                 Text(r.sent ? "to \(r.dev)" : "from \(r.dev)").font(.caption2).foregroundStyle(.secondary).lineLimit(1)
-                if r.text != nil, r.kind != "image" {
+                if r.text != nil, r.kind != "image", r.kind != "file" || isPinned {
                     Button { togglePin() } label: { Image(systemName: isPinned ? "pin.fill" : "pin") }
                         .buttonStyle(.plain).help(isPinned ? "Unpin" : "Pin: keep it, also after a restart")
                         .accessibilityLabel(isPinned ? "Unpin" : "Pin")
@@ -75,7 +77,7 @@ struct ClipRecentRow: View {
         }
         .buttonStyle(.plain)
         .help("Copy this again")
-        .accessibilityLabel("\(r.sent ? "Sent" : "Received") \(preview), \(r.sent ? "to" : "from") \(r.dev). \(r.receipt) Copy again.")
+        .accessibilityLabel("\(r.sent ? "Outgoing" : "Received") \(preview), \(r.sent ? "to" : "from") \(r.dev). \(r.receipt) Copy again.")
     }
     private var isPinned: Bool { state.clipPinned.contains { $0.text == r.text && $0.kind == r.kind } }
 

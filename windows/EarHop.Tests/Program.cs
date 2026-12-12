@@ -21,6 +21,38 @@ Check("shared earbuds converge on the newest valid explicit choice",
     !sharedAuto.NewerThan(sharedAuto) && sharedBuds.NewerThan(new EarbudSelection("airpods", 1000)));
 var selectionRoute = ClipRoute.Plan(EarbudSelection.Kind, 180, "both", casePeer, casePeer, casePeer);
 Check("earbud selection uses both available links", selectionRoute.Ble.SetEquals(casePeer) && selectionRoute.Wifi.SetEquals(casePeer));
+var releaseReachable = new[] { "mac", "tab" };
+var budsReleaseRoute = ClipRoute.Plan("buds-release", 320, "both", casePeer, releaseReachable, releaseReachable);
+Check("Buds release targets only the receiver on both links", budsReleaseRoute.Ble.SetEquals(casePeer) && budsReleaseRoute.Wifi.SetEquals(casePeer));
+Check("Buds media route requires a stereo music format",
+    HandoffCore.IsStereoMediaFormat(2, 48000) && !HandoffCore.IsStereoMediaFormat(1, 48000) &&
+    !HandoffCore.IsStereoMediaFormat(2, 16000));
+var wearStart = DateTime.UnixEpoch.AddDays(1);
+bool WearClaim(Ear local, Ear remote)
+{
+    var core = new HandoffCore(new HandoffSettings());
+    List<HandoffAction> Tick(DateTime at) => core.Tick(new HandoffInput(at, true,
+        new EarReading(local, "test", EarConfidence.High), false, false,
+        new() { new HandoffPeer("phone", false, remote, true, false, at, null, null) }, null));
+    Tick(wearStart);
+    return Tick(wearStart.AddSeconds(2)).Any(action => action is HandoffAction.Claim);
+}
+Check("owner announces wear for receiving devices", WearClaim(Ear.None, Ear.One));
+Check("owner out or unknown blocks even a worn local beacon",
+    !WearClaim(Ear.Both, Ear.None) && !WearClaim(Ear.Both, Ear.Unknown));
+var releaseTime = DateTime.UtcNow;
+var callCore = new HandoffCore(new HandoffSettings { DeviceName = "pc" });
+bool ReleaseForCall(DateTime at) => callCore.Tick(new HandoffInput(at, false, EarReading.Unknown, true, false,
+    new() { new HandoffPeer("phone", false, Ear.Both, false, true, at, null, null) }, null)).Any(a => a is HandoffAction.Release);
+bool firstRelease = ReleaseForCall(releaseTime);
+callCore.ReleaseFinished(releaseTime, retryCallRelease: true);
+bool waitsForRetry = !ReleaseForCall(releaseTime.AddMilliseconds(500));
+bool retries = ReleaseForCall(releaseTime.AddSeconds(1));
+callCore.ReleaseFinished(releaseTime.AddSeconds(1), retryCallRelease: true);
+bool lastRetry = ReleaseForCall(releaseTime.AddSeconds(2));
+callCore.ReleaseFinished(releaseTime.AddSeconds(2), retryCallRelease: true);
+Check("A failed Buds call release retries twice, with a pause between attempts",
+    firstRelease && waitsForRetry && retries && lastRetry && !ReleaseForCall(releaseTime.AddSeconds(4)));
 var caseRoute = ClipRoute.Plan("airpods-case", 180, "both", casePeer, casePeer, casePeer);
 Check("case battery delivery uses both available links", caseRoute.Ble.SetEquals(casePeer) && caseRoute.Wifi.SetEquals(casePeer));
 var caseReading = new CaseBattery(84, 1000, true);
@@ -198,6 +230,57 @@ Check("buds encode roundtrip", encMsgs.Count == 1 && encMsgs[0].Id == BudsProtoc
 var full = new byte[40]; full[0] = 5; full[2] = 80; full[3] = 70; full[6] = 0x12; full[7] = 55; full[9] = 3; full[10] = 0x8F; full[12] = 2;
 var fs = BState(0x61, full);
 Check("buds full status", fs.Noise == "ambient" && fs.Eq == "dynamic" && fs.BattL == 80 && fs.BattR == 70 && fs.BattCase == 55 && fs.TouchOn == true && fs.Ear == Ear.One && fs.PlaceR == "idle");
+var voicePayload = new byte[46];
+voicePayload[0] = 14; voicePayload[14] = 0x46; voicePayload[15] = 1;
+voicePayload[26] = 1; voicePayload[27] = 1;
+var voiceAck = new BudsProtocol.Msg(0x42, new byte[] { 0x7B, 2 }, true);
+Check("Voice Detect waits for a verified model report",
+    BudsProtocol.Apply(voiceAck, new()).VoiceDuration == null &&
+    BudsProtocol.Apply(new(0x61, voicePayload), new()).VoiceDetect == null);
+var voiceState = BudsProtocol.Apply(new(0x61, voicePayload, true), new());
+Check("Buds2 Pro Voice Detect and duration data", voiceState.VoiceDetect == true && voiceState.VoiceDuration == 10 &&
+    BudsProtocol.Apply(new(0x61, voicePayload[..27], true), BudsProtocol.Apply(voiceAck, voiceState)).VoiceDuration == 15 &&
+    voiceAck.Confirms(0x7B, 2) && !voiceAck.Confirms(0x7A, 2));
+Check("Voice Detect duration command encoding",
+    new[] { 5, 10, 15 }.Select(s => BudsProtocol.VoiceDurationCommand(s)![4]).SequenceEqual(new byte[] { 0, 1, 2 }) &&
+    BudsProtocol.VoiceDurationCommand(20) == null);
+var soundPayload = (byte[])voicePayload.Clone();
+soundPayload[23] = 2; soundPayload[28] = 1;
+var soundReport = new BudsProtocol.Msg(0x61, soundPayload, true);
+var soundState = BudsProtocol.Apply(soundReport, new());
+Check("Buds ambient and one-ear noise readback", soundState.AmbientLevel == 2 && soundState.OneEarNoise == true &&
+    soundReport.Confirms(0x84, 2) && !soundReport.Confirms(0x6F, 0) &&
+    BudsProtocol.Apply(soundReport with { Verified = false }, new()).AmbientLevel == null);
+Check("Buds one-ear noise acknowledgement", BudsProtocol.Apply(new(0x42, new byte[] { 0x6F, 0 }, true), soundState).OneEarNoise == false);
+soundPayload[45] = 1; soundPayload[23] = 3;
+var extraHigh = BudsProtocol.Apply(soundReport, soundState);
+soundPayload[45] = 0;
+Check("Buds extra-high ambient requires its capability flag", extraHigh.AmbientLevel == 3 &&
+    BudsProtocol.Apply(soundReport, extraHigh).AmbientLevel == null);
+var gesturePayload = (byte[])voicePayload.Clone();
+gesturePayload[11] = 0x24; gesturePayload[32] = 1;
+var gesture = BudsProtocol.Apply(new(0x61, gesturePayload, true), new());
+Check("Buds touch actions preserve side and pair volume", gesture.HoldActions == 0x24 && gesture.EdgeVolume == true &&
+    BudsProtocol.HoldActionsFor(0x21, false, 4) == 0x24 && BudsProtocol.HoldActionsFor(0x24, true, 3) == 0x33 &&
+    BudsProtocol.HoldActionsFor(0x33, true, 1) == 0x12);
+var gestureAck = new BudsProtocol.Msg(0x42, new byte[] { 0x92, 2, 4 }, true);
+Check("Buds touch report confirms both sides", gestureAck.Confirms(0x92, 0x24) && !gestureAck.Confirms(0x92, 0x22));
+Check("Buds hold override preserves other gestures", BudsProtocol.TouchCommand(true, gesture with { Tap = true, DoubleCall = true }, true)
+    .Skip(4).Take(7).SequenceEqual(new byte[] { 1, 1, 0, 0, 1, 1, 0 }));
+Check("Buds fit result requires both verified sides",
+    new BudsProtocol.Msg(0x9E, new byte[] { 1, 0 }, true).FitResult() == "Left: Good fit · Right: Adjust fit" &&
+    new BudsProtocol.Msg(0x9E, new byte[] { 1, 3 }, true).FitResult() == null &&
+    new BudsProtocol.Msg(0x9E, new byte[] { 1, 0 }).FitResult() == null);
+var budAt = new DateTime(2026, 12, 6, 0, 0, 0, DateTimeKind.Utc);
+var liveBattery = BudsProtocol.Apply(new BudsProtocol.Msg(BudsProtocol.IdStatus, new byte[] { 0, 82, 80, 0, 0, 0x11, 45, 1 }, true), new(), budAt);
+var settingAck = new BudsProtocol.Msg(BudsProtocol.IdAck, new byte[] { BudsProtocol.IdNoise, 1 }, true);
+Check("buds setting response is specific and verified", settingAck.Confirms(BudsProtocol.IdNoise, 1) &&
+    !settingAck.Confirms(BudsProtocol.IdEqualizer, 1) && !settingAck.Confirms(BudsProtocol.IdNoise, 2) &&
+    !(settingAck with { Verified = false }).Confirms(BudsProtocol.IdNoise, 1));
+Check("buds battery age is unchanged by settings", liveBattery.CaseLive && liveBattery.ChargeCase &&
+    BudsProtocol.Apply(settingAck, liveBattery, budAt.AddMinutes(1)).BatteryAge(budAt.AddMinutes(1)) == 60_000);
+var cachedCase = BudsProtocol.Apply(new BudsProtocol.Msg(BudsProtocol.IdStatus, new byte[] { 0, 82, 80, 0, 0, 0x11, 0, 1 }, true), liveBattery, budAt.AddMinutes(1));
+Check("buds closed case keeps its level and clears charging", cachedCase.BattCase == 45 && !cachedCase.CaseLive && !cachedCase.ChargeCase);
 var as1 = BudsProtocol.Apply(new BudsProtocol.Msg(BudsProtocol.IdAck, new byte[] { BudsProtocol.IdEqualizer, 4 }), new BudsProtocol.State());
 as1 = BudsProtocol.Apply(new BudsProtocol.Msg(BudsProtocol.IdNoiseUpdate, new byte[] { 1 }), as1);
 Check("buds ack and noise update", as1.Eq == "clear" && as1.Noise == "anc");

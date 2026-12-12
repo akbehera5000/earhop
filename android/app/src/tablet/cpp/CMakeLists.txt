@@ -1,0 +1,6 @@
+cmake_minimum_required(VERSION 3.22)
+project(earhop_tab_radio LANGUAGES CXX)
+add_library(earhop_tab_radio SHARED airpods_mode.cpp)
+target_compile_features(earhop_tab_radio PRIVATE cxx_std_17)
+target_compile_options(earhop_tab_radio PRIVATE -Wall -Wextra -Werror -fvisibility=hidden)
+target_link_libraries(earhop_tab_radio PRIVATE log dl)

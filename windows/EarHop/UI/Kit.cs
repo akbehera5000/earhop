@@ -119,7 +119,14 @@ static class Kit
     public static bool Quiet;
     public static void SetSegment(Border seg, int index)
     {
-        if (seg.Child is not System.Windows.Controls.Primitives.UniformGrid g || index < 0 || index >= g.Children.Count) return;
+        if (seg.Child is not System.Windows.Controls.Primitives.UniformGrid g || index >= g.Children.Count) return;
+        if (index < 0)
+        {
+            Quiet = true;
+            foreach (WpfRadio radio in g.Children) radio.IsChecked = false;
+            Quiet = false;
+            return;
+        }
         if (g.Children[index] is WpfRadio r && r.IsChecked != true) { Quiet = true; r.IsChecked = true; Quiet = false; }
     }
 

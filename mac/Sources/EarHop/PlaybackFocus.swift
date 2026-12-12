@@ -102,22 +102,85 @@ struct PlaybackFocus {
         }
     }
 
-    private static func browserCommand(_ appID: String, pause: Bool, finished: @escaping (Bool, String?) -> Void) {
+    struct BrowserPlayback {
+        let app: String
+        let token = UUID()
+
+        func sample(_ finished: @escaping (Bool) -> Void) {
+            Self.run(self, resumeSince: nil, finished: finished)
+        }
+
+        func pauseForWear(_ finished: @escaping (Bool) -> Void) {
+            browserCommand(app, pause: false, javascript: { deadline in
+                javascript(deadline: deadline - 1_000, resumeSince: nil, pauseForWear: true)
+            }) { paused, _ in finished(paused) }
+        }
+
+        func resume(pausedSince: Date, finished: @escaping (Bool) -> Void) {
+            Self.run(self, resumeSince: pausedSince, finished: finished)
+        }
+
+        private static func run(_ player: Self, resumeSince: Date?, finished: @escaping (Bool) -> Void) {
+            browserCommand(player.app, pause: false, javascript: { deadline in
+                player.javascript(deadline: deadline, resumeSince: resumeSince)
+            }) { found, _ in finished(found) }
+        }
+
+        func javascript(deadline: Int64, resumeSince: Date?, pauseForWear: Bool = false) -> String {
+            let sample = """
+            if (m.paused || m.ended || m.muted || m.volume <= 0 || m.srcObject || !m.currentSrc) continue;
+            if (m.__earhopCallPlayback?.token !== '\(token)') {
+                m.__earhopCallPlayback?.listeners.abort();
+                const listeners = new AbortController();
+                const snapshot = { token: '\(token)', src: m.currentSrc, pausedAt: 0, listeners };
+                m.__earhopCallPlayback = snapshot;
+                m.addEventListener('pause', () => { snapshot.pausedAt = Date.now(); }, { once: true, signal: listeners.signal });
+                const invalidate = () => { delete m.__earhopCallPlayback; listeners.abort(); };
+                m.addEventListener('play', invalidate, { signal: listeners.signal });
+                m.addEventListener('emptied', invalidate, { signal: listeners.signal });
+            }
+            \(pauseForWear ? "m.pause(); if (m.paused) return 1;" : "count++;")
+            """
+            let since = Int64((resumeSince?.timeIntervalSince1970 ?? 0) * 1000)
+            let resume = """
+            const snapshot = m.__earhopCallPlayback;
+            if (snapshot?.token !== '\(token)' || snapshot.src !== m.currentSrc ||
+                !m.paused || m.ended || snapshot.pausedAt < \(since) || snapshot.pausedAt > \(since + 1500)) continue;
+            snapshot.listeners.abort();
+            delete m.__earhopCallPlayback;
+            m.play().catch(() => {});
+            count++;
+            """
+            return """
+            (() => { if (Date.now() > \(deadline)) return 0; let count = 0;
+            const visit = d => { for (const m of d.querySelectorAll('audio,video')) {
+            \(resumeSince == nil ? sample : resume)
+            } for (const f of d.querySelectorAll('iframe')) if (f.contentDocument && visit(f.contentDocument)) return 1;
+            return 0; };
+            return visit(document) || count; })()
+            """
+        }
+    }
+
+    private static func browserCommand(_ appID: String, pause: Bool,
+                                       javascript: ((Int64) -> String)? = nil,
+                                       finished: @escaping (Bool, String?) -> Void) {
         guard let browser = browsers[appID],
               !NSRunningApplication.runningApplications(withBundleIdentifier: appID).isEmpty else {
             finished(false, pause ? "The previous browser closed before Pause." : nil)
             return
         }
         let fast = !pause || appID == "net.imput.helium"
-        let deadline = Int64(Date().addingTimeInterval(4).timeIntervalSince1970 * 1000)
+        let deadline = Int64(Date().addingTimeInterval(javascript == nil ? 4 : 2).timeIntervalSince1970 * 1000)
         let fresh = fast ? "if (Date.now() > \(deadline)) return 0;" : ""
         let command = pause ? "m.pause();" : ""
-        let pauseMedia = "(() => { \(fresh) let count = 0; const pause = d => { for (const m of d.querySelectorAll('audio,video')) { if (!m.paused && !m.ended && !m.muted && m.volume > 0 && !m.srcObject) { \(command) count++; } } for (const f of d.querySelectorAll('iframe')) if (f.contentDocument) pause(f.contentDocument); }; pause(document); return count; })()"
+        let mediaCommand = javascript?(deadline) ?? "(() => { \(fresh) let count = 0; const pause = d => { for (const m of d.querySelectorAll('audio,video')) { if (!m.paused && !m.ended && !m.muted && m.volume > 0 && !m.srcObject) { \(command) count++; } } for (const f of d.querySelectorAll('iframe')) if (f.contentDocument) pause(f.contentDocument); }; pause(document); return count; })()"
+        let pauseMedia = mediaCommand.replacingOccurrences(of: "\n", with: " ")
         let script = """
         set pausedMediaCount to 0
         set checkedMediaTab to false
         set setupError to false
-        set stopAt to (current date) + 4
+        set stopAt to (current date) + \(javascript == nil ? 4 : 2)
         tell application id "\(appID)"
             \(fast ? """
             try
@@ -168,7 +231,7 @@ struct PlaybackFocus {
             else if error.contains("7201") { note = "In \(browser), enable View → Developer → Allow JavaScript from Apple Events." }
             else { note = "Couldn’t send Pause to \(browser)." }
             if pause, let note { Log.write("playback: \(note)") }
-            DispatchQueue.main.async { finished(media > 0, note) }
+            DispatchQueue.main.async { finished(javascript == nil ? media > 0 : media == 1, note) }
         }
         if pause { Log.write("playback: requesting Pause in \(browser)") }
         do { try process.run() } catch { finished(false, "Couldn’t send Pause to \(browser).") }

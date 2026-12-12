@@ -45,6 +45,13 @@ data class HandoffSettings(
     var callNeedsPlaying: Boolean = false,
 )
 
+internal fun pinLeaseValid(stamp: Long, now: Long): Boolean =
+    stamp > 0 && stamp > now - 12_000 && stamp <= now + 2_000
+
+// The original connection request remains valid while a fallback is being tried.
+internal fun connectedClaimTarget(primary: String, fallback: String, isConnected: (String) -> Boolean): String? =
+    listOf(primary, fallback).firstOrNull(isConnected)
+
 class HandoffInput(
     val now: Long, val playing: Boolean, val ear: EarReading, val owner: Boolean, val inCall: Boolean,
     val peers: Collection<PeerState>, val gate: String?,
@@ -54,6 +61,10 @@ class HandoffInput(
     val attention: Boolean = false,
     /** The earbuds this device uses ("airpods", "buds", "" unknown), to trust only the owner's reading of the same pair. */
     val profile: String = "",
+    val earbudOutput: Boolean? = null,
+    val callReturn: Boolean = false,
+    val allowMediaClaim: Boolean = true,
+    val settlingMediaRoute: Boolean = false,
 )
 
 /**
@@ -96,14 +107,27 @@ class HandoffCore(var settings: HandoffSettings) {
     private var playingSince = 0L
     private var lastLocalPlayingAt = 0L
     private var earOutSince = 0L
+    private var wearResumeReadyAt = 0L
     private var lastHandoff = 0L
     private var prevOwner = false
+    private var playedOnEarbuds = false
+    private var preserveOnLossUntil = 0L
+    private var mediaAttempted = false
+    private var confirmedOut = false
+    private var pendingMedia = false
+    val holdingMediaIntent get() = pendingMedia && mediaReady && !cancelMediaClaim
+    @Volatile var mediaReady = false; private set
+    @Volatile var mediaClaimCancellation: String? = null; private set
+    val cancelMediaClaim get() = mediaClaimCancellation != null
     private var blockedAt = 0L
     private var lastPauseAt = -1_000_000L
     private var lastReleaseAt = -1_000_000L
     private var lostAt = -1_000_000L
     private var ownerSince = 0L
     private var yieldedForCall: String? = null
+    private var callReleaseAttempts = 0
+    private var lastCallReleasePeer: Pair<String, Long>? = null
+    private var callReleaseRetryAt = 0L
     private var gateLoggedAt = -1_000_000L
     private var inCallPhase = false
     /**
@@ -111,40 +135,47 @@ class HandoffCore(var settings: HandoffSettings) {
      * another device is taking them, this device did not ask for them and gives them up at once.
      */
     private var claimStartedAt = -1_000_000L
+    private var claimWearFromOwner = false
+    private var claimHasWearProof = false
+    @Volatile var handoffWearHold: String? = null
+        private set
     private var strayOwner = false
     private var peerOwners = setOf<String>()
     private var peerLetGoAt = -1_000_000L
 
     private fun prio(n: String) = settings.priority.indexOf(n).let { if (it < 0) 99 else it }
-    private fun earIn(r: EarReading) = r.ear == "both" || r.ear == "one" || (!settings.requireEar && r.ear == "unknown")
-
-    /**
-     * Worn, for taking the earbuds. When this device hears no beacon for a moment (its reading is unknown), the device
-     * holding the same earbuds knows whether they are worn (same rule as HandoffCore.swift, 2026-11-30).
-     */
-    private fun earInForClaim(i: HandoffInput, fresh: List<PeerState>): Boolean {
-        if (earIn(i.ear)) return true
-        return i.ear.ear == "unknown" && fresh.any {
-            it.owner && (it.prof.isEmpty() || i.profile.isEmpty() || it.prof == i.profile) && (it.ear == "both" || it.ear == "one")
-        }
-    }
 
     /** After a failed claim the wait doubles (2, 4, 8 s) so a failing claim cannot loop quickly. */
     private val cooldownNow get() = settings.cooldownMs shl minOf(failures, 3)
 
     private fun block(now: Long) { claimBlocked = true; blockedAt = now }
 
-    private fun startClaim(reason: String, manual: Boolean, now: Long): List<HandoffAction> {
+    private fun startClaim(reason: String, manual: Boolean, now: Long, wearFromOwner: Boolean = false): List<HandoffAction> {
         if (pending != null) return emptyList()
         lastHandoff = now
         claimStartedAt = now
+        claimWearFromOwner = wearFromOwner
+        claimHasWearProof = !manual
+        if (reason == "playing here" && settings.live) {
+            mediaAttempted = true
+            pendingMedia = true
+            mediaClaimCancellation = null
+        }
         if (settings.live) pending = Pending.CLAIM
         return listOf(HandoffAction.Claim(reason, manual))
+    }
+
+    var pinned = false
+        private set
+
+    fun setPinned(value: Boolean, eligible: Boolean) {
+        pinned = value && eligible && settings.live && pending == null
     }
 
     private fun startRelease(reason: String, now: Long): List<HandoffAction> {
         if (pending != null) return emptyList()
         lastHandoff = now
+        pinned = false
         if (settings.live) { pending = Pending.RELEASE; block(now); lastReleaseAt = now }
         return listOf(HandoffAction.Release(reason))
     }
@@ -163,10 +194,16 @@ class HandoffCore(var settings: HandoffSettings) {
      * Without this, a change of pair read as an earbud removal and paused, then resumed (2026-12-01).
      */
     fun earbudsChanged() {
+        pinned = false
+        claimHasWearProof = false
         ears.newPair()
+        wearResumeReadyAt = 0L
         earOutSince = 0L
         ownerSince = 0L
         pairChanged = true
+        confirmedOut = false
+        mediaAttempted = false
+        playedOnEarbuds = false
     }
 
     private var pairChanged = false
@@ -178,9 +215,12 @@ class HandoffCore(var settings: HandoffSettings) {
 
     fun claimFinished(ok: Boolean, manual: Boolean, failure: String?, now: Long): List<HandoffAction> {
         if (pending == Pending.CLAIM) pending = null
+        pendingMedia = false
+        mediaClaimCancellation = null
         lastHandoff = now
         if (ok) {
             failures = 0
+            mediaAttempted = false
             claimBlocked = false
             if (manual && safeMode) { safeMode = false; return listOf(HandoffAction.SafeMode(false)) }
             return emptyList()
@@ -191,15 +231,25 @@ class HandoffCore(var settings: HandoffSettings) {
         return out
     }
 
+    fun preserveMediaOnDisconnect(now: Long) { preserveOnLossUntil = now + 8_000 }
+
     fun claimCancelled() {
         if (pending == Pending.CLAIM) pending = null
+        pendingMedia = false
+        mediaClaimCancellation = null
     }
 
-    fun releaseFinished(now: Long) {
+    fun releaseFinished(now: Long, stillConnected: Boolean = false) {
+        if (stillConnected && yieldedForCall != null && callReleaseAttempts < 3) {
+            yieldedForCall = null
+            callReleaseRetryAt = now + 1000
+        }
         if (pending == Pending.RELEASE) pending = null
         lastHandoff = now
         lastReleaseAt = now
     }
+
+    fun cancelWearResume() { ears.clear() }
 
     fun clearSafeMode() { safeMode = false; failures = 0 }
 
@@ -207,12 +257,14 @@ class HandoffCore(var settings: HandoffSettings) {
      * What this device tells the others. Right after it let go or lost the earbuds its audio is stale, so it does not
      * announce "playing": the others must not take that as a new start.
      */
-    fun advertisedPlaying(playing: Boolean) = playing && !claimBlocked
+    fun advertisedPlaying(playing: Boolean) = playing && !claimBlocked && (!mediaAttempted || pendingMedia)
 
     // ---- tick ----
 
     fun tick(i: HandoffInput): List<HandoffAction> {
         val now = i.now
+        val earbudOutput = i.earbudOutput ?: i.owner
+        if (!i.owner) pinned = false
         val out = mutableListOf<HandoffAction>()
         if (pairChanged) {
             prevOwner = i.owner
@@ -224,19 +276,49 @@ class HandoffCore(var settings: HandoffSettings) {
             val playedJustNow = i.playing || now - lastLocalPlayingAt < 1500
             // Unblock only after a real stop: quiet for 2 s, counted from at least 4 s after the block.
             if (claimBlocked && !i.playing && now - lastLocalPlayingAt >= 2000 && now - blockedAt >= 4000) claimBlocked = false
+            if (!i.playing && pending == null && now - lastLocalPlayingAt >= 2000) mediaAttempted = false
             if (i.playing) { lastLocalPlayingAt = now; if (playingSince == 0L) playingSince = now } else playingSince = 0L
-            if (i.ear.ear == "none") { if (earOutSince == 0L) earOutSince = now } else earOutSince = 0L
+            if (i.ear.trusted && i.ear.ear == "none") { if (earOutSince == 0L) earOutSince = now } else earOutSince = 0L
             if (i.owner) { if (ownerSince == 0L) ownerSince = now } else ownerSince = 0L
             val fresh = i.peers.filter { now - it.seenAt < 5000 }
+            fun sameEarbuds(peer: PeerState) = peer.prof.isEmpty() || i.profile.isEmpty() || peer.prof == i.profile
+            val wearOwners = fresh.filter { it.owner && sameEarbuds(it) }
+            val ownerWear = if (i.owner || wearOwners.isEmpty()) null else wearOwners.singleOrNull()?.ear ?: "unknown"
+            val wear = ownerWear ?: if (i.ear.trusted) i.ear.ear else "unknown"
+            val worn = wear == "one" || wear == "both"
+            val reportedOut = wearOwners.any { it.ear == "none" } ||
+                (wear == "none" && (i.owner || !claimWearFromOwner || pending != Pending.CLAIM))
+            // The original report can bridge teardown. A confirmed removal by either holder ends the claim.
+            val bridgingRelease = claimHasWearProof && pending == Pending.CLAIM &&
+                now - claimStartedAt < 15_000 && !reportedOut
+            handoffWearHold = when {
+                reportedOut -> "earbuds are out of your ears"
+                worn || bridgingRelease -> null
+                else -> "waiting for the earbuds to be worn"
+            }
+            val locallyWorn = i.ear.trusted && (i.ear.ear == "one" || i.ear.ear == "both")
+            if (wear == "none") confirmedOut = true
+            if (confirmedOut && worn) { mediaAttempted = false; confirmedOut = false }
+            val eligibleMedia = handoffWearHold == null && (i.callReturn || i.allowMediaClaim)
+            fun peerWantsEarbuds(peer: PeerState) = locallyWorn && !peer.owner && peer.playing && sameEarbuds(peer)
+            fun newMediaTaker(peer: PeerState) = peerWantsEarbuds(peer) && peer.playingSince > ownerSince
             // A fresh device that had the earbuds a tick ago and has them no more let go of them just now.
-            val ownersNow = fresh.filter { it.owner }.map { it.name }.toSet()
-            if ((peerOwners - ownersNow).any { n -> fresh.any { it.name == n } }) peerLetGoAt = now
+            val ownersNow = wearOwners.map { it.name }.toSet()
+            val peerJustLetGo = (peerOwners - ownersNow).any { name ->
+                fresh.any { it.name == name && !it.owner && sameEarbuds(it) }
+            }
+            if (peerJustLetGo) peerLetGoAt = now
             peerOwners = ownersNow
-            if (i.owner && !prevOwner) {
-                val asked = pending == Pending.CLAIM || now - claimStartedAt < 30_000
+            val asked = pending == Pending.CLAIM || now - claimStartedAt < 30_000
+            if (!i.owner) strayOwner = false
+            else if (!prevOwner) {
                 val handoffJustNow = now - peerLetGoAt < 15_000 || now - lastReleaseAt < 15_000
                 strayOwner = !asked && handoffJustNow
-            } else if (!i.owner) strayOwner = false
+            } else if (peerJustLetGo && !asked && !i.playing && now - ownerSince < 5000 &&
+                fresh.any { !it.owner && it.playing && sameEarbuds(it) && it.playingSince in 1L..ownerSince }) {
+                // The old owner's BLE release can arrive after our unsolicited reconnect.
+                strayOwner = true
+            }
             // Safe mode is a pause, not a stop: it ends after safeModeMs, or as soon as some device has the earbuds,
             // which shows they work again (they were often just in the case while a call tried to take them).
             if (safeMode && (now - safeSince >= settings.safeModeMs || i.owner || fresh.any { it.owner })) {
@@ -246,33 +328,75 @@ class HandoffCore(var settings: HandoffSettings) {
             val cooled = now - lastHandoff >= cooldownNow
             inCallPhase = false
 
-            // A call anywhere gets the earbuds. The device with the call has priority.
             val cp = fresh.firstOrNull { it.call }
-            if (cp != null && !i.inCall) {
+            val canRequestMedia = i.gate == null && !safeMode && !claimBlocked && !i.inCall && cp == null
+            mediaReady = canRequestMedia && eligibleMedia && (!mediaAttempted || pendingMedia || i.callReturn)
+            if (pendingMedia && !cancelMediaClaim) {
+                // Bluetooth output can briefly go quiet while the player recreates its stream.
+                val quietFor = now - lastLocalPlayingAt
+                mediaClaimCancellation = when {
+                    i.inCall || cp != null -> "call priority"
+                    !canRequestMedia -> "automatic switching is held"
+                    handoffWearHold != null -> handoffWearHold
+                    !i.allowMediaClaim && !i.callReturn -> "selected output changed"
+                    !i.playing && quietFor >= (if (i.settlingMediaRoute) 4000L else 1000L) -> "playback stopped"
+                    else -> null
+                }
+            }
+            if (cancelMediaClaim) mediaReady = false
+
+            val pinnedPeer = i.peers.firstOrNull { it.owner && sameEarbuds(it) && it.pinned }
+            // A call can interrupt playback, but a pinned owner keeps the link.
+            if (cp != null && !i.inCall && !(i.owner && pinned)) {
                 inCallPhase = true
                 ears.clear()
                 holdReason = "call on ${cp.name}"
-                if (i.owner && yieldedForCall != cp.name && pending == null) {
+                if (lastCallReleasePeer?.first != cp.name) {
+                    yieldedForCall = null
+                    callReleaseAttempts = 0
+                    callReleaseRetryAt = 0L
+                }
+                lastCallReleasePeer = cp.name to now
+                if (i.owner && locallyWorn && sameEarbuds(cp) && (!cp.owner || (i.playing && earbudOutput)) && callReleaseAttempts < 3 && yieldedForCall != cp.name && pending == null && now >= callReleaseRetryAt) {
+                    callReleaseAttempts++
                     yieldedForCall = cp.name
-                    if (i.playing) out += pauseBeforeRelease("call on ${cp.name}", now)
+                    if (i.playing && earbudOutput) out += pauseBeforeRelease("call on ${cp.name}", now)
                     out += startRelease("call on ${cp.name}", now)
                 }
                 return out
             }
-            yieldedForCall = null
+            lastCallReleasePeer?.let { (name, seen) ->
+                if (fresh.any { it.name == name && !it.call } || now - seen >= 15_000) {
+                    lastCallReleasePeer = null
+                    yieldedForCall = null
+                    callReleaseAttempts = 0
+                    callReleaseRetryAt = 0L
+                }
+            }
             if (i.inCall) {
                 inCallPhase = true
                 ears.clear()
-                holdReason = null
-                if (!i.owner && (i.playing || !settings.callNeedsPlaying) && cooled && pending == null && !safeMode && !claimBlocked &&
-                    i.gate == null && earInForClaim(i, fresh)) out += startClaim("call here", false, now)
+                holdReason = pinnedPeer?.let { "earbuds pinned on ${it.name}" } ?: if (i.owner) null else handoffWearHold
+                if (!i.owner && pinnedPeer == null && (i.playing || !settings.callNeedsPlaying) &&
+                    cooled && pending == null && !safeMode && handoffWearHold == null) {
+                    out += startClaim("call here", false, now, wearFromOwner = ownerWear != null)
+                }
                 return out
             }
 
             // Ear removal pause and resume. Low confidence readings never act.
-            when (ears.update(now, if (i.ear.trusted) i.ear.ear else "unknown", i.playing, i.owner)) {
+            if (i.owner && i.onSpeaker && !earbudOutput && i.playing && !i.callReturn) ears.clear()
+            val waitingForRoute = ears.waitingToResume && !earbudOutput && i.ear.ear != "none"
+            // The next device can announce playback only after receiving this owner's in-ear report.
+            if (!i.owner || !ears.waitingToResume || !locallyWorn) wearResumeReadyAt = 0L
+            else if (wearResumeReadyAt == 0L) wearResumeReadyAt = now
+            val waitingForPeer = wearResumeReadyAt != 0L && settings.live && !pinned &&
+                (pending == Pending.RELEASE || (!i.playing && fresh.any {
+                    newMediaTaker(it) || (!it.owner && sameEarbuds(it) && now - wearResumeReadyAt < 2500)
+                }))
+            when (ears.update(now, if (i.ear.trusted && !waitingForRoute && !waitingForPeer) i.ear.ear else "unknown",
+                i.playing && !i.callReturn && earbudOutput, i.owner && (earbudOutput || ears.waitingToResume))) {
                 EarPolicy.Action.PAUSE -> out += pause("earbud removed (${i.ear.summary})", now)
-                EarPolicy.Action.REMOVED_ALREADY_STOPPED -> out += HandoffAction.Info("earbud removed, playback already stopped, will resume when back")
                 EarPolicy.Action.RESUME -> out += HandoffAction.Resume("earbuds back in (${i.ear.summary})")
                 EarPolicy.Action.ALREADY_PLAYING -> out += HandoffAction.Info("earbuds back in, audio is already playing")
                 EarPolicy.Action.EXPIRED -> out += HandoffAction.Info("resume window expired")
@@ -282,23 +406,29 @@ class HandoffCore(var settings: HandoffSettings) {
             // Lost the earbuds without asking for it (another device took them, Quick Connect, out of range).
             if (prevOwner && !i.owner) {
                 lostAt = now
-                val ours = pending == Pending.RELEASE || now - lastReleaseAt < 15000
+                val preserveMedia = now < preserveOnLossUntil
+                preserveOnLossUntil = 0
+                val ours = preserveMedia || pending == Pending.RELEASE || now - lastReleaseAt < 15000
                 val pausedRecently = now - lastPauseAt < 6000
                 // The output often drops out for a moment as the sound moves to the speakers, so "playing a moment ago" counts.
-                if (playedJustNow && !ours && !pausedRecently) out += pause("lost the earbuds", now)
-                else if (playedJustNow) out += HandoffAction.Info("earbuds left, audio was already paused by EarHop")
-                block(now)
+                if (playedOnEarbuds && playedJustNow && !ours && !pausedRecently) out += pause("lost the earbuds", now)
+                else if (playedOnEarbuds && playedJustNow && !preserveMedia) out += HandoffAction.Info("earbuds left, audio was already paused by EarHop")
+                if (playedOnEarbuds && !preserveMedia) block(now)
             }
 
+            if (i.owner && pinned) { holdReason = null; return out }
+
             // The owner blocks a claim only while it still plays and started after us, or played a moment ago.
-            val ownerBusy = fresh.firstOrNull {
+            val ownerBusy = pinnedPeer ?: fresh.firstOrNull {
                 // Follow my attention: the user is here and not on the owner, so the owner's audio does not hold the earbuds.
+                if (it.owner && it.pinned && it.prof == i.profile) return@firstOrNull true
                 it.owner && !(settings.followAttention && i.attention && !it.att) && if (it.playing) !(it.playingSince != 0L && playingSince != 0L && playingSince > it.playingSince + 1000)
                 else now - it.lastPlayingAt < settings.quietMs
             }
             // Priority only breaks a near tie (both started within 2.5 s). Otherwise the newest playback wins.
             val outranker = fresh.firstOrNull {
-                !it.owner && it.playing && (it.ear == "both" || it.ear == "one") && prio(it.name) < prio(settings.deviceName) &&
+                !it.owner && it.playing && sameEarbuds(it) &&
+                    prio(it.name) < prio(settings.deviceName) &&
                     it.playingSince != 0L && playingSince != 0L && Math.abs(it.playingSince - playingSince) <= 2500
             }
             // Reliability over speed: the newcomer must have played steadily for the full minimum before the owner yields.
@@ -311,7 +441,9 @@ class HandoffCore(var settings: HandoffSettings) {
                 claimBlocked -> "just let go, waiting for this device's audio to stop"
                 ownerBusy != null -> "${ownerBusy.name} is still playing"
                 outranker != null -> "${outranker.name} has priority"
-                !earInForClaim(i, fresh) -> "earbuds are not in your ears"
+                mediaAttempted && !i.callReturn -> "waiting for new playback or earbud insertion"
+                !i.allowMediaClaim -> "keeping the selected audio output"
+                handoffWearHold != null -> handoffWearHold
                 i.gate != null -> "held: ${i.gate}"
                 !cooled -> "cooling down after the last switch"
                 !playedLongEnough -> "waiting for playback to settle"
@@ -319,11 +451,13 @@ class HandoffCore(var settings: HandoffSettings) {
             }
 
             if (!i.owner && i.playing && cooled && pending == null && !safeMode && !claimBlocked && ownerBusy == null &&
-                outranker == null && earInForClaim(i, fresh) && playedLongEnough) {
+                outranker == null && eligibleMedia && (!mediaAttempted || i.callReturn) && playedLongEnough) {
                 if (i.gate != null) {
                     if (now - gateLoggedAt > 60000) { gateLoggedAt = now; out += HandoffAction.Info("auto claim held: ${i.gate}") }
-                } else out += startClaim("playing here", false, now)
-            } else if (i.owner && cooled && pending == null && earOutSince != 0L && now - earOutSince >= settings.releaseAfterOutMs &&
+                } else {
+                    out += startClaim("playing here", false, now, wearFromOwner = ownerWear != null)
+                }
+            } else if (i.owner && cooled && pending == null && earOutSince != 0L && now - maxOf(earOutSince, ownerSince) >= settings.releaseAfterOutMs &&
                 // While the sound plays on the speaker (speaker fallback) the earbuds stay, so it can move back to them;
                 // once that has been quiet as long, they are let go as usual.
                 (!i.onSpeaker || now - lastLocalPlayingAt >= settings.releaseAfterOutMs)) {
@@ -331,33 +465,33 @@ class HandoffCore(var settings: HandoffSettings) {
             } else if (i.owner && cooled && pending == null && i.playing && playingSince != 0L) {
                 // Another device started after this one: pause first, then let go, so the two never stream together.
                 val taker = fresh.firstOrNull {
-                    !it.owner && it.playing && it.ear != "none" && it.playingSince != 0L && now - it.playingSince >= relNeed &&
+                    peerWantsEarbuds(it) && it.playingSince != 0L && now - it.playingSince >= relNeed &&
                         ((it.playingSince > playingSince + 1000 && it.playingSince > ownerSince) ||
                             // Follow my attention: the user moved to that device and is not on this one.
                             (settings.followAttention && it.att && !i.attention))
                 }
                 if (taker != null) {
-                    out += pauseBeforeRelease("${taker.name} started playing", now)
+                    if (earbudOutput) out += pauseBeforeRelease("${taker.name} started playing", now)
                     out += startRelease("${taker.name} started playing", now)
                 }
             } else if (i.owner && strayOwner && pending == null && !i.playing && ownerSince != 0L && now - ownerSince < 20_000 &&
-                fresh.any { !it.owner && it.playing && it.ear != "none" && it.playingSince != 0L && now - it.playingSince >= relNeed }) {
+                fresh.any { peerWantsEarbuds(it) && it.playingSince != 0L && now - it.playingSince >= relNeed }) {
                 // The earbuds came here by themselves in the middle of a handoff (seen with Galaxy Buds on 2026-11-08: the
                 // Mac let go for the phone and the Buds reconnected to the idle tablet first). Hand them on at once.
-                val taker = fresh.first { !it.owner && it.playing && it.ear != "none" && it.playingSince != 0L && now - it.playingSince >= relNeed }
+                val taker = fresh.first { peerWantsEarbuds(it) && it.playingSince != 0L && now - it.playingSince >= relNeed }
                 strayOwner = false
                 out += startRelease("the earbuds came here by themselves while ${taker.name} was taking them", now)
             } else if (i.owner && cooled && pending == null && !i.playing && now - lastLocalPlayingAt >= settings.quietMs) {
                 // Audio that was already playing when this device got the earbuds is not a new start.
                 val taker = fresh.firstOrNull {
-                    !it.owner && it.playing && it.ear != "none" && it.playingSince != 0L &&
-                        now - it.playingSince >= relNeed && it.playingSince > ownerSince
+                    newMediaTaker(it) && now - it.playingSince >= relNeed
                 }
                 if (taker != null) out += startRelease("${taker.name} is playing", now)
             }
             return out
         } finally {
             prevOwner = i.owner
+            playedOnEarbuds = i.owner && earbudOutput
             phase = computePhase(i)
         }
     }

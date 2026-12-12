@@ -20,6 +20,26 @@ class ClipboardTextTest {
         assertTrue(queue.active(peers, ClipCodec.MAX_AGE_MS + 200).isEmpty())
     }
 
+    @Test fun mediaCopyUsesSharedOrderingAndNeedsAnAppliedReceipt() {
+        val inbox = TextInbox()
+        val image = ClipItem("image", "mac", "image", "image/png", 40, byteArrayOf(1))
+        val receipts = Receipts()
+        receipts.track(image.id, emptySet(), 40, ClipCodec.MAX_AGE_MS)
+        assertEquals("Waiting for a device", receipts.words(image.id, 41, { it }, clipboard = true))
+        receipts.expect(image.id, setOf("phone", "tab"))
+        assertEquals(TextInbox.Decision.APPLY, inbox.check(image, offset = 0, now = 50))
+        assertEquals(TextInbox.Decision.APPLY, inbox.check(image, offset = 0, now = 51))
+        inbox.didApply(image, offset = 0, now = 51)
+        assertEquals(TextInbox.Decision.REPEAT, inbox.check(image, offset = 0, now = 52))
+        inbox.localCopy(60, "new-text")
+        val file = image.copy(id = "file", kind = "clip-file", ts = 50)
+        assertEquals(TextInbox.Decision.STALE, inbox.check(file, offset = 0, now = 70))
+        receipts.stale(image.id, "tab")
+        assertTrue(receipts.ack(image.id, "phone"))
+        assertEquals("Ready to paste on phone ✓; newer clipboard on tab",
+            receipts.words(image.id, 70, { it }, clipboard = true))
+    }
+
     @Test fun staleRetryCannotOverwriteNewerCopyAndOnlyAppliedTextIsConfirmed() {
         val inbox = TextInbox()
         fun clip(id: String, stamp: Long, after: String = "") =

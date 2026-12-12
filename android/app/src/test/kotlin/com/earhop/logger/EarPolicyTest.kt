@@ -68,12 +68,14 @@ class EarPolicyTest {
         assertEquals(Action.PAUSE, step(p, "one", true))
     }
 
-    @Test fun playbackStoppedJustBeforeRemovalStillResumes() {
+    @Test fun manualPauseBeforeRemovalDoesNotArmResume() {
         val p = EarPolicy({ true })
         settle(p, "both", true)
-        step(p, "both", false, advance = 2_000)
-        assertEquals(Action.REMOVED_ALREADY_STOPPED, step(p, "one", false, advance = 500))
-        assertEquals(Action.RESUME, step(p, "both", false, advance = 15_000))
+        assertEquals(Action.NONE, step(p, "both", false))
+        assertEquals(Action.REMOVED_NOT_PLAYING, step(p, "one", false))
+        assertEquals(Action.REMOVED_NOT_PLAYING, step(p, "none", false))
+        assertFalse(p.waitingToResume)
+        assertEquals(Action.NONE, step(p, "both", false, advance = 8000))
     }
 
     @Test fun nothingPlayingMeansNoResume() {

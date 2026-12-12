@@ -13,7 +13,8 @@ enum class FileState(val label: String) {
 
 data class FileDelivery(
     val id: String, val name: String, val peer: String, val size: Long, val incoming: Boolean = false,
-    val state: FileState = FileState.WAITING, val bytes: Long = 0, val canRetry: Boolean = false
+    val state: FileState = FileState.WAITING, val bytes: Long = 0, val canRetry: Boolean = false,
+    val location: String? = null, val staged: String? = null, val clipboard: Boolean = false, val hidden: Boolean = false
 ) {
     val percent: Int? get() = when {
         state == FileState.CONFIRMING -> 100
@@ -46,24 +47,46 @@ internal class FileQueue(private val delay: (Long, () -> Unit) -> Unit) {
     private val running = HashMap<String, FileAttemptCancellation>()
     private val cleanup = HashMap<String, () -> Unit>()
 
-    @Synchronized fun snapshot() = rows.values.toList()
+    private var save: ((List<FileDelivery>) -> Unit)? = null
+
+    @Synchronized fun restore(saved: List<FileDelivery>, save: (List<FileDelivery>) -> Unit) {
+        saved.forEach { row ->
+            rows[row.id] = if (row.state.canCancel || row.state == FileState.RECEIVING)
+                row.copy(state = FileState.FAILED) else row
+        }
+        this.save = save
+    }
+
+    private fun persist() { save?.invoke(rows.values.filterNot { it.clipboard }) }
+
+    @Synchronized fun snapshot() = rows.values.filterNot { it.hidden }
+
+    @Synchronized fun delivery(id: String) = rows[id]
+
+    @Synchronized fun attach(id: String, releaseSource: (() -> Unit)?, attempt: FileAttempt) {
+        attempts[id] = attempt
+        if (releaseSource != null) cleanup[id] = releaseSource
+    }
 
     @Synchronized fun clearHistory() {
-        rows.values.removeAll { it.state.inHistory }
+        rows.values.removeAll { it.state.inHistory && (it.state != FileState.RECEIVED || it.clipboard) }
+        rows.replaceAll { _, row -> if (row.state == FileState.RECEIVED) row.copy(hidden = true) else row }
+        persist()
     }
 
     @Synchronized fun add(row: FileDelivery, releaseSource: (() -> Unit)? = null, attempt: FileAttempt? = null) {
         rows[row.id] = row
+        if (!row.clipboard) persist()
         if (attempt != null) {
-            attempts[row.id] = attempt
-            if (releaseSource != null) cleanup[row.id] = releaseSource
+            attach(row.id, releaseSource, attempt)
             pump(row.peer)
         }
     }
 
-    @Synchronized fun update(id: String, state: FileState? = null, bytes: Long? = null) {
+    @Synchronized fun update(id: String, state: FileState? = null, bytes: Long? = null, location: String? = null, name: String? = null) {
         val row = rows[id] ?: return
-        rows[id] = row.copy(state = state ?: row.state, bytes = bytes ?: row.bytes)
+        rows[id] = row.copy(state = state ?: row.state, bytes = bytes ?: row.bytes, location = location ?: row.location, name = name ?: row.name)
+        if (!row.clipboard && state != null) persist()
     }
 
     @Synchronized fun retry(id: String) {
@@ -71,6 +94,15 @@ internal class FileQueue(private val delay: (Long, () -> Unit) -> Unit) {
         if (row.state != FileState.FAILED || id !in attempts) return
         update(id, FileState.WAITING, 0)
         pump(row.peer)
+    }
+
+    @Synchronized fun discard(id: String) {
+        val row = rows[id] ?: return
+        if (row.incoming || row.state != FileState.FAILED) return
+        rows.remove(id)
+        attempts.remove(id)
+        if (!row.clipboard) persist()
+        cleanup.remove(id)?.invoke()
     }
 
     @Synchronized fun cancel(id: String) {
@@ -147,8 +179,9 @@ internal class FileReceipt(private val peer: String) {
 internal class FileInbox {
     enum class Admission { NEW, BUSY, COMPLETED }
     private val receiving = HashSet<String>()
-    // shortcut: completed IDs live for this process, persist them if the queue survives restarts.
     private val completed = HashSet<String>()
+
+    @Synchronized fun restore(ids: List<String>) { completed.addAll(ids) }
 
     @Synchronized fun begin(key: String): Admission = when {
         key in completed -> Admission.COMPLETED

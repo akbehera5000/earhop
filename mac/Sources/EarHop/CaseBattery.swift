@@ -13,6 +13,10 @@ struct CaseBattery {
 
     var encoded: String { "\(level),\(measuredAt),\(exact ? 1 : 0)" }
 
+    static func holdsThroughOwnerGap(_ age: TimeInterval, moving: Bool) -> Bool {
+        (0..<(moving ? 8 : 3)).contains(age)
+    }
+
     static func decode(_ text: String, now: Int64) -> CaseBattery? {
         let fields = text.split(separator: ",", omittingEmptySubsequences: false)
         guard fields.count == 3, let level = Int(fields[0]), (0 ... 100).contains(level),

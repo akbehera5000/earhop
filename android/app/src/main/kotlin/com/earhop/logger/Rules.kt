@@ -115,15 +115,17 @@ object AppRules {
         android.provider.Settings.Secure.getString(ctx.contentResolver, "enabled_notification_listeners")
             ?.contains(ctx.packageName) == true
 
+    fun activeSessions(ctx: Context): List<android.media.session.MediaController>? = runCatching {
+        val manager = ctx.getSystemService(MediaSessionManager::class.java)
+        manager.getActiveSessions(ComponentName(ctx, EarMediaListener::class.java))
+    }.getOrNull()
+
     private fun playingPackages(ctx: Context): Set<String>? {
         val now = System.currentTimeMillis()
         if (now - cachedAt < 800) return cached
         cachedAt = now
-        cached = try {
-            val msm = ctx.getSystemService(Context.MEDIA_SESSION_SERVICE) as MediaSessionManager
-            msm.getActiveSessions(ComponentName(ctx, EarMediaListener::class.java))
-                .filter { it.playbackState?.state == PlaybackState.STATE_PLAYING }.map { it.packageName }.toSet()
-        } catch (e: SecurityException) { null } catch (e: Exception) { null }
+        cached = activeSessions(ctx)?.filter { it.playbackState?.state == PlaybackState.STATE_PLAYING }
+            ?.map { it.packageName }?.toSet()
         return cached
     }
 

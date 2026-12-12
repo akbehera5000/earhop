@@ -95,7 +95,7 @@ sealed partial class ClipSync : IDisposable
             var hosts = wifi.Where(t => t.Dev == dev).Select(t => t.Host).ToList();
             if (hosts.Count > 0) _ = Task.Run(async () => { foreach (var h in hosts) if (await tcp.Send(frame, h)) break; });
         }
-        if (route.Ble.Count > 0) Ble.Send(frame, ble.Where(p => route.Ble.Contains(p.Dev)).GroupBy(p => p.Dev).Select(g => g.First()), kind is "text" or "link", ViaWifi);
+        if (route.Ble.Count > 0) Ble.Send(frame, ble.Where(p => route.Ble.Contains(p.Dev)).GroupBy(p => p.Dev).Select(g => g.First()), kind is "text" or "link" or "buds-release", ViaWifi);
         foreach (var d in route.Wifi) ViaWifi(d);
         var devs = route.Ble.Concat(route.Wifi).Distinct().ToList();
         string via = route.Ble.Count > 0 && route.Wifi.Count > 0 ? "Bluetooth and Wi-Fi" : route.Ble.Count > 0 ? "Bluetooth" : "Wi-Fi";

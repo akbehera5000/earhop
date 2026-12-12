@@ -1,8 +1,8 @@
 import Combine
 import Foundation
 
-struct FileDelivery: Equatable, Identifiable {
-    enum State: String {
+struct FileDelivery: Equatable, Identifiable, Codable {
+    enum State: String, Codable {
         case waiting = "Waiting", sending = "Sending", retrying = "Retrying", failed = "Failed", sent = "Sent"
         case receiving = "Receiving", received = "Received", confirming = "Awaiting confirmation", cancelled = "Cancelled"
 
@@ -12,12 +12,15 @@ struct FileDelivery: Equatable, Identifiable {
         var showsProgress: Bool { self == .sending || self == .receiving || self == .confirming }
     }
     let id: String
-    let name: String
+    var name: String
     let peer: String
     let size: Int64
     var incoming = false
     var state: State = .waiting
     var bytes: Int64 = 0
+    var location: URL?
+    var staged: URL?
+    var clipboard = false
     var fraction: Double? {
         if state == .confirming { return 1 }
         return size > 0 ? min(1, Double(bytes) / Double(size)) : nil
@@ -28,6 +31,8 @@ final class FileQueue: ObservableObject {
     typealias Attempt = (@escaping (Int64) -> Void, @escaping () -> Void, @escaping (Bool) -> Void) -> (() -> Void)?
     @Published private(set) var rows: [FileDelivery] = []
     private var attempts: [String: Attempt] = [:]
+    private var cleanup: [String: () -> Void] = [:]
+    private var journal: URL?
     private var active: [String: String] = [:]
     private var running: [String: (token: UUID, stop: (() -> Void)?)] = [:]
     private let delay: (Double, @escaping () -> Void) -> Void
@@ -38,23 +43,58 @@ final class FileQueue: ObservableObject {
         self.delay = delay
     }
 
-    func add(_ row: FileDelivery, attempt: @escaping Attempt) {
-        attempts[row.id] = attempt
+    func restore(from url: URL) {
+        journal = url
+        guard let data = try? Data(contentsOf: url),
+              let saved = try? JSONDecoder().decode([FileDelivery].self, from: data) else { return }
+        rows = saved.map { entry in
+            var row = entry
+            if row.state.canCancel || row.state == .receiving { row.state = .failed }
+            return row
+        }
+    }
+
+    private func persist() {
+        guard let journal else { return }
+        do {
+            let data = try JSONEncoder().encode(rows.filter { !$0.clipboard })
+            try FileManager.default.createDirectory(at: journal.deletingLastPathComponent(), withIntermediateDirectories: true,
+                                                    attributes: [.posixPermissions: 0o700])
+            try data.write(to: journal, options: .atomic)
+        } catch { Log.write("file: could not save transfer journal") }
+    }
+
+    func attach(_ id: String, releaseSource: (() -> Void)? = nil, attempt: @escaping Attempt) {
+        attempts[id] = attempt
+        cleanup[id] = releaseSource
+    }
+
+    func canRetry(_ id: String) -> Bool { attempts[id] != nil }
+
+    func add(_ row: FileDelivery, releaseSource: (() -> Void)? = nil, attempt: @escaping Attempt) {
+        attach(row.id, releaseSource: releaseSource, attempt: attempt)
         rows.append(row)
+        if !row.clipboard { persist() }
         pump(row.peer)
     }
 
     func incoming(_ row: FileDelivery) {
         if let i = rows.firstIndex(where: { $0.id == row.id }) { rows[i] = row }
         else { rows.append(row) }
+        if !row.clipboard { persist() }
     }
 
-    func update(_ id: String, state: FileDelivery.State? = nil, bytes: Int64? = nil) {
+    func update(_ id: String, state: FileDelivery.State? = nil, bytes: Int64? = nil, location: URL? = nil, name: String? = nil) {
         guard let i = rows.firstIndex(where: { $0.id == id }) else { return }
         var row = rows[i]
         if let state { row.state = state }
         if let bytes { row.bytes = bytes }
-        if row != rows[i] { rows[i] = row }
+        if let location { row.location = location }
+        if let name { row.name = name }
+        if row != rows[i] {
+            rows[i] = row
+            if !row.clipboard && state != nil { persist() }
+        }
     }
 
     func retry(_ id: String) {
@@ -63,14 +103,23 @@ final class FileQueue: ObservableObject {
         pump(row.peer)
     }
 
+    func discard(_ id: String) {
+        guard let i = rows.firstIndex(where: { $0.id == id && !$0.incoming && $0.state == .failed }) else { return }
+        let row = rows.remove(at: i)
+        attempts[id] = nil
+        if !row.clipboard { persist() }
+        cleanup.removeValue(forKey: id)?()
+    }
+
     func cancel(_ id: String) {
         guard let row = rows.first(where: { $0.id == id && !$0.incoming && $0.state.canCancel }) else { return }
         update(id, state: .cancelled)
         attempts[id] = nil
         if let attempt = running[id] {
             attempt.stop?()
-        } else if active[row.peer] == id {
-            release(row.peer)
+        } else {
+            cleanup.removeValue(forKey: id)?()
+            if active[row.peer] == id { release(row.peer) }
         }
     }
 
@@ -103,6 +152,7 @@ final class FileQueue: ObservableObject {
             self.running[row.id] = nil
             if self.attempts[row.id] == nil {
                 if ok { self.update(row.id, state: .sent, bytes: row.size) }
+                self.cleanup.removeValue(forKey: row.id)?()
                 self.release(row.peer)
                 return
             }
@@ -112,7 +162,10 @@ final class FileQueue: ObservableObject {
                 return
             }
             self.update(row.id, state: ok ? .sent : .failed, bytes: ok && row.size >= 0 ? row.size : nil)
-            if ok { self.attempts[row.id] = nil }
+            if ok {
+                self.attempts[row.id] = nil
+                self.cleanup.removeValue(forKey: row.id)?()
+            }
             self.release(row.peer)
         })
         if running[row.id]?.token == token { running[row.id]?.stop = stop }
@@ -139,8 +192,9 @@ final class FileReceipt {
 final class FileInbox {
     enum Admission { case new, busy, completed }
     private var receiving: Set<String> = []
-    // shortcut: completed IDs live for this process, persist them if the queue survives restarts.
     private var completed: Set<String> = []
+
+    func restore(_ ids: [String]) { completed.formUnion(ids) }
 
     func begin(_ key: String) -> Admission {
         if completed.contains(key) { return .completed }

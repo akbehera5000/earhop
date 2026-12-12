@@ -9,7 +9,9 @@ struct BudsPicture: View {
     struct Bud: Equatable { var battery = -1; var place = "unknown"; var charging = false }
     struct Model: Equatable {
         var left = Bud(), right = Bud(), caseLevel = -1, caseCharging = false
-        var playing = false, here = false, stem = false
+        var playing = false, here = false, stem = false, stowed = false
+
+        func place(of bud: Bud) -> String { stowed ? "case" : bud.place }
     }
 
     let model: Model
@@ -36,8 +38,9 @@ struct BudsPicture: View {
     }
 
     private var alive: Bool {
-        // Bobbing and waves only while audio plays here: worn and quiet, the picture is still and costs nothing.
-        motion.moving || (!reduceMotion && model.playing && model.here && [model.left, model.right].contains { $0.place == "wearing" })
+        // A worn, quiet pair is still, even when its owner is another device.
+        motion.moving || (!reduceMotion && !model.stowed && model.playing &&
+            [model.left, model.right].contains { model.place(of: $0) == "wearing" })
     }
 
     var body: some View {
@@ -58,37 +61,51 @@ struct BudsPicture: View {
         let fg = Color.primary
         let low = Color.red
 
-        // Easing per second, not per frame: the same speed at 30, 60 or 120 Hz (0.14 or 0.3 of the way per 1/30 s).
-        let dt = motion.lastT.isNaN ? 1.0 / 30 : min(max(t - motion.lastT, 0), 0.1)
+        // Match Android's easing regardless of the display refresh rate.
+        let elapsed = t - motion.lastT
+        let dt = elapsed.isNaN || elapsed > 0.1 ? 1.0 / 30 : max(elapsed, 0)
         motion.lastT = t
-        let k = reduceMotion ? 1 : CGFloat(1 - pow(0.86, dt * 30))
+        let k = reduceMotion ? 1 : CGFloat(1 - exp(-16 * dt))
         var moving = false
 
-        // Case. The lid tips open for 2.5 s when a bud goes into or comes out of it, and is closed otherwise.
+        // Briefly tip the lid while buds move between positions.
         // The case stays narrow and the buds sit well outside it, so they never overlap the open lid.
         let caseW = min(w * 0.30, 110), caseH: CGFloat = 56
         let caseTop = h - caseH - 24
-        let places = [m.left.place, m.right.place]
-        if !motion.places.isEmpty, zip(motion.places, places).contains(where: { $0 != $1 && ($0 == "case" || $1 == "case") }) {
-            motion.lidUntil = t + 2.5
+        let places = [m.place(of: m.left), m.place(of: m.right)]
+        if m.stowed {
+            motion.lidUntil = -1
+        } else if !motion.places.isEmpty, zip(motion.places, places).contains(where: { $0 != $1 && ($0 == "case" || $1 == "case") }) {
+            motion.lidUntil = t + 0.45
         }
         motion.places = places
         let lidTarget: CGFloat = !reduceMotion && t < motion.lidUntil ? -14 : 0
         motion.lidAngle += (lidTarget - motion.lidAngle) * k
         if abs(lidTarget - motion.lidAngle) > 0.05 || (!reduceMotion && t < motion.lidUntil) { moving = true } else { motion.lidAngle = lidTarget }
-        let body = Path(roundedRect: CGRect(x: cx - caseW / 2, y: caseTop, width: caseW, height: caseH), cornerRadius: 22)
+        let caseX = cx - caseW / 2
+        let lidY = caseTop + 3
+        let closed = m.stowed && motion.lidAngle == 0
+        let bodyTop = closed ? lidY - 14 : caseTop
+        let body = Path(roundedRect: CGRect(x: caseX, y: bodyTop, width: caseW, height: caseTop + caseH - bodyTop), cornerRadius: 22)
         c.fill(body, with: .color(fg.opacity(0.08)))
         c.stroke(body, with: .color(fg.opacity(0.35)), lineWidth: 1.3)
-        var lidCtx = c
-        let lidY = caseTop + 3
-        if motion.lidAngle != 0 {
-            lidCtx.translateBy(x: cx - caseW / 2 + 9, y: lidY)
-            lidCtx.rotate(by: .degrees(Double(motion.lidAngle)))
-            lidCtx.translateBy(x: -(cx - caseW / 2 + 9), y: -lidY)
+        if closed {
+            let seamY = bodyTop + 23
+            var seam = Path()
+            seam.move(to: CGPoint(x: caseX, y: seamY))
+            seam.addLine(to: CGPoint(x: caseX + caseW, y: seamY))
+            c.stroke(seam, with: .color(fg.opacity(0.28)), lineWidth: 1.3)
+        } else {
+            var lidCtx = c
+            if motion.lidAngle != 0 {
+                lidCtx.translateBy(x: caseX + 9, y: lidY)
+                lidCtx.rotate(by: .degrees(Double(motion.lidAngle)))
+                lidCtx.translateBy(x: -(caseX + 9), y: -lidY)
+            }
+            let lid = Path(roundedRect: CGRect(x: caseX, y: lidY - 14, width: caseW, height: 19), cornerRadius: 12)
+            lidCtx.fill(lid, with: .color(fg.opacity(0.06)))
+            lidCtx.stroke(lid, with: .color(fg.opacity(0.28)), lineWidth: 1.3)
         }
-        let lid = Path(roundedRect: CGRect(x: cx - caseW / 2, y: lidY - 14, width: caseW, height: 19), cornerRadius: 12)
-        lidCtx.fill(lid, with: .color(fg.opacity(0.06)))
-        lidCtx.stroke(lid, with: .color(fg.opacity(0.28)), lineWidth: 1.3)
         let caseText = "Case " + (m.caseLevel >= 0 ? "\(m.caseLevel)%" : "\u{2013}")
         c.draw(Text(caseText).font(.system(size: 11.5, weight: .medium)).foregroundColor(.secondary), at: CGPoint(x: cx, y: h - 9))
         if m.caseCharging { bolt(&c, CGPoint(x: cx + 36, y: h - 9), fg) }
@@ -96,23 +113,24 @@ struct BudsPicture: View {
         for side in 0 ... 1 {
             let bud = side == 0 ? m.left : m.right
             let sign: CGFloat = side == 0 ? -1 : 1
-            let bob = reduceMotion || !(m.playing && m.here) ? 0 : CGFloat(sin(t * 2 + Double(side) * 1.4)) * 3.5
+            let bob = reduceMotion || !m.playing ? 0 : CGFloat(sin(t * 2 + Double(side) * 1.4)) * 3.5
             let target: [CGFloat]
-            switch bud.place {
+            switch places[side] {
             case "wearing": target = [cx + sign * w * 0.34, 44 + bob, 1, 1]
-            case "case": target = [cx + sign * caseW * 0.22, caseTop + caseH * 0.42, 0.62, 1]
+            case "case": target = [cx + sign * caseW * 0.22, caseTop + caseH * 0.42, 0.62, m.stowed ? 0 : 1]
             case "idle": target = [cx + sign * w * 0.37, caseTop + caseH * 0.2, 0.85, 0.55]
             default: target = [cx + sign * w * 0.34, 48, 0.95, m.here ? 0.75 : 0.45]
             }
             var p = motion.pos[side]
             if p[0].isNaN { p = target }
             for i in 0 ..< 4 { p[i] += (target[i] - p[i]) * k }
-            if abs(target[0] - p[0]) > 0.4 || abs(target[1] - p[1]) > 0.4 { moving = true }
+            if abs(target[0] - p[0]) > 0.4 || abs(target[1] - p[1]) > 0.4 || abs(target[3] - p[3]) > 0.01 { moving = true }
             motion.pos[side] = p
             let x = p[0], y = p[1], s = p[2], a = p[3]
+            if m.stowed && a <= 0.01 { continue }
 
-            // Sound waves beside a worn bud while audio plays here.
-            if bud.place == "wearing", m.playing, m.here, !reduceMotion {
+            // Sound waves follow playback reported by the owner.
+            if places[side] == "wearing", m.playing, !reduceMotion {
                 for i in 0 ..< 3 {
                     let ph = (t * 0.9 + Double(i) / 3).truncatingRemainder(dividingBy: 1)
                     let rr = r + 12 + CGFloat(ph) * 22
@@ -158,7 +176,7 @@ struct BudsPicture: View {
             }
 
             // Level under the ring (buds in the case show theirs beside it, below).
-            if bud.place != "case" {
+            if places[side] != "case" {
                 let label = (side == 0 ? "L " : "R ") + (bud.battery >= 0 ? "\(bud.battery)%" : "\u{2013}")
                 c.draw(Text(label).font(.system(size: 11.5, weight: .medium)).foregroundColor(fg.opacity(max(a, 0.7))),
                        at: CGPoint(x: x, y: y + rr + 11))
@@ -166,7 +184,7 @@ struct BudsPicture: View {
             }
         }
         // Levels of buds in the case go beside it, level with the bud, clear of the lid.
-        for (side, bud) in [(0, m.left), (1, m.right)] where bud.place == "case" {
+        for (side, bud) in [(0, m.left), (1, m.right)] where places[side] == "case" && (!m.stowed || bud.battery >= 0) {
             let sign: CGFloat = side == 0 ? -1 : 1
             let label = (side == 0 ? "L " : "R ") + (bud.battery >= 0 ? "\(bud.battery)%" : "\u{2013}")
             let x = cx + sign * (caseW / 2 + 30), y = caseTop + caseH * 0.42
@@ -187,9 +205,10 @@ struct BudsPicture: View {
 
     private func describe() -> String {
         func one(_ n: String, _ b: Bud) -> String {
-            let where_ = ["wearing": " in ear", "case": " in case", "idle": " out"][b.place] ?? ""
+            let where_ = ["wearing": " in ear", "case": " in case", "idle": " out"][model.place(of: b)] ?? ""
             return n + where_ + (b.battery >= 0 ? " \(b.battery)%" : "") + (b.charging ? " charging" : "")
         }
-        return [one("Left", model.left), one("Right", model.right), "Case" + (model.caseLevel >= 0 ? " \(model.caseLevel)%" : "")].joined(separator: ", ")
+        let label = model.stowed ? "Closed case" : "Case"
+        return [one("Left", model.left), one("Right", model.right), label + (model.caseLevel >= 0 ? " \(model.caseLevel)%" : "")].joined(separator: ", ")
     }
 }

@@ -1,5 +1,287 @@
 # Changelog
 
+## 2026-12-13 · Buds2 Pro media route confirmation (EarHop Tablet 1.5.11)
+
+- Wait for the selected Buds2 Pro media output before reporting a Tab S7+ handoff as successful.
+
+## 2026-12-13 · AirPods route confirmation (Android 1.5.10, Mac 1.5.11)
+
+- Tab S7+ media handoffs wait for Android to select the AirPods output before reporting success. The tablet uses its selected media route and the Vivo uses its existing stereo probe.
+- Android can retry the first still-connecting AirPods media request sooner when the previous holder was a tablet. Call, manual, and second-attempt timeouts retain their existing limits.
+- The Mac keeps the last reported case battery through a brief gap in owner updates, with a longer window while a device is taking the AirPods.
+
+## 2026-12-13 · AirPods and clipboard recovery (EarHop Tablet 1.5.9)
+
+- Open the AirPods control channel for the pair connected for media. Close it when that media link drops so an ended connection does not appear as a direct-channel timeout.
+- Retry Bluetooth clipboard writes that end early using the normal transport recovery. Reserve pairing backoff for an authentication error or an unpaired write that actually times out.
+- Bring the Android 1.5.8 transport recovery changes to the signed tablet build.
+
+## 2026-12-12 · Android handoff and transport recovery (Android 1.5.8)
+
+- Start checking the Vivo's stereo route when the AirPods' media connection appears, and shorten the release wait when fresh confirmation arrives. Log how long the Bluetooth link takes separately from stereo confirmation.
+- Keep call audio pending for up to 12 seconds after ringing when an AirPods connection is present or accepted. Stop waiting if the call ends, and only confirm the actual call route.
+- Replace queued background snapshots with newer ones, prioritize handoff messages, and prefer the freshest reachable Wi-Fi address. Continue to carry offline text over Bluetooth.
+- Skip the unsupported speaker routing method after Android denies it, and verify that the existing A2DP fallback takes effect.
+
+## 2026-12-12 · Route rebuild during live handoff (Mac 1.5.8)
+
+- Use sustained playback state to cancel a pending audio move. The live check found that a system key event during a short Core Audio gap could cancel the first attempt.
+
+## 2026-12-12 · Mac handoff and transfer recovery (Mac 1.5.7)
+
+- Keep a media handoff active while Core Audio rebuilds its output. Respect a confirmed external output, calls and pinning, and log the exact reason a claim was cancelled.
+- Use fresh AirPods release evidence as it arrives to shorten the Mac connection delay. Continue to require in-ear detection and verify stereo before announcing the move.
+- Give a newly reconnected, unworn pair the full idle period before releasing it again. The shared rule and tests are updated on all three platforms.
+- Replace queued battery and presentation snapshots with the latest values, preserve Bluetooth-only clipboard retries, and label peer control separately in the transport log. Use a delayed file receipt to avoid sending the same file again.
+
+## 2026-12-09 · Late Bluetooth release (Mac, Android and EarHop Tablet 1.5.6)
+
+- An idle device that briefly reconnects to the earbuds mid-handoff now yields when the original holder’s release report arrives late. Confirmed wear is still required.
+
+## 2026-12-09 · Wear-resume handoff fix (Mac, Android and EarHop Tablet 1.5.5)
+
+- When reinserted earbuds have a reachable peer, give that peer time to request the pair before resuming the previous player. Keep playback paused on the previous device while a newer request settles. If no request arrives, resume the local player as usual after a brief wait.
+
+## 2026-12-09 · Wear-gated handoff (Mac, Android and EarHop Tablet 1.5.4)
+
+- Automatic earbud switching requires a trusted in-ear reading. Use the current owner's report when available. Play locally while the pair is out or its wear state is unknown.
+- Keep a confirmed in-ear reading through the short handoff gap and cancel on a fresh removal report. Explicit Take and Release remain available.
+
+## 2026-12-09 · EarHop Tablet 1.5.3
+
+- Add a separate signed build for the Galaxy Tab S7+ SM-T970 on Android 13. It updates the tablet's existing EarHop package in place and keeps its settings and pairing.
+- Include an EarHop-owned Vector module scoped to the owner profile's Bluetooth service. It selects Classic Basic mode for the AirPods control socket on the verified Samsung Bluetooth build. The tablet APK requires no LibrePods installation.
+- Keep AirPods and Galaxy Buds2 Pro on their existing control clients. When Android runs out of BLE advertising slots, keep receiving peer status and wait before retrying the advertisement.
+
+## 2026-12-09 · Handoff priority and route confirmation (Mac and Android 1.5.2)
+
+- Pin keeps the earbuds on the current device during calls and media switches. When unpinned, calls take priority over media. Manual Release clears the pin.
+- Confirm stereo media output on Mac and Vivo before announcing a move. The Tab S7+ retains its existing ordinary media connection behavior.
+- Keep the move notice informational. Remove the reverse action and reject older reverse requests.
+- Reconcile stale Mac audio-device reports after release, wait for a late holder within the same bounded window, and keep release messages on the configured handoff transport.
+
+## 2026-12-08 · Handoff recovery (Mac and Android 1.5.1)
+
+- Ordinary media handoff starts without checking wear and completes when the selected earbuds connect over Bluetooth. EarHop requests the audio route separately and shows a move only when the earbuds are selected for output.
+- Keep the receiver’s request active through a short playback gap. If an idle third device picks up the earbuds during a switch, wait within the same handoff and verify that it releases them, with one retry when needed.
+
+## 2026-12-08 · Reconnect on playback (Mac and Android 1.5)
+
+- If the last owner is unreachable and wear is unknown, starting media on the built-in speaker can try the selected, paired earbuds once. EarHop confirms wear and stereo before reporting a move. It returns to speaker playback when the check fails.
+- Reachable owners and call return keep the confirmed-wear policy. Calls, pinning, and wear-based pause and resume keep their own rules.
+
+## 2026-12-08 · Phone and tablet media handoff (Android 1.4.49)
+
+- Automatic music and video handoff can take or yield AirPods and Galaxy Buds without a confirmed wear report on Android phones and tablets. Call priority, call return, wear-based playback, and speaker fallback keep their existing checks.
+
+## 2026-12-08 · Mac media handoff (Mac 1.4.48)
+
+- The Mac can take or yield AirPods and Galaxy Buds during ordinary playback without waiting for a wear report. Call priority, call return, wear pause and resume, and speaker fallback keep their existing rules.
+
+## 2026-12-08 · Tab S7+ media handoff (Android 1.4.48)
+
+- On the SM-T970, let automatic music and video handoffs proceed without an in-ear report. Keep the existing rules for calls, wear-based pause and resume, and speaker fallback.
+
+## 2026-12-07 · Shared earbud animation (Mac and Android 1.4.47)
+
+- Follow the connected device’s wear and routed playback on Mac and Android. Share per-bud placement when the owner can identify it.
+- Shorten the case and earbud transitions and space the earbuds farther from the Android case.
+
+## 2026-12-07 · Closed case illustration (Mac and Android 1.4.46)
+
+- Show AirPods and Galaxy Buds stowed in the closed case when disconnected from all devices. Keep the normal placement during an active handoff or connection.
+
+## 2026-12-07 · Shared earbud wear for handoff (Mac and Android 1.4.45, Windows source)
+
+- The device holding the active pair provides the wear reading for automatic media handoff. Receiving devices can use that reading even when their own says out or unknown. Keep manual Take and the existing signed status format.
+
+## 2026-12-07 · Tab S7+ AirPods Take (Android 1.4.44)
+
+- Give the final manual AirPods connection attempt up to 4.5 extra seconds on the SM-T970, then report the verified outcome.
+
+## 2026-12-06 · AirPods handoff rollback (1.4.43)
+
+- Restore the AirPods handoff behavior from before 1.4.42 on macOS and Android. Keep Android's manual-pause protection.
+
+## 2026-12-06 · AirPods stereo handoff (1.4.42)
+
+- Select an available AirPods stereo route earlier on Mac and Vivo while retaining the existing verification interval. Android waits for an in-progress Bluetooth connection instead of sending a duplicate connect.
+
+## 2026-12-06 · Android AirPods manual pause protection (1.4.41)
+
+- Keep manually paused audio paused when AirPods are removed and reinserted. Resume only the media session EarHop paused on removal.
+
+## 2026-12-06 · Adaptive level requires Adaptive mode (Android 1.4.40)
+
+- Enable the slider only after the AirPods confirm Adaptive listening mode. Offer 0, 50 and 100 for noise filtering strength so the earbuds can confirm the selected level.
+
+## 2026-12-06 · Android Adaptive Audio level confirmation (1.4.38)
+
+- Read back the confirmed Adaptive Audio level when the AirPods only report it after reopening the control connection.
+- Explain that this level applies in Adaptive listening mode.
+
+## 2026-12-06 · AirPods handoff and one-AirPod ANC confirmation (1.4.37)
+
+- Retry an unsuccessful AirPods media connection once before reporting a failure. Continue to verify stereo and honor calls and wear state.
+- Android refreshes the AirPods control channel once when the one-AirPod ANC setting needs confirmation.
+
+## 2026-12-06 · Mac Galaxy Buds touch confirmation (1.4.36)
+
+- Confirm the Touch controls switch from the full Galaxy Buds reply or the next matching status report.
+
+## 2026-12-06 · Galaxy Buds touch controls in the Mac popover (1.4.34)
+
+- Turn Touch controls on or off from the connected Galaxy Buds card in the menu bar. The switch reflects the setting reported by the Buds.
+
+## 2026-12-06 · Galaxy Buds manual pause protection (1.4.33)
+
+- Mac browser playback resumes only the media element EarHop paused on removal. Android resumes only the matching media session and track that reported a fresh pause after EarHop asked it to pause.
+- Removing and reinserting the Buds after a manual pause leaves playback paused. Players that cannot be verified have no automatic wear resume.
+
+## 2026-12-06 · Faster Vivo-to-Mac Galaxy Buds handoff (1.4.32)
+
+- For ordinary Galaxy Buds media handoff, shorten the first Bluetooth page timeout on the Mac, then fall back to the normal timeout once on a reported failure. Use a shorter guard after a confirmed release and keep selected stereo verification.
+
+## 2026-12-06 · Mac Galaxy Buds speaker and handoff fixes (1.4.31)
+
+- Fade the Mac speakers before switching back to the Buds. Restore the original speaker volume after the switch without changing the Buds volume.
+- Arm wear resume only when EarHop paused active playback. Keep manually paused media paused.
+- Retain recent verified wear evidence across a directed Buds release from the phone so a playback-triggered handoff can finish.
+
+## 2026-12-06 · Mac Galaxy Buds speaker playback (1.4.30)
+
+- When you restart playback on the Mac speakers with the Buds out, reinserting them changes the output without sending a second Play command.
+
+## 2026-12-06 · Mac Galaxy Buds speaker timing (1.4.29)
+
+- Give the Galaxy Buds2 Pro an extra half second to settle before switching between the Mac speakers and the earbuds. After returning to the Buds, wait another half second before issuing an automatic Play command.
+
+## 2026-12-06 · Handoff route settling (1.4.28)
+
+- Allow a short audio gap while the receiving device activates Bluetooth audio. Continue to cancel immediately for calls or confirmed earbud removal.
+- Log why a media claim was cancelled.
+
+## 2026-12-06 · Speaker fallback and claim cancellation (1.4.27)
+
+- Cancel media handoff when playback stops, a call takes priority, or the request is no longer eligible. Respect Quiet Hours in the status sent to peers.
+- Retry a failed speaker or earbud route once while the same wear and output conditions still hold.
+- Apply the wear requirement to automatic release by an idle Mac.
+
+## 2026-12-06 · Speaker playback and handoff (1.4.26)
+
+- Keep playback running while an ordinary automatic handoff verifies wear and the next route. Stop repeated media claims during the same session.
+- Route connected, unworn earbuds to the built-in speakers after wear settles and confirm the route before showing speaker fallback. Honor external outputs and keep call priority.
+- Only pause on connection loss or peer release when the earbuds actually carried audio.
+
+## 2026-12-06 · File transfers (1.4.25)
+
+- Open received files from notifications and transfer history on Mac and Android. Mac also offers Show in Finder. Android 8 and 9 use a scoped file provider for received files.
+- Keep explicit transfer history and saved-file receipts across restarts. Interrupted sends can retry from the beginning with their staged copy.
+- Discard failed sends to release staged storage. Mac retry uses the queued copy even if the original moves or changes.
+
+## 2026-12-06: Clipboard history and keyboard (1.4.24 and EarHop Keyboard 4.2-earhop3)
+
+- Restore pasteable files from clipboard history while their source is available. Show when a file has expired.
+- Preserve a newer clipboard item during the keyboard’s attachment paste fallback.
+- Give clipboard selection actions their own keyboard toolbar.
+
+## 2026-12-06: AirPods Pro 2 route, wear, and battery reliability (1.4.23)
+
+- Android gives connected AirPods more time for call routing and clears a call-route failure when a late route is verified. Unknown wear reports cannot trigger playback actions.
+- Mac verifies stereo independently from call status. Changing earbud pairs clears the previous pair's switch error.
+- Both apps choose AirPods battery readings per part and distinguish Bluetooth estimates from device readings. macOS does not expose an earbud report timestamp, so EarHop shows when that time is unavailable.
+
+## 2026-12-06: Galaxy Buds2 Pro reliability on Mac and Android (1.4.22)
+
+- Android ties handoff errors to the active earbud pair, clears them after success, and names the correct pair during call routing.
+- Mac and Android require valid checksums for Buds status reports and wait for confirmation when restoring a device's equalizer.
+- Android retains shared Buds battery readings through a brief peer interruption and labels them as last reported. A reported release clears the old readings.
+
+## 2026-12-06: AirPods sound controls and battery care on Android (1.4.21)
+
+- Added AirPods Chime Volume, three-band EQ, stem press timing, Volume Swipe and its wait time, and a dedicated Allow Off mode control. Settings use AirPods readback.
+- Added opt-in charge-target notifications, low-case reminders, and learned listening and charging estimates with a local reset.
+
+## 2026-12-06: AirPods status on Mac and Android (1.4.20)
+
+- AirPods status shows the device's audio route, the report time for each available battery reading, and the last confirmed listening mode.
+- Mac Earbuds settings show the connected AirPods model and firmware when macOS supplies them. Listening modes, wear playback and firmware updates stay with Apple.
+
+## 2026-12-06: AirPods Pro 2 battery and controls on Mac and Android (1.4.19)
+
+- Android retains battery levels for parts omitted from a direct power report, clears parts reported as disconnected, and ages charging separately for each part.
+- Personalized Volume, Adaptive Audio level, and the press-and-hold listening-mode cycle show when the AirPods have confirmed a change or failed to report back.
+- Mac and Android show the listening mode last confirmed by the active peer. The Mac discards older peer battery packets and shares a newly observed exact case report promptly.
+
+## 2026-12-06: Galaxy Buds2 Pro touch gestures and fit test (1.4.18)
+
+- Assign a touch-and-hold action to either earbud and enable edge double-tap volume separately.
+- Run a cancellable Ear-tip Fit Test with separate left and right results from the Buds.
+
+## 2026-12-06: Galaxy Buds2 Pro sound controls (1.4.17)
+
+- Adjust Ambient Sound level while Ambient Sound is active. Extra high appears when the Buds report it is enabled.
+- Enable noise controls with one earbud. EarHop shows changes once the Buds confirm them.
+
+## 2026-12-06: Galaxy Buds2 Pro Voice Detect (1.4.16)
+
+- Turn on Voice Detect and set the return time to 5, 10, or 15 seconds from the Galaxy Buds controls on macOS, Android, and Windows.
+- Keep the last setting reported by the Buds while the new choice waits for confirmation.
+
+## 2026-12-06: Galaxy Buds2 Pro battery and controls (1.4.15)
+
+- Refresh battery readings only when the Buds report battery data. Keep the last case level when the case stops reporting and label cached readings.
+- Keep noise, equalizer and touch controls on their confirmed value while an update is pending. Show a timeout if the Buds do not confirm the request.
+
+## 2026-12-06: macOS 1.4.14
+
+- Resume the same Helium or Chrome video after a phone call once EarHop verifies stereo on the Mac. Skip playback if the video changed or was paused before the call.
+
+## 2026-12-06: Galaxy Buds2 Pro handoff (1.4.13)
+
+- Send confirmed release directly to the device that requested the Buds and continue broadcasting status for earlier versions.
+- Give the Mac a short window to verify disconnection. Windows checks the selected stereo route before reporting a media move and retries failed releases for incoming calls.
+
+## 2026-12-05: macOS 1.4.12
+
+- Keep last-reported Galaxy Buds percentages visible through short peer status interruptions. Clear them on a reported release, a change of earbud owner or pair, or after 40 seconds without peer status.
+
+## 2026-12-05: Stereo voice typing controls
+
+- Mac adds the existing voice-typing stereo toggle to the EarHop pop-up.
+- Android adds the option under Wear & playback for EarHop Keyboard 4.2-earhop2. On-device dictation checks its built-in microphone route before accepting audio.
+
+## 2026-12-05: Android Conversation Awareness
+
+- Read the setting back from the AirPods after a change. Show the last confirmed value while waiting for the report.
+
+## 2026-12-05: Verified earbud controls and voice typing
+
+- Mac and Android identify shared and last-reported battery readings. Android uses the same charging reports in the battery card and earbud illustration.
+- Android waits for a listening-mode report before highlighting a choice. Pair-specific advanced controls appear only for reported settings.
+- Add an opt-in Mac setting that selects the built-in microphone while AirPods are the verified stereo output. Apps that select their own microphone keep that selection.
+
+## 2026-12-05: Audio handoff on Mac and Android
+
+- Confirm the destination audio route separately from Bluetooth connection. Log route timing and attempts.
+- Add a short, silent Move back action for confirmed media switches.
+- Return to the interrupted player after a call only when the player can still be identified and playback has not changed.
+- Identify Kaset playback even while its window is in the background and check the track before resuming.
+
+## 2026-12-05: Clipboard reliability on Mac and Android
+
+- Confirm when a copy is ready to paste, preserve the newest copy during reconnect, and keep clipboard files separate from explicit saves.
+
+## 2026-12-05: macOS 1.4.4 and Android 1.4.5
+
+- Recover late connections to the original earbuds during Automatic fallback. Retry failed call-priority releases twice and retain stereo confirmation.
+- Share active pins between updated Macs and Android devices. Keep calls and manual Take and Release available.
+- Improve battery sharing and charging display, wait for AirPods listening-mode confirmation on Android, and send battery and settings over both links when Both is selected.
+
+## 2026-12-05: Earbud pinning on macOS and Android
+
+- Add Pin earbuds here to the Buds screen for the connected AirPods or Galaxy Buds. It holds automatic releases on this device while allowing priority calls and manual Release. The pin ends when ownership changes and lasts only for the current session.
+
 ## 2026-12-03: macOS 1.4.2
 
 - Separate Buds, Clipboard, Transfers and Devices in the menu bar and organize Settings by task.

@@ -8,66 +8,43 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class SpeakerPolicyTest {
-    private var t = 1_000_000L
-    private fun ear(e: String) = EarReading(e, "buds-rfcomm", "high")
-    private fun step(p: SpeakerPolicy, e: String, playing: Boolean, owner: Boolean = true, enabled: Boolean = true,
-                     call: Boolean = false, advance: Long = 250): Action? {
-        t += advance
-        return p.update(t, enabled, owner, ear(e), playing, call)
-    }
-    private fun settle(p: SpeakerPolicy, e: String, playing: Boolean) { repeat(8) { assertNull(step(p, e, playing)) } }
+    private var now = 1_000_000L
+    private val policy = SpeakerPolicy()
 
-    @Test fun startWithBudsOutGoesToSpeakerAndBackWhenIn() {
-        val p = SpeakerPolicy()
-        settle(p, "both", true)
-        settle(p, "none", false) // taken out, EarPolicy paused it
-        assertEquals(Action.TO_SPEAKER, step(p, "none", true))
-        p.routed(Action.TO_SPEAKER, true)
-        assertTrue(p.onSpeaker)
-        settle(p, "none", true)
-        assertEquals(Action.TO_EARBUDS, step(p, "one", true))
-        p.routed(Action.TO_EARBUDS, true)
-        assertFalse(p.onSpeaker)
-        settle(p, "both", true)
+    private fun tick(wear: String, output: MediaOutput = MediaOutput.EARBUDS, call: Boolean = false): Action? {
+        now += 250
+        return policy.update(now, true, true, EarReading(wear, "test", "high"), output, call)
     }
 
-    @Test fun audioPlayingWhenTakenOutIsNotMoved() {
-        val p = SpeakerPolicy()
-        settle(p, "both", true)
-        // Still playing for a moment after removal, until the pause lands: never a start, never moved.
-        repeat(8) { assertNull(step(p, "none", true)) }
+    @Test fun settledRemovalMovesEvenWithoutANewPlayEdgeAndReinsertionReturns() {
+        repeat(4) { assertNull(tick("none")) }
+        assertEquals(Action.TO_SPEAKER, tick("none"))
+        policy.routed(Action.TO_SPEAKER, true)
+        assertTrue(policy.onSpeaker)
+        repeat(4) { assertNull(tick("one", MediaOutput.SPEAKER)) }
+        assertEquals(Action.TO_EARBUDS, tick("one", MediaOutput.SPEAKER))
+        policy.routed(Action.TO_EARBUDS, true)
+        assertFalse(policy.onSpeaker)
     }
 
-    @Test fun startRightAfterRemovalWaitsForTheBudsToBeOutAMoment() {
-        val p = SpeakerPolicy()
-        settle(p, "both", false)
-        assertNull(step(p, "none", true, advance = 100))
+    @Test fun callExternalOutputAndUnknownDoNotTriggerRouting() {
+        repeat(6) { assertNull(tick("none", call = true)) }
+        repeat(6) { assertNull(tick("none", MediaOutput.OTHER)) }
+        repeat(6) { assertNull(tick("none", MediaOutput.UNKNOWN)) }
     }
 
-    @Test fun offCallsAndOtherDevicesDoNothing() {
-        val off = SpeakerPolicy(); settle(off, "none", false); assertNull(step(off, "none", true, enabled = false))
-        val call = SpeakerPolicy(); settle(call, "none", false); assertNull(step(call, "none", true, call = true))
-        val away = SpeakerPolicy(); settle(away, "none", false); assertNull(step(away, "none", true, owner = false))
-    }
-
-    @Test fun failedRouteLeavesSoundWhereItWas() {
-        val p = SpeakerPolicy()
-        settle(p, "none", false)
-        assertEquals(Action.TO_SPEAKER, step(p, "none", true))
-        p.routed(Action.TO_SPEAKER, false)
-        assertFalse(p.onSpeaker)
-        assertNull(step(p, "both", true))
-    }
-
-    @Test fun turningItOffOrLosingTheBudsEndsSpeaker() {
-        val p = SpeakerPolicy()
-        settle(p, "none", false)
-        step(p, "none", true); p.routed(Action.TO_SPEAKER, true)
-        assertEquals(Action.TO_EARBUDS, step(p, "none", true, enabled = false))
-        val q = SpeakerPolicy()
-        settle(q, "none", false)
-        step(q, "none", true); q.routed(Action.TO_SPEAKER, true)
-        assertNull(step(q, "none", true, owner = false))
-        assertFalse(q.onSpeaker)
+    @Test fun failedRouteRetriesOnceAndAnAbortedAttemptDoesNotUseTheRetry() {
+        repeat(4) { assertNull(tick("none")) }
+        assertEquals(Action.TO_SPEAKER, tick("none"))
+        policy.cancelled(Action.TO_SPEAKER)
+        repeat(7) { assertNull(tick("none")) }
+        assertEquals(Action.TO_SPEAKER, tick("none"))
+        assertFalse(policy.routed(Action.TO_SPEAKER, false))
+        assertNull(tick("unknown"))
+        repeat(6) { assertNull(tick("none")) }
+        assertEquals(Action.TO_SPEAKER, tick("none"))
+        assertTrue(policy.routed(Action.TO_SPEAKER, false))
+        repeat(12) { assertNull(tick("none")) }
+        assertFalse(policy.onSpeaker)
     }
 }

@@ -144,6 +144,34 @@ sealed class BtAudio
         return false;
     }
 
+    public bool SelectedStereo(string nameFilter)
+    {
+        try
+        {
+            using var en = new MMDeviceEnumerator();
+            using var endpoint = en.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
+            if (endpoint.State != DeviceState.Active ||
+                !endpoint.FriendlyName.Contains(nameFilter, StringComparison.OrdinalIgnoreCase)) return false;
+            // Windows 11 shares a render endpoint between A2DP and HFP. A Buds mic session can force HFP.
+            var inputs = en.EnumerateAudioEndPoints(DataFlow.Capture, DeviceState.Active);
+            for (int i = 0; i < inputs.Count; i++)
+            {
+                using var input = inputs[i];
+                if (!input.FriendlyName.Contains(nameFilter, StringComparison.OrdinalIgnoreCase)) continue;
+                var sessions = input.AudioSessionManager.Sessions;
+                for (int j = 0; j < sessions.Count; j++)
+                {
+                    using var session = sessions[j];
+                    if (session.State == AudioSessionState.AudioSessionStateActive) return false;
+                }
+            }
+            using var audio = endpoint.AudioClient;
+            var format = audio.MixFormat;
+            return HandoffCore.IsStereoMediaFormat(format.Channels, format.SampleRate);
+        }
+        catch (COMException) { return false; }
+    }
+
     /// <summary>Whether any endpoint of the earbuds is known to Windows (they were paired here).</summary>
     public bool Known() => Endpoints(DeviceState.Active | DeviceState.Unplugged | DeviceState.Disabled).Any();
 

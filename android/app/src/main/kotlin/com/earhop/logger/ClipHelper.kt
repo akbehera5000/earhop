@@ -199,6 +199,12 @@ class ClipKeyboardProvider : android.content.ContentProvider() {
         val app = ctx.applicationContext
         val sensitive = extras?.getBoolean("sensitive") == true
         val result = when (method) {
+            "voice_typing_input" -> {
+                val prefs = app.getSharedPreferences("earhop", android.content.Context.MODE_PRIVATE)
+                return android.os.Bundle().apply {
+                    putBoolean("builtIn", prefs.getBoolean("keepStereoDuringVoiceTyping", false))
+                }
+            }
             "policy" -> ""
             "content" -> {
                 @Suppress("DEPRECATION")

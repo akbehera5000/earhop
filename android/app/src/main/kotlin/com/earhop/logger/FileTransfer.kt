@@ -1,5 +1,6 @@
 package com.earhop.logger
 
+import android.app.Activity
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -15,6 +16,9 @@ import java.io.InputStream
 import java.io.OutputStream
 import java.io.File
 import java.util.UUID
+import androidx.core.content.FileProvider
+import org.json.JSONArray
+import org.json.JSONObject
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -143,6 +147,60 @@ object FileShare {
     private val receipts = ConcurrentHashMap<String, FileReceipt>()
     private val inbox = FileInbox()
     private val saveLock = Any()
+    private var initialized = false
+
+    @Synchronized fun initialize(ctx: Context) {
+        if (initialized) return
+        val app = ctx.applicationContext
+        val journal = android.util.AtomicFile(File(app.filesDir, "transfers.json"))
+        val saved = runCatching {
+            val json = JSONArray(journal.readFully().decodeToString())
+            (0 until json.length()).mapNotNull { index ->
+                runCatching {
+                    val row = json.getJSONObject(index)
+                    FileDelivery(row.getString("id"), row.getString("name"), row.getString("peer"),
+                        row.getLong("size"), row.optBoolean("incoming"), FileState.valueOf(row.getString("state")),
+                        row.optLong("bytes"), row.optBoolean("canRetry"),
+                        row.optString("location").takeIf { it.isNotEmpty() },
+                        row.optString("staged").takeIf { it.isNotEmpty() }, hidden = row.optBoolean("hidden"))
+                }.getOrNull()
+            }
+        }.getOrDefault(emptyList())
+        queue.restore(saved) { rows ->
+            var out: java.io.FileOutputStream? = null
+            try {
+                val data = JSONArray(rows.map { row ->
+                    JSONObject().put("id", row.id).put("name", row.name).put("peer", row.peer).put("size", row.size)
+                        .put("incoming", row.incoming).put("state", row.state.name).put("bytes", row.bytes)
+                        .put("canRetry", row.canRetry).put("location", row.location).put("staged", row.staged).put("hidden", row.hidden)
+                })
+                out = journal.startWrite()
+                out.write(data.toString().toByteArray())
+                journal.finishWrite(out)
+            } catch (e: Exception) {
+                journal.failWrite(out)
+                EhLog.w("file: could not save transfer journal")
+            }
+        }
+        inbox.restore(saved.filter { it.incoming && it.state == FileState.RECEIVED }.map { it.id })
+        val dir = outgoingDir(app)
+        val pending = queue.snapshot().filter { it.state == FileState.FAILED && it.staged != null }
+        val keep = pending.mapNotNull { it.staged }.toSet()
+        dir.listFiles()?.filter { it.name.startsWith("out-") && it.name !in keep }?.forEach { it.delete() }
+        File(app.cacheDir, "outgoing-files").deleteRecursively() // Staging used by older releases.
+        for (row in pending) {
+            val source = File(dir, row.staged!!)
+            if (source.isFile) queue.attach(row.id, { releaseStaged(source) }, sendAttempt(app, source, row))
+            else queue.add(row.copy(canRetry = false, staged = null))
+        }
+        initialized = true
+    }
+
+    private fun outgoingDir(ctx: Context) = File(ctx.filesDir, "outgoing-files")
+
+    private fun releaseStaged(source: File) {
+        if (queue.snapshot().none { it.staged == source.name && (it.state.canCancel || it.state == FileState.FAILED) }) source.delete()
+    }
     private val sink = object : OutputStream() {
         override fun write(value: Int) = Unit
         override fun write(value: ByteArray, offset: Int, length: Int) = Unit
@@ -155,11 +213,47 @@ object FileShare {
         watchProgress(ctx.applicationContext)
     }
     fun cancel(id: String) = queue.cancel(id)
+    fun discard(id: String) = queue.discard(id)
+
+    fun openReceived(ctx: Context, id: String) {
+        initialize(ctx)
+        val row = queue.delivery(id)
+        val uri = row?.location?.let(Uri::parse)
+        val readable = uri != null && runCatching { ctx.contentResolver.openFileDescriptor(uri, "r")?.use { true } ?: false }
+            .getOrDefault(false)
+        if (row != null && uri != null && readable) {
+            try {
+                val ext = row.name.substringAfterLast('.', "").lowercase(java.util.Locale.ROOT)
+                val type = android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)
+                    ?: ctx.contentResolver.getType(uri) ?: "application/octet-stream"
+                ctx.startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(uri, type)
+                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
+                return
+            } catch (_: android.content.ActivityNotFoundException) {
+                android.widget.Toast.makeText(ctx, "No app can open this file", android.widget.Toast.LENGTH_SHORT).show()
+                if (Build.VERSION.SDK_INT >= 29 && runCatching {
+                    ctx.startActivity(Intent(android.app.DownloadManager.ACTION_VIEW_DOWNLOADS))
+                }.isSuccess) return
+            } catch (_: SecurityException) {
+                android.widget.Toast.makeText(ctx, "Could not open this file", android.widget.Toast.LENGTH_SHORT).show()
+            }
+        } else android.widget.Toast.makeText(ctx, "File moved or deleted", android.widget.Toast.LENGTH_SHORT).show()
+        if (ctx is ReceivedFileActivity) ctx.startActivity(Intent(ctx, MainActivity::class.java)
+            .setAction(SHOW_TRANSFERS).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP))
+    }
+
+    private fun notifyReceived(ctx: Context, row: FileDelivery, saved: SavedFile) {
+        val open = Intent(ctx, ReceivedFileActivity::class.java)
+            .setData(Uri.Builder().scheme("earhop").authority("received").appendPath(row.id).build())
+        val body = if (Build.VERSION.SDK_INT >= 29) "Saved in Downloads/EarHop. Tap to open." else "Saved in EarHop. Tap to open."
+        notify(ctx, "${saved.name} from ${ClipSync.pretty(row.peer)}", body, open)
+    }
     fun acknowledge(id: String, peer: String) { receipts[id]?.confirm(peer) }
 
     internal fun clipboardDir(ctx: Context) = File(ctx.cacheDir, "clipboard-files")
 
     fun receive(ctx: Context, item: ClipItem, inp: DataInputStream, secret: String): String? {
+        initialize(ctx)
         val meta = try { org.json.JSONObject(String(item.data, Charsets.UTF_8)) } catch (e: Exception) { return null }
         val name = FileStream.safeName(meta.optString("name", "file"))
         val size = meta.optLong("size", -1)
@@ -175,14 +269,14 @@ object FileShare {
         }
         var committed = false
         try {
-            val row = FileDelivery(key, name, item.dev, size, incoming = true, state = FileState.RECEIVING)
+            val row = FileDelivery(key, name, item.dev, size, incoming = true, state = FileState.RECEIVING, clipboard = item.kind == "clip-file")
             queue.add(row)
             watchProgress(ctx)
             val progress = progressEveryHalfSecond { bytes -> queue.update(row.id, bytes = bytes) }
             val write = { out: OutputStream -> FileStream.read(inp, out, secret, item.id, size, progress) }
             val saved = try {
-                if (item.kind == "clip-file") stageClipboardCopy(ctx, item, name, write)
-                else save(ctx, item, name, write)
+                if (row.clipboard) stageClipboardCopy(ctx, item, name, write)?.let { SavedFile(it, null) }
+                else save(ctx, name, write)
             } catch (e: Exception) { null }
             if (saved == null) {
                 EhLog.w("file: incoming stream incomplete or could not be saved")
@@ -190,10 +284,11 @@ object FileShare {
                 return null
             }
             committed = true
-            queue.update(row.id, FileState.RECEIVED, size.takeIf { it >= 0 })
+            queue.update(row.id, FileState.RECEIVED, size, location = saved.uri?.toString(), name = saved.name)
             ClipSync.confirmFile(ctx, item)
-            EhLog.w(if (item.kind == "clip-file") "file: incoming stream on clipboard" else "file: incoming stream saved")
-            return saved
+            if (!row.clipboard) runCatching { notifyReceived(ctx, row, saved) }
+            EhLog.w(if (row.clipboard) "file: incoming stream on clipboard" else "file: incoming stream saved")
+            return saved.name
         } finally {
             inbox.finish(key, committed)
         }
@@ -207,14 +302,16 @@ object FileShare {
             if (!File(dir, name).outputStream().use(write)) return null
             val uri = Uri.Builder().scheme("content").authority("${ctx.packageName}.clip")
                 .appendPath(dir.name).appendPath(name).build()
-            published = ClipSync.publishFileCopy(ctx, uri, "${item.dev}:${item.after}")
+            published = ClipSync.publishFileCopy(ctx, uri, item)
             return if (published) name else null
         } finally {
             if (!published) dir.deleteRecursively()
         }
     }
 
-    private fun save(ctx: Context, item: ClipItem, name: String, write: (OutputStream) -> Boolean): String? {
+    private data class SavedFile(val name: String, val uri: Uri?)
+
+    private fun save(ctx: Context, name: String, write: (OutputStream) -> Boolean): SavedFile? {
         if (Build.VERSION.SDK_INT >= 29) {
             val cr = ctx.contentResolver
             val values = ContentValues().apply {
@@ -236,11 +333,7 @@ object FileShare {
                     if (it.moveToFirst()) it.getString(0) else name
                 }
             }.getOrNull() ?: name
-            runCatching {
-                notify(ctx, "$saved from ${ClipSync.pretty(item.dev)}", "Saved in Downloads/EarHop",
-                    Intent(Intent.ACTION_VIEW).setDataAndType(uri, cr.getType(uri) ?: "*/*").addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
-            }
-            return saved
+            return SavedFile(saved, uri)
         }
 
         val downloads = ctx.getExternalFilesDir(android.os.Environment.DIRECTORY_DOWNLOADS) ?: return null
@@ -254,7 +347,8 @@ object FileShare {
                 while (dest.exists()) {
                     dest = File(dir, name.substringBeforeLast('.') + " ${n++}" + (if ('.' in name) "." + name.substringAfterLast('.') else ""))
                 }
-                if (part.renameTo(dest)) dest.name else null
+                val uri = FileProvider.getUriForFile(ctx, "${ctx.packageName}.received-files", dest)
+                if (part.renameTo(dest)) SavedFile(dest.name, uri) else null
             }
         } finally {
             part.delete()
@@ -295,15 +389,13 @@ object FileShare {
         }
     }
 
-    private var stagingDir: File? = null
-
     /** Reads the shared URIs before the originating activity ends and releases its grants. */
     fun enqueue(ctx: Context, uris: List<Uri>, targets: List<String>, clipboard: Boolean = false,
-                prepared: (Int) -> Unit, finished: (Int) -> Unit) {
+                canSend: () -> Boolean = { true }, prepared: (Int) -> Unit, finished: (Int) -> Unit) {
         enqueueSources(ctx, uris.map { uri -> ({ fileName(ctx, uri) }) to {
             require(uri.scheme == "content")
             ctx.contentResolver.openInputStream(uri) ?: throw java.io.IOException("Missing share stream")
-        } }, targets, prepared, finished, if (clipboard) UUID.randomUUID().toString() else "")
+        } }, targets, prepared, finished, if (clipboard) UUID.randomUUID().toString() else "", canSend)
     }
 
     internal fun fileName(ctx: Context, uri: Uri): String = runCatching {
@@ -322,17 +414,17 @@ object FileShare {
                 asset.close()
                 throw e
             }
-        }), targets, {}, {}, batch)
+        }), targets, {}, {}, batch, canSend)
     }
 
     private fun enqueueSources(ctx: Context, sources: List<Pair<() -> String, () -> java.io.InputStream>>,
-                               targets: List<String>, prepared: (Int) -> Unit, finished: (Int) -> Unit, batch: String) {
+                               targets: List<String>, prepared: (Int) -> Unit, finished: (Int) -> Unit, batch: String,
+                               canSend: () -> Boolean) {
+        initialize(ctx)
+        val clipboard = batch.isNotEmpty()
+        val copyStamp = if (clipboard) ClipSync.nextCopyStamp() else null
         staging.execute {
-            val dir = stagingDir ?: File(ctx.cacheDir, "outgoing-files").also {
-                it.deleteRecursively()
-                it.mkdirs()
-                stagingDir = it
-            }
+            val dir = outgoingDir(ctx).apply { mkdirs() }
             var staged = 0
             for ((index, entry) in sources.withIndex()) {
                 val (nameOf, open) = entry
@@ -348,26 +440,31 @@ object FileShare {
                 } catch (e: Exception) {
                     part?.delete()
                     EhLog.w("file: could not stage shared source")
-                    for (dev in targets) queue.add(FileDelivery(UUID.randomUUID().toString(), name, dev, -1, state = FileState.FAILED))
+                    for (dev in targets) queue.add(FileDelivery(UUID.randomUUID().toString(), name, dev, -1, state = FileState.FAILED, clipboard = clipboard))
                     prepared(index + 1)
                     continue
                 }
                 staged++
                 val remaining = java.util.concurrent.atomic.AtomicInteger(targets.size)
                 for (dev in targets) {
-                    val row = FileDelivery(UUID.randomUUID().toString(), name, dev, source.length(), canRetry = true)
-                    queue.add(row, releaseSource = { if (remaining.decrementAndGet() == 0) source.delete() }) { attempt, control, progress, written, done ->
-                        workers.execute {
-                            val ok = send(ctx, source, row, attempt, control, progressEveryHalfSecond(progress), written, batch)
-                            done(ok)
-                            if (ok) ClipSync.recordSentFile(ctx, row)
-                        }
-                    }
+                    val row = FileDelivery(UUID.randomUUID().toString(), name, dev, source.length(), canRetry = true,
+                        staged = source.name, clipboard = clipboard)
+                    queue.add(row, releaseSource = { if (remaining.decrementAndGet() == 0) source.delete() },
+                        attempt = sendAttempt(ctx, source, row, batch, copyStamp, canSend))
                 }
                 watchProgress(ctx)
                 prepared(index + 1)
             }
             finished(staged)
+        }
+    }
+
+    private fun sendAttempt(ctx: Context, source: File, row: FileDelivery, batch: String = "", copyStamp: Long? = null,
+                            canSend: () -> Boolean = { true }): FileAttempt = { attempt, control, progress, written, done ->
+        workers.execute {
+            val ok = canSend() && send(ctx, source, row, attempt, control, progressEveryHalfSecond(progress), written, batch, copyStamp)
+            if (ok && batch.isNotEmpty()) ClipSync.recordSentFile(ctx, row, source)
+            done(ok)
         }
     }
 
@@ -380,7 +477,7 @@ object FileShare {
     }
 
     private fun send(ctx: Context, source: File, row: FileDelivery, attempt: Int, control: FileAttemptCancellation,
-                     progress: (Long) -> Unit, written: () -> Unit, batch: String): Boolean {
+                     progress: (Long) -> Unit, written: () -> Unit, batch: String, copyStamp: Long?): Boolean {
         val receipt = FileReceipt(row.peer)
         receipts[row.id] = receipt
         var confirmed = false
@@ -393,7 +490,7 @@ object FileShare {
             val meta = org.json.JSONObject().put("name", row.name).put("size", row.size).toString()
             val kind = if (batch.isEmpty()) "file" else "clip-file"
             val header = ClipCodec.encode(ClipItem(row.id, self, kind, "application/octet-stream",
-                System.currentTimeMillis(), meta.toByteArray(), row.peer, after = batch), secret) ?: return false
+                copyStamp ?: System.currentTimeMillis(), meta.toByteArray(), row.peer, after = batch), secret) ?: return false
             Socket().use { socket ->
                 control.onCancel {
                     runCatching { socket.close() }
@@ -432,5 +529,14 @@ object FileShare {
             EhLog.w("file: outgoing attempt ${if (confirmed) "confirmed" else "unconfirmed"} (${row.size} bytes)")
         }
         return confirmed
+    }
+}
+
+
+class ReceivedFileActivity : Activity() {
+    override fun onCreate(savedInstanceState: android.os.Bundle?) {
+        super.onCreate(savedInstanceState)
+        intent.data?.lastPathSegment?.let { FileShare.openReceived(this, it) }
+        finish()
     }
 }

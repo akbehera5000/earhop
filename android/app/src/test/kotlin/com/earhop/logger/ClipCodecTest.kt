@@ -53,7 +53,10 @@ class ClipCodecTest {
         tcp.start()
         Thread.sleep(300)
         val frame = ByteArray(200_000) { (it % 253).toByte() }
-        tcp.send(frame, java.net.InetAddress.getLoopbackAddress())
+        val stale = java.net.InetAddress.getByName("0.0.0.1")
+        val local = java.net.InetAddress.getLoopbackAddress()
+        val lookups = java.util.concurrent.atomic.AtomicInteger()
+        tcp.send(frame, { if (lookups.incrementAndGet() == 1) listOf(stale, local) else listOf(local) }, "text")
         assertArrayEquals(frame, got.poll(5, java.util.concurrent.TimeUnit.SECONDS))
         tcp.stop()
     }

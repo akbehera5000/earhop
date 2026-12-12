@@ -142,6 +142,9 @@ struct PopoverView: View {
     }
 
     @ViewBuilder private var switchingBanners: some View {
+        if let move = state.audioMoveBanner {
+            banner("arrow.left.arrow.right", accent, "Moved to \(move.device)", nil) {}
+        }
         if state.safeMode {
             banner("exclamationmark.triangle.fill", .orange, "Automatic switching paused after repeated failures. Take still works.", "Resume") { state.onClearSafe?() }
         }
@@ -173,40 +176,47 @@ struct PopoverView: View {
     /// What the picture shows. Galaxy Buds report each bud and the case over their channel; AirPods give the wear state
     /// and the levels the Mac reads.
     private var budsModel: BudsPicture.Model {
-        var m = BudsPicture.Model(playing: state.playing, here: state.owner, stem: !state.cfg.isBuds)
-        func place(_ p: String?, _ side: Int) -> String {
-            if let p = p, p != "unknown" { return p == "disconnected" ? "unknown" : p }
-            guard state.owner else { return "unknown" }
-            switch state.ear {
-            case .both: return "wearing"
-            case .one:
-                if state.cfg.isBuds { return "unknown" }
-                guard let worn = state.wornAirPod else { return "unknown" }
-                return worn == (side == 0 ? .left : .right) ? "wearing" : "idle"
-            case .none: return "idle"
-            case .unknown: return "unknown"
-            }
+        let remote = state.peers.first {
+            $0.name == state.holder && $0.owner && $0.age < 5 && ($0.profile.isEmpty || $0.profile == state.cfg.earbuds)
         }
+        let picture: BudsPresentation
+        if state.owner {
+            let buds = state.cfg.isBuds && state.budsConnected && state.earReading.trusted ? state.buds : nil
+            picture = .local(ear: state.ear, playing: state.earbudPicturePlaying, left: buds?.placeL, right: buds?.placeR,
+                             worn: state.wornAirPod, inCase: state.airPodsInCase)
+        } else if let remote {
+            let playing = remote.playing && !remote.call
+            if let detail = state.peerBudsPresentation, detail.device == remote.name, detail.profile == state.cfg.earbuds,
+               ClockGuard.shared.fresh(dev: detail.device, senderMs: detail.stamp, nowMs: Proto.nowMs(),
+                                       maxAgeMs: BudsPresentation.maxAgeMs) {
+                picture = detail.picture.forPeer(ear: remote.ear, playing: playing)
+            } else {
+                picture = .fallback(remote.ear, playing: playing)
+            }
+        } else {
+            picture = .fallback(.unknown, playing: false)
+        }
+        var m = BudsPicture.Model(playing: picture.playing, here: state.owner, stem: !state.cfg.isBuds,
+                                  stowed: !state.owner && remote == nil && !switching)
         if state.cfg.isBuds {
             let b = state.buds, live = state.budsConnected && state.owner
-            m.left = .init(battery: live ? b.battL : -1, place: place(live ? b.placeL : nil, 0), charging: live && b.chargeL)
-            m.right = .init(battery: live ? b.battR : -1, place: place(live ? b.placeR : nil, 1), charging: live && b.chargeR)
-            m.caseLevel = live ? b.battCase : -1
-            m.caseCharging = live && b.chargeCase
+            m.left = .init(battery: live && state.budsBatteryLive ? b.battL : -1, place: picture.left, charging: live && state.budsBatteryLive && b.chargeL)
+            m.right = .init(battery: live && state.budsBatteryLive ? b.battR : -1, place: picture.right, charging: live && state.budsBatteryLive && b.chargeR)
+            m.caseLevel = live ? state.budsCaseLevel : -1
+            m.caseCharging = live && state.budsBatteryLive && b.caseLive && b.chargeCase
             // Connected to another device: the levels it shares, and the wear state from its status.
-            if !live, let r = state.visibleRemoteBattery {
-                let ear = state.peers.first { $0.name == state.holder }?.ear ?? .unknown
-                let worn = ear == .both ? "wearing" : ear == .none ? "idle" : "unknown"
-                m.left = .init(battery: r.l, place: worn, charging: r.cl)
-                m.right = .init(battery: r.r, place: worn, charging: r.cr)
+            if !live, let r = state.displayedRemoteBattery {
+                m.left = .init(battery: r.l, place: picture.left, charging: r.cl)
+                m.right = .init(battery: r.r, place: picture.right, charging: r.cr)
                 m.caseLevel = r.c
                 m.caseCharging = r.cc
             }
         } else {
-            let battery = state.visibleAirPodsBattery
-            m.left = .init(battery: battery?.0 ?? -1, place: place(state.airPodsInCase.contains(.left) ? "case" : nil, 0))
-            m.right = .init(battery: battery?.1 ?? -1, place: place(state.airPodsInCase.contains(.right) ? "case" : nil, 1))
+            let left = state.airPodsBatteryPart(left: true), right = state.airPodsBatteryPart(left: false)
+            m.left = .init(battery: left?.level ?? -1, place: picture.left, charging: left?.charging == true)
+            m.right = .init(battery: right?.level ?? -1, place: picture.right, charging: right?.charging == true)
             m.caseLevel = state.caseBattery ?? -1
+            m.caseCharging = state.airPodsCaseCharging
         }
         return m
     }
@@ -214,6 +224,14 @@ struct PopoverView: View {
     private var hero: some View {
         VStack(spacing: 8) {
             BudsPicture(model: budsModel, tint: accent, height: 132, active: state.popoverShown)
+            if state.cfg.isBuds, let note = state.budsBatteryNote {
+                Text(note).font(.caption).foregroundStyle(.secondary)
+            } else if let batteryNote = state.airPodsBatteryNote {
+                Text(batteryNote).font(.caption).foregroundStyle(.secondary)
+            }
+            if let mode = state.remoteAirPodsModeNote {
+                Text(mode).font(.caption).foregroundStyle(.secondary)
+            }
             if switching { stages }
             if let f = state.lastFailure, !switching {
                 note("exclamationmark.circle.fill", .orange, "Last switch failed: \(f).")
@@ -253,18 +271,58 @@ struct PopoverView: View {
         let budsHere = state.cfg.isBuds && state.budsConnected
         return VStack(alignment: .leading, spacing: 10) {
             if budsHere {
-                NoiseButtons(mode: state.buds.noise, accent: accent) { link?.setNoise($0) }
-                Text("Equalizer").font(.caption).foregroundStyle(.secondary).padding(.top, 2)
-                EqButtons(preset: state.buds.eq, accent: accent) { link?.setEq($0) }
+                if state.buds.noise != "unknown" {
+                    NoiseButtons(mode: state.buds.noise, accent: accent) { link?.setNoise($0) }.disabled(state.budsSettingsPending)
+                }
+                if state.buds.eq != "unknown" {
+                    Text("Equalizer").font(.caption).foregroundStyle(.secondary).padding(.top, 2)
+                    EqButtons(preset: state.buds.eq, accent: accent) { link?.setEq($0) }.disabled(state.budsSettingsPending)
+                }
+                if state.buds.noise == "ambient", let level = state.buds.ambientLevel {
+                    Picker("Ambient Sound level", selection: Binding(get: { level }, set: { link?.setAmbientLevel($0) })) {
+                        ForEach(0 ..< (state.buds.extraHighAmbient ? 4 : 3), id: \.self) { Text(BudsProtocol.ambientLevels[$0]).tag($0) }
+                    }
+                    .disabled(state.budsSettingsPending)
+                }
+                if let enabled = state.buds.oneEarNoise {
+                    optionRow("Noise controls with one earbud", Binding(get: { enabled }, set: { link?.setOneEarNoise($0) }))
+                        .help("Allows noise cancellation and Ambient Sound with one Bud in.")
+                        .disabled(state.budsSettingsPending)
+                }
+                if let enabled = state.buds.voiceDetect {
+                    optionRow("Voice Detect", Binding(get: { enabled }, set: { link?.setVoiceDetect($0) }))
+                        .help("Turns on Ambient sound and lowers media volume when you speak.")
+                        .disabled(state.budsSettingsPending)
+                    if enabled, let seconds = state.buds.voiceSeconds {
+                        Picker("Return after silence", selection: Binding(get: { seconds }, set: { link?.setVoiceDuration($0) })) {
+                            ForEach(BudsProtocol.voiceSeconds, id: \.self) { Text("\($0) seconds").tag($0) }
+                        }
+                        .disabled(state.budsSettingsPending)
+                    }
+                }
+                if let enabled = state.buds.touchOn {
+                    optionRow("Touch controls", Binding(get: { enabled }, set: { link?.setTouch($0) }))
+                        .disabled(state.budsSettingsPending)
+                }
+                if let message = state.budsSettingsNote { Text(message).font(.caption).foregroundStyle(.secondary) }
                 Divider()
             }
             if state.cfg.isBuds {
                 optionRow("Pause when an earbud comes out", $state.cfg.pauseWhenOneOut)
             }
             optionRow("Play on the speakers when they are out", $state.cfg.speakerFallback)
-            optionRow("Calls and meetings come first", $state.cfg.detectCalls)
-            if budsHere, let v = state.buds.touchOn {
-                optionRow("Touch controls", Binding(get: { v }, set: { link?.setTouch($0) }))
+            optionRow("Prioritize calls and meetings", $state.cfg.detectCalls)
+            if state.owner && state.cfg.liveMode && state.cfg.autoSwitch && !state.switchPaused {
+                optionRow("Pin earbuds here", Binding(get: { state.earbudsPinned }, set: { state.onPin?($0) }))
+                    .disabled(switching || state.inCall)
+                    .help("Keeps earbuds here during calls and playback switches. Use Release to let them go.")
+            }
+            if !state.cfg.isBuds && OutputRoute.builtInMic != nil {
+                optionRow("Keep stereo during voice typing", $state.cfg.keepStereoDuringVoiceTyping)
+                    .help("Uses the built-in microphone while AirPods are the stereo output.")
+                if state.voiceTypingStereoReady {
+                    Label("Mac mic · AirPods stereo verified", systemImage: "mic").font(.caption).foregroundStyle(.secondary)
+                }
             }
         }
         .toggleStyle(.switch).controlSize(.small)
@@ -368,7 +426,7 @@ struct PopoverView: View {
 
     private var clipTile: some View {
         let on = state.cfg.clipSync && !state.clipPaused
-        let recent = Date().timeIntervalSince(state.clipAt) < 3600 && !state.clipStatus.isEmpty
+        let recent = Date().timeIntervalSince(state.clipAt) < 120 && !state.clipStatus.isEmpty
         return VStack(alignment: .leading, spacing: 6) {
             HStack {
                 Text("Clipboard").font(.callout.weight(.semibold))
@@ -376,8 +434,10 @@ struct PopoverView: View {
                 Toggle("Clipboard sync", isOn: $state.cfg.clipSync).toggleStyle(.switch).controlSize(.mini).labelsHidden()
             }
             Text(state.clipPaused ? "Paused until \(state.clipPausedUntil.formatted(date: .omitted, time: .shortened))"
-                 : (!state.cfg.clipSync ? "Off" : (recent ? state.clipStatus : "Copies sync automatically")))
-                .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                 : (!state.cfg.clipSync ? "Off" : (recent ? state.clipStatus :
+                    (state.cfg.clipAuto ? "Copies sync automatically" : "Automatic sending is off"))))
+                .font(.caption2).foregroundStyle(recent && on ? .primary : .secondary)
+                .lineLimit(2).fixedSize(horizontal: false, vertical: true)
             MethodPicker(title: "Clipboard link", value: $state.cfg.clipTransport)
             HStack(spacing: 6) {
                 Button("Send Clipboard") { state.onClipSend?() }
@@ -508,7 +568,7 @@ struct PopoverView: View {
 
     // MARK: last switch and footer
 
-    /// The last switch in a line, with Undo while it is recent (10 minutes).
+    /// The last switch in a line while it is recent (10 minutes).
     @ViewBuilder private var lastSwitch: some View {
         if let last = state.history.first(where: { $0.kind == .claim || $0.kind == .release }), !last.dry,
            Date().timeIntervalSince(last.date) < 600, !switching {
@@ -516,8 +576,6 @@ struct PopoverView: View {
                 Image(systemName: last.kind == .claim ? "arrow.down.circle" : "arrow.up.circle").foregroundStyle(.secondary)
                 Text(last.text).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.tail)
                 Spacer(minLength: 4)
-                Button("Undo") { state.onUndo?() }.buttonStyle(.link).font(.caption)
-                    .help(last.kind == .claim ? "Give the earbuds back" : "Take the earbuds back")
             }
         }
     }

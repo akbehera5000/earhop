@@ -148,13 +148,15 @@ private enum Facts {
     static func battery(_ s: AppState) -> (l: Int, r: Int, c: Int, cl: Bool, cr: Bool, cc: Bool) {
         if s.cfg.isBuds, s.budsConnected, s.owner {
             let b = s.buds
-            return (b.battL, b.battR, b.battCase, b.chargeL, b.chargeR, b.chargeCase)
+            return (s.budsBatteryLive ? b.battL : -1, s.budsBatteryLive ? b.battR : -1, s.budsCaseLevel,
+                    s.budsBatteryLive && b.chargeL, s.budsBatteryLive && b.chargeR, s.budsBatteryLive && b.caseLive && b.chargeCase)
         }
-        if !s.owner, let r = s.visibleRemoteBattery {
-            return (r.l, r.r, s.cfg.isBuds ? r.c : s.caseBattery ?? -1, r.cl, r.cr, s.cfg.isBuds && r.cc)
+        if s.cfg.isBuds {
+            if let r = s.displayedRemoteBattery { return (r.l, r.r, r.c, r.cl, r.cr, r.cc) }
+            return (-1, -1, -1, false, false, false)
         }
-        let battery = s.cfg.isBuds ? nil : s.visibleAirPodsBattery
-        return (battery?.0 ?? -1, battery?.1 ?? -1, s.caseBattery ?? -1, false, false, false)
+        let l = s.airPodsBatteryPart(left: true), r = s.airPodsBatteryPart(left: false)
+        return (l?.level ?? -1, r?.level ?? -1, s.caseBattery ?? -1, l?.charging == true, r?.charging == true, s.airPodsCaseCharging)
     }
 
     static func whereNow(_ s: AppState) -> String {
@@ -301,8 +303,14 @@ private struct EarbudsPage: View {
                 Text("Your choice syncs across linked devices. Automatic follows the pair in use.")
                     .font(.caption).foregroundStyle(.secondary)
             }
-            SGroup("Battery", note: c.isBuds ? "From the Buds while they are connected to this Mac, else from the device that has them."
-                   : (state.pods != nil ? "Exact levels from macOS while the AirPods are connected to this Mac." : "From the AirPods' Bluetooth signal, in steps of 10 %.")) {
+            SGroup(c.isBuds ? "Battery" : "AirPods status", note: c.isBuds ? state.budsBatteryNote
+                   : state.airPodsBatteryNote) {
+                if !c.isBuds {
+                    SRow(icon: ("speaker.wave.2", tint), title: "Audio route", subtitle: state.airPodsRouteText) { EmptyView() }
+                    if let mode = state.remoteAirPodsModeNote {
+                        SRow(icon: ("waveform", tint), title: "Listening mode", subtitle: mode) { EmptyView() }
+                    }
+                }
                 HStack(spacing: 0) {
                     Spacer(); BatteryRing(label: "Left", level: b.l, charging: b.cl, tint: tint, size: 64)
                     Spacer(); BatteryRing(label: "Right", level: b.r, charging: b.cr, tint: tint, size: 64)
@@ -310,6 +318,20 @@ private struct EarbudsPage: View {
                     Spacer()
                 }
                 .padding(.vertical, 8)
+                if !c.isBuds, b.l >= 0 || b.r >= 0 || b.c >= 0 {
+                    ForEach(["Left", "Right"], id: \.self) { part in
+                        if let reading = state.airPodsBatteryPart(left: part == "Left") {
+                            SRow(icon: ("clock", .gray), title: "\(part) battery", subtitle: reading.source) {
+                                if let at = reading.at { Text(at.formatted(date: .abbreviated, time: .shortened)).foregroundStyle(.secondary) }
+                            }
+                        }
+                    }
+                    if let at = state.airPodsCaseReadAt {
+                        SRow(icon: ("clock", .gray), title: "Case battery last seen") {
+                            Text(at.formatted(date: .abbreviated, time: .shortened)).foregroundStyle(.secondary)
+                        }
+                    }
+                }
             }
             SGroup("This pair", note: "Connect the earbuds to this Mac once and press Detect. EarHop then connects and lets go of them itself.") {
                 SRow(icon: ("number", .gray), title: "Bluetooth address") {
@@ -359,34 +381,115 @@ private struct EarbudsPage: View {
                 }
             }
             SGroup("Sound", note: "With Keep this Mac's own on, what you choose here is applied whenever the Buds connect to this Mac; each device keeps its own.") {
-                SRow(icon: ("ear", tint), title: "Noise control") {
-                    GlassSegments(title: "Noise control", options: ["off", "anc", "ambient"],
-                                  selection: Binding(get: { state.buds.noise }, set: link.setNoise)) { mode in
-                        Text(mode == "off" ? "Off" : mode == "anc" ? "Cancelling" : "Ambient")
+                SRow(icon: ("ear", tint), title: "Noise control",
+                     subtitle: bs.noise == "unknown" ? "Waiting for the Buds to report their listening mode." : nil) {
+                    if bs.noise != "unknown" {
+                        GlassSegments(title: "Noise control", options: ["off", "anc", "ambient"],
+                                      selection: Binding(get: { state.buds.noise }, set: link.setNoise)) { mode in
+                            Text(mode == "off" ? "Off" : mode == "anc" ? "Cancelling" : "Ambient")
+                        }
+                        .frame(width: 260).disabled(state.budsSettingsPending)
                     }
-                    .frame(width: 260)
                 }
-                SRow(icon: ("slider.vertical.3", tint), title: "Equalizer") {
-                    Picker("Equalizer", selection: Binding(get: { state.buds.eq }, set: { link.setEq($0) })) {
-                        ForEach(EqButtons.items, id: \.0) { Text($0.1).tag($0.0) }
-                        if bs.eq == "custom" { Text("Custom (Galaxy Wearable)").tag("custom") }
+                if bs.eq != "unknown" {
+                    SRow(icon: ("slider.vertical.3", tint), title: "Equalizer") {
+                        Picker("Equalizer", selection: Binding(get: { state.buds.eq }, set: { link.setEq($0) })) {
+                            ForEach(EqButtons.items, id: \.0) { Text($0.1).tag($0.0) }
+                            if bs.eq == "custom" { Text("Custom (Galaxy Wearable)").tag("custom") }
+                        }
+                        .labelsHidden().frame(width: 180).disabled(state.budsSettingsPending)
                     }
-                    .labelsHidden().frame(width: 180)
                 }
+                if bs.noise == "ambient", let level = bs.ambientLevel {
+                    SRow(icon: ("waveform", tint), title: "Ambient Sound level") {
+                        Picker("Ambient Sound level", selection: Binding(get: { level }, set: link.setAmbientLevel)) {
+                            ForEach(0 ..< (bs.extraHighAmbient ? 4 : 3), id: \.self) { Text(BudsProtocol.ambientLevels[$0]).tag($0) }
+                        }
+                        .labelsHidden().disabled(state.budsSettingsPending)
+                    }
+                }
+                if let enabled = bs.oneEarNoise {
+                    SToggle(icon: ("ear", tint), title: "Noise controls with one earbud",
+                            subtitle: "Allows noise cancellation and Ambient Sound with one Bud in.",
+                            isOn: Binding(get: { enabled }, set: link.setOneEarNoise))
+                        .disabled(state.budsSettingsPending)
+                }
+                if let enabled = bs.voiceDetect {
+                    SToggle(icon: ("waveform", tint), title: "Voice Detect",
+                            subtitle: "Turns on Ambient sound and lowers media volume when you speak.",
+                            isOn: Binding(get: { enabled }, set: link.setVoiceDetect))
+                        .disabled(state.budsSettingsPending)
+                    if enabled, let seconds = bs.voiceSeconds {
+                        SRow(icon: ("timer", tint), title: "Return after silence") {
+                            Picker("Return after silence", selection: Binding(get: { seconds }, set: link.setVoiceDuration)) {
+                                ForEach(BudsProtocol.voiceSeconds, id: \.self) { Text("\($0) seconds").tag($0) }
+                            }
+                            .labelsHidden().disabled(state.budsSettingsPending)
+                        }
+                    }
+                }
+                if let message = state.budsSettingsNote { Text(message).font(.caption).foregroundStyle(.secondary) }
                 SToggle(icon: ("laptopcomputer", .gray), title: "Keep this Mac’s own equalizer", isOn: state.setting(\.ownBudsSettings))
             }
-            SGroup("Options", note: "If Samsung's own switching fights EarHop, turn Quick connect off.") {
-                if let v = bs.touchOn {
-                    SToggle(icon: ("hand.tap", tint), title: "Touch controls", isOn: Binding(get: { v }, set: { link.setTouch($0) }))
+            if bs.touchOn != nil || bs.seamless != nil {
+                SGroup("Galaxy Buds controls", note: "Quick connect is Samsung’s automatic switching.") {
+                    if let v = bs.touchOn {
+                        SToggle(icon: ("hand.tap", tint), title: "Touch controls", isOn: Binding(get: { v }, set: { link.setTouch($0) })).disabled(state.budsSettingsPending)
+                    }
+                    if let v = bs.seamless {
+                        SToggle(icon: ("bolt.horizontal", tint), title: "Quick connect (Samsung auto switch)", isOn: Binding(get: { v }, set: { link.setSeamless($0) })).disabled(state.budsSettingsPending)
+                    }
                 }
-                if let v = bs.seamless {
-                    SToggle(icon: ("bolt.horizontal", tint), title: "Quick connect (Samsung auto switch)", isOn: Binding(get: { v }, set: { link.setSeamless($0) }))
+            }
+            if let pair = bs.holdActions {
+                SGroup("Touch gestures", note: "Volume assigns both Buds. Voice assistant and Spotify depend on the connected device.") {
+                    if bs.touchOn == true {
+                        SToggle(icon: ("hand.tap", tint), title: "Touch and hold",
+                                isOn: Binding(get: { bs.hold }, set: link.setHoldEnabled))
+                            .disabled(state.budsSettingsPending || state.budsFitActive)
+                        if bs.hold {
+                            ForEach([true, false], id: \.self) { left in
+                                let title = left ? "Left touch and hold" : "Right touch and hold"
+                                let action = left ? pair >> 4 : pair & 15
+                                SRow(title: title) {
+                                    Picker(title, selection: Binding(get: { action }, set: { link.setHoldAction($0, left: left) })) {
+                                        ForEach(BudsProtocol.holdActions.keys.sorted(), id: \.self) {
+                                            Text(BudsProtocol.holdActions[$0] ?? "").tag($0)
+                                        }
+                                        if BudsProtocol.holdActions[action] == nil { Text("Other action").tag(action) }
+                                    }
+                                    .labelsHidden()
+                                }
+                                .disabled(state.budsSettingsPending || state.budsFitActive)
+                            }
+                        }
+                    } else {
+                        Text("Turn on Touch controls to configure touch and hold.").font(.caption).foregroundStyle(.secondary)
+                    }
+                    if let edge = bs.edgeVolume {
+                        SToggle(icon: ("speaker.wave.2", tint), title: "Edge double-tap volume",
+                                subtitle: "Left lowers the volume. Right raises it.",
+                                isOn: Binding(get: { edge }, set: link.setEdgeVolume))
+                            .disabled(state.budsSettingsPending || state.budsFitActive)
+                    }
+                    if let message = state.budsSettingsNote { Text(message).font(.caption).foregroundStyle(.secondary) }
+                }
+                SGroup("Ear-tip Fit Test") {
+                    SRow(icon: ("ear", tint), title: "Check both earbuds",
+                         subtitle: state.budsFitMessage.nonEmpty ?? "Wear both Buds and pause media to check the seal in each ear.") {
+                        if state.budsFitActive {
+                            Button("Cancel test", action: link.cancelFit)
+                        } else {
+                            Button("Start test", action: link.startFit)
+                                .disabled(state.budsSettingsPending || state.budsFindActive || state.inCall)
+                        }
+                    }
                 }
             }
             SGroup("Find my Buds", note: "Take both Buds out of your ears and leave at least one outside the case. The sound can get loud and stops after a minute.") {
                 SRow(icon: ("speaker.wave.3", .orange), title: "Ring the Buds", subtitle: state.budsFindMessage.nonEmpty) {
                     if state.budsFindActive { Button("Stop") { link.findStop() }.buttonStyle(.borderedProminent) }
-                    else { Button("Ring") { link.findStart() } }
+                    else { Button("Ring") { link.findStart() }.disabled(state.budsFitActive) }
                 }
             }
         }
@@ -394,6 +497,23 @@ private struct EarbudsPage: View {
 
     @ViewBuilder private func airpodsGroups(_ tint: Color) -> some View {
         let r = state.earReading
+        if OutputRoute.builtInMic != nil {
+            SGroup("Voice typing", note: "Apps that use the Mac’s default input follow this setting. Apps with their own microphone selection can still use another input.") {
+                SToggle(icon: ("mic", tint), title: "Keep stereo during voice typing",
+                         subtitle: state.voiceTypingStereoReady ? "Mac microphone selected · AirPods stereo verified"
+                            : "Uses the built-in microphone when AirPods are the stereo output.",
+                         isOn: state.setting(\.keepStereoDuringVoiceTyping))
+            }
+        }
+        SGroup("Listening mode", note: "When your AirPods are connected to this Mac, choose their listening mode in Control Center → Sound.") {
+            EmptyView()
+        }
+        SGroup("AirPods information", note: state.airPodsInfo == nil ? "Connect the AirPods to this Mac to read their details." : nil) {
+            if let info = state.airPodsInfo {
+                SRow(icon: ("info.circle", tint), title: "Model", subtitle: info.airPodsModel ?? "Unavailable") { EmptyView() }
+                SRow(icon: ("cpu", tint), title: "Firmware", subtitle: info.firmware ?? "Unavailable") { EmptyView() }
+            }
+        }
         SGroup("Find AirPods") {
             SRow(icon: ("location.circle", tint), title: "Find your AirPods",
                  subtitle: "Take both AirPods out before using Play Sound in Apple Find My.") {
@@ -461,8 +581,8 @@ private struct SwitchingPage: View {
                 }
             }
             SGroup("Who gets the earbuds") {
-                SToggle(icon: ("phone.fill", .green), title: "Calls and meetings come first",
-                        subtitle: "Detected calls take priority. On this Mac, recognized calling apps need active input and output.",
+                SToggle(icon: ("phone.fill", .green), title: "Prioritize calls and meetings",
+                        subtitle: "Detected calls take priority over playback when the earbuds are unpinned. On this Mac, recognized calling apps need active input and output.",
                         isOn: state.setting(\.detectCalls))
                 SToggle(icon: ("eye.fill", .blue), title: "Follow my attention",
                         subtitle: "When you used this Mac in the last 30 s and audio starts here, the earbuds come here even if another device still plays.",
@@ -810,7 +930,7 @@ struct ClipboardPage: View {
                         SRow(title: "Clear recent clips") { Button("Clear") { state.clipRecent = [] } }
                     }
                 }
-                SGroup("Now", note: "On the phone, automatic sending needs the EarHop clipboard helper (started once from a computer, and again after the phone restarts). The tablet uses root. Without either, Android sends with the Send clipboard tile, the notification button or Share.") {
+                SGroup("Now", note: "Android can send automatically when the focused app or default EarHop Keyboard can read the copy. Use Share clipboard on Android when automatic capture is unavailable.") {
                     SRow(icon: ("arrow.left.arrow.right", tint), title: "Clipboard connection", subtitle: state.clipProbeStatus) {
                         Button("Test Sync") { state.onClipProbe?() }
                     }
@@ -1258,10 +1378,6 @@ private struct ActivityPage: View {
                         Spacer(minLength: 0)
                     }
                 }
-            }
-            HStack {
-                Spacer()
-                Button("Undo Last Switch") { state.onUndo?() }.disabled(state.history.isEmpty)
             }
         }
     }

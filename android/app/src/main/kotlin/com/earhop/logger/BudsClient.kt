@@ -25,7 +25,7 @@ class BudsClient(private val ctx: Context, private val filter: () -> String, pri
     @Volatile private var holdUntil = 0L
     @Volatile private var closedAt = 0L
     private val lock = Any()
-    private val st = BudsProtocol.State()
+    private var st = BudsProtocol.State()
     private val writer = Executors.newSingleThreadScheduledExecutor()
 
     // find my earbuds
@@ -86,8 +86,10 @@ class BudsClient(private val ctx: Context, private val filter: () -> String, pri
     private fun close(expected: BluetoothSocket? = null) {
         val old = socket
         if (expected != null && old !== expected) return
+        if (fitActive) finishFit("The Buds disconnected. Reconnect and try again.")
         socket = null
         findPlacementVerified = false
+        if (pendingSetting != null) finishSetting("Connection closed before the Buds confirmed the change.")
         finishFind("Connection closed before the Buds confirmed Stop")
         if (old != null) closedAt = System.currentTimeMillis()
         try { old?.close() } catch (e: Exception) { }
@@ -119,14 +121,145 @@ class BudsClient(private val ctx: Context, private val filter: () -> String, pri
     @Volatile var onEqualizerChoice: ((String) -> Unit)? = null
     @Volatile var ownEqualizer: () -> String? = { null }
 
-    fun setNoise(mode: String) = send(BudsProtocol.noiseCommand(mode))
-    fun setEq(preset: String) = send(BudsProtocol.eqCommand(preset)) { onEqualizerChoice?.invoke(preset) }
-    fun setSeamless(on: Boolean) = send(BudsProtocol.seamlessCommand(on))
-    fun setTouch(on: Boolean) = send(BudsProtocol.touchCommand(on, snapshot()))
+    private data class Setting(val id: Int, val value: Int, val commit: () -> Unit)
+    private var pendingSetting: Setting? = null
+    @Volatile var settingMessage: String? = null; private set
+    @Volatile var settingPending = false; private set
+
+    private fun finishSetting(message: String?) {
+        pendingSetting = null
+        settingPending = false
+        settingMessage = message
+    }
+
+    @Synchronized
+    private fun set(bytes: ByteArray, expected: Int = bytes[4].toInt() and 255, commit: () -> Unit = {}) {
+        if (pendingSetting != null || fitActive || !isOwner() || writer.isShutdown) return
+        val request = Setting(bytes[3].toInt() and 255, expected, commit)
+        pendingSetting = request
+        settingPending = true
+        settingMessage = "Waiting for the Buds to confirm."
+        if (!send(bytes)) {
+            finishSetting("Couldn’t send the change to the Buds.")
+            return
+        }
+        val channel = socket
+        if (request.id in setOf(BudsProtocol.ID_EQUALIZER, BudsProtocol.ID_VOICE_DETECT, BudsProtocol.ID_VOICE_DURATION, BudsProtocol.ID_AMBIENT_LEVEL,
+                BudsProtocol.ID_ONE_EAR_NOISE, BudsProtocol.ID_HOLD_ACTIONS, BudsProtocol.ID_EDGE_VOLUME) ||
+            request.id == BudsProtocol.ID_LOCK_TOUCHPAD && expected >= 2) {
+            writer.schedule({
+                synchronized(this) {
+                    if (pendingSetting === request && socket === channel) send(BudsProtocol.requestStatus)
+                }
+            }, 600, TimeUnit.MILLISECONDS)
+        }
+        writer.schedule({
+            synchronized(this) {
+                if (pendingSetting === request && socket === channel) {
+                    finishSetting("The Buds didn’t confirm the change.")
+                }
+            }
+        }, 3, TimeUnit.SECONDS)
+    }
+
+    @Synchronized
+    private fun confirmSetting(s: BluetoothSocket, message: BudsProtocol.Msg) {
+        val request = pendingSetting ?: return
+        if (socket !== s || !message.confirms(request.id, request.value)) return
+        finishSetting(null)
+        request.commit()
+    }
+
+    fun setNoise(mode: String) = set(BudsProtocol.noiseCommand(mode))
+    fun setEq(preset: String) = set(BudsProtocol.eqCommand(preset)) { onEqualizerChoice?.invoke(preset) }
+    fun setHoldAction(left: Boolean, action: Int) {
+        val pair = snapshot().holdActions?.let { BudsProtocol.holdActionsFor(it, left, action) } ?: return
+        set(BudsProtocol.encode(BudsProtocol.ID_HOLD_ACTIONS, byteArrayOf((pair shr 4).toByte(), (pair and 15).toByte())), expected = pair)
+    }
+
+    fun setHoldEnabled(on: Boolean) {
+        val state = snapshot()
+        if (state.holdActions != null && state.touchOn == true)
+            set(BudsProtocol.touchCommand(true, state, hold = on), expected = if (on) 3 else 2)
+    }
+
+    fun setEdgeVolume(on: Boolean) {
+        if (snapshot().edgeVolume != null) set(BudsProtocol.encode(BudsProtocol.ID_EDGE_VOLUME, byteArrayOf(if (on) 1 else 0)))
+    }
+
+    @Volatile var fitActive = false; private set
+    @Volatile var fitMessage = ""; private set
+    private var fitTimer: ScheduledFuture<*>? = null
+    private var fitReadyAt = 0L
+
+    @Synchronized fun startFit() {
+        if (fitActive || settingPending || findActive || socket == null || !isOwner() || EhState.call ||
+            writer.isShutdown || android.os.SystemClock.elapsedRealtime() < fitReadyAt) return
+        val state = snapshot()
+        if (state.holdActions == null || !findPlacementVerified || state.wearing != 2) {
+            fitMessage = "Wear both Buds to start the fit test."
+            return
+        }
+        fitActive = true
+        fitMessage = "Checking the fit. Keep both Buds in."
+        val channel = socket
+        if (!enqueue(BudsProtocol.encode(BudsProtocol.ID_FIT, byteArrayOf(1)), canWrite = {
+            fitActive && socket === channel && isOwner() && !EhState.call && snapshot().wearing == 2
+        })) {
+            finishFit("Couldn’t start the fit test.")
+            return
+        }
+        fitTimer = writer.schedule({
+            synchronized(this) { if (fitActive && socket === channel) finishFit("No fit result received. Try again.") }
+        }, 20, TimeUnit.SECONDS)
+    }
+
+    @Synchronized fun cancelFit() {
+        if (fitActive) finishFit("Fit test cancelled.")
+    }
+
+    private fun finishFit(message: String, written: () -> Unit = {}) {
+        fitActive = false
+        fitMessage = message
+        fitTimer?.cancel(false)
+        fitTimer = null
+        fitReadyAt = android.os.SystemClock.elapsedRealtime() + 1000
+        send(BudsProtocol.encode(BudsProtocol.ID_FIT, byteArrayOf(0)), written)
+    }
+
+    @Synchronized private fun checkFit(s: BluetoothSocket, report: BudsProtocol.Msg) {
+        if (!fitActive || socket !== s || !report.verified) return
+        if (report.reportsPlacement && snapshot().wearing != 2) finishFit("A Bud was removed. Wear both and try again.")
+        else report.fitResult()?.let(::finishFit)
+    }
+
+    fun setAmbientLevel(level: Int) {
+        val status = snapshot()
+        if (status.noise == "ambient" && status.ambientLevel != null && level in 0..(if (status.extraHighAmbient) 3 else 2))
+            set(BudsProtocol.encode(BudsProtocol.ID_AMBIENT_LEVEL, byteArrayOf(level.toByte())))
+    }
+
+    fun setOneEarNoise(on: Boolean) {
+        if (snapshot().oneEarNoise != null) set(BudsProtocol.encode(BudsProtocol.ID_ONE_EAR_NOISE, byteArrayOf(if (on) 1 else 0)))
+    }
+
+    fun setVoiceDetect(on: Boolean) {
+        if (snapshot().voiceDetect != null) set(BudsProtocol.voiceDetectCommand(on))
+    }
+
+    fun setVoiceDuration(seconds: Int) {
+        val status = snapshot()
+        if (status.voiceDetect == true && status.voiceSeconds != null) {
+            BudsProtocol.voiceDurationCommand(seconds)?.let { set(it) }
+        }
+    }
+
+    fun setSeamless(on: Boolean) = set(BudsProtocol.seamlessCommand(on))
+    fun setTouch(on: Boolean) = set(BudsProtocol.touchCommand(on, snapshot()))
 
     @Synchronized
     fun findStart() {
-        if (findActive || !running || writer.isShutdown) return
+        if (findActive || fitActive || !running || writer.isShutdown) return
         if (socket == null || !isOwner()) { findMessage = "Buds are not connected to this device"; return }
         if (!findPlacementVerified) { findMessage = "Waiting for the Buds to report their position"; return }
         BudsProtocol.findRefusal(snapshot())?.let { findMessage = it; return }
@@ -172,8 +305,10 @@ class BudsClient(private val ctx: Context, private val filter: () -> String, pri
 
     private fun stopBeforeClose() {
         val sent = synchronized(this) {
+            val fitStop = if (fitActive) CountDownLatch(1) else null
+            if (fitStop != null) finishFit("The Buds disconnected. Reconnect and try again.") { fitStop.countDown() }
             requestFindStop()
-            findStopWritten
+            findStopWritten ?: fitStop
         } ?: return
         try { sent.await(200, TimeUnit.MILLISECONDS) } catch (_: InterruptedException) { Thread.currentThread().interrupt() }
     }
@@ -224,6 +359,9 @@ class BudsClient(private val ctx: Context, private val filter: () -> String, pri
                         synchronized(this) {
                             if (running && System.currentTimeMillis() >= holdUntil && isOwner()) {
                                 at = 0L
+                                synchronized(lock) { st = BudsProtocol.State().also { it.battCase = st.battCase } }
+                                settingMessage = null
+                                fitMessage = ""
                                 socket = s
                             }
                         }
@@ -231,14 +369,20 @@ class BudsClient(private val ctx: Context, private val filter: () -> String, pri
                         failures = 0
                         EhState.buds = "connected"
                         EhLog.w("buds: wear channel open")
+                        val statusPoll = writer.scheduleWithFixedDelay({
+                            if (socket === s && isOwner()) send(BudsProtocol.requestStatus)
+                        }, 0, 60, TimeUnit.SECONDS)
                         // Restore the equalizer only after a stable connection. The Buds retain their current noise mode.
                         Thread {
                             try { Thread.sleep(5000) } catch (e: InterruptedException) { }
-                            if (socket !== s) return@Thread
-                            ownEqualizer()?.let { eq ->
-                                send(BudsProtocol.eqCommand(eq)) { EhLog.w("buds: applied this device's equalizer $eq") }
+                            synchronized(this) {
+                                if (socket !== s || at == 0L) return@synchronized
+                                val eq = ownEqualizer() ?: return@synchronized
+                                if (snapshot().eq != eq)
+                                    set(BudsProtocol.eqCommand(eq)) { EhLog.w("buds: confirmed this device's equalizer $eq") }
                             }
                         }.start()
+                        try { readLoop(s) } finally { statusPoll.cancel(false); close(s) }
                     } catch (e: Exception) {
                         failures++
                         EhState.buds = "refused (${e.message ?: e.javaClass.simpleName})" +
@@ -248,7 +392,6 @@ class BudsClient(private val ctx: Context, private val filter: () -> String, pri
                         continue
                     }
                 }
-                readLoop(socket!!)
             } catch (e: InterruptedException) {
                 break
             } catch (e: Exception) {
@@ -275,23 +418,30 @@ class BudsClient(private val ctx: Context, private val filter: () -> String, pri
             val msgs = BudsProtocol.extract(buf, crc)
             if (hadGood == 0 && crc.good > 0) EhLog.w("buds: frame checksums verified, bad frames are now dropped")
             if (crc.bad > hadBad && (crc.bad == 1 || crc.bad % 20 == 0))
-                EhLog.w("buds: ${crc.bad} frames with a bad checksum (${if (crc.enforcing) "dropped" else "kept, checksum not confirmed yet"})")
+                EhLog.w("buds: ${crc.bad} frames with a bad checksum")
             for (m in msgs) {
                 val known = m.id in setOf(BudsProtocol.ID_STATUS, BudsProtocol.ID_EXTENDED_STATUS, BudsProtocol.ID_ACK,
-                    BudsProtocol.ID_NOISE_UPDATE, BudsProtocol.ID_MUTE_UPDATED, BudsProtocol.ID_FIND_STOP)
+                    BudsProtocol.ID_NOISE_UPDATE, BudsProtocol.ID_MUTE_UPDATED, BudsProtocol.ID_FIND_STOP, BudsProtocol.ID_FIT_RESULT)
                 if (m.id != lastId && !known) { lastId = m.id; EhLog.w("buds: message id 0x%02x size ${m.payload.size}".format(m.id)) }
                 val now = System.currentTimeMillis()
                 val ended: Boolean
                 val ear: String
                 synchronized(lock) {
-                    BudsProtocol.apply(m, st)
+                    if (socket !== s) return
+                    BudsProtocol.apply(m, st, now)
                     ended = st.findEnded
                     st.findEnded = false
                     ear = st.ear
-                    EhState.batDev = null; EhState.batProfile = "buds"
-                    EhState.batA = st.battL; EhState.batB = st.battR; EhState.batCase = st.battCase
-                    if (st.battL >= 0 || st.battR >= 0) EhState.batAt = now
+                    if (m.reportsPlacement && m.verified) {
+                        EhState.batDev = null; EhState.batProfile = "buds"
+                        EhState.batA = st.battL; EhState.batB = st.battR
+                        if (st.battCase >= 0 && (st.caseLive || EhState.batCase < 0)) EhState.batCase = st.battCase
+                        EhState.budsCaseLive = st.caseLive
+                        EhState.batAt = st.batteryAt
+                    }
                 }
+                confirmSetting(s, m)
+                checkFit(s, m)
                 if (m.reportsPlacement) {
                     at = now
                     foundPlacement(s, m)

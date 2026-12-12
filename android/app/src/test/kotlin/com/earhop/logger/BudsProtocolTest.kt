@@ -1,10 +1,113 @@
 package com.earhop.logger
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Assert.assertNull
 import org.junit.Test
 
 class BudsProtocolTest {
+    @Test fun touchActionsAndFitResultsAreConfirmed() {
+        assertEquals(0x24, BudsProtocol.holdActionsFor(0x21, false, 4))
+        assertEquals(0x33, BudsProtocol.holdActionsFor(0x24, true, 3))
+        assertEquals(0x12, BudsProtocol.holdActionsFor(0x33, true, 1))
+        val state = BudsProtocol.State()
+        val bytes = ByteArray(46)
+        bytes[14] = 0x46; bytes[15] = 1; bytes[11] = 0x24; bytes[32] = 1
+        val report = BudsProtocol.Msg(0x61, bytes, verified = true)
+        BudsProtocol.apply(report, state)
+        assertEquals(0x24, state.holdActions)
+        assertEquals(true, state.edgeVolume)
+        assertTrue(report.confirms(0x92, 0x24))
+        assertFalse(BudsProtocol.Msg(0x42, byteArrayOf(0x92.toByte(), 2), true).confirms(0x92, 0x24))
+        assertTrue(BudsProtocol.Msg(0x42, byteArrayOf(0x92.toByte(), 2, 4), true).confirms(0x92, 0x24))
+        state.tap = true; state.doubleCall = true
+        assertEquals(listOf<Byte>(1, 1, 0, 0, 1, 1, 0), BudsProtocol.touchCommand(true, state, hold = true).drop(4).take(7))
+        assertEquals("Left: Good fit · Right: Adjust fit", BudsProtocol.Msg(0x9E, byteArrayOf(1, 0), true).fitResult())
+        assertNull(BudsProtocol.Msg(0x9E, byteArrayOf(1), true).fitResult())
+        assertNull(BudsProtocol.Msg(0x9E, byteArrayOf(1, 0)).fitResult())
+    }
+
+    @Test fun ambientLevelAndOneEarNoiseRequireValidBuds2ProReports() {
+        val bytes = ByteArray(46)
+        bytes[0] = 14; bytes[14] = 0x46; bytes[15] = 1
+        bytes[23] = 2; bytes[28] = 1
+        val state = BudsProtocol.State()
+        BudsProtocol.apply(BudsProtocol.Msg(0x61, bytes), state)
+        assertNull(state.ambientLevel)
+        assertNull(state.oneEarNoise)
+        val report = BudsProtocol.Msg(0x61, bytes, verified = true)
+        BudsProtocol.apply(report, state)
+        assertEquals(2, state.ambientLevel)
+        assertEquals(true, state.oneEarNoise)
+        assertTrue(report.confirms(0x84, 2))
+        assertFalse(report.confirms(0x6F, 0))
+        val ack = BudsProtocol.Msg(0x42, byteArrayOf(0x6F, 0), verified = true)
+        BudsProtocol.apply(ack, state)
+        assertEquals(false, state.oneEarNoise)
+        bytes[23] = 3
+        assertNull(report.ambientLevel)
+        bytes[45] = 1
+        BudsProtocol.apply(report, state)
+        assertEquals(3, state.ambientLevel)
+        bytes[45] = 0
+        BudsProtocol.apply(report, state)
+        assertNull(state.ambientLevel)
+    }
+
+    @Test fun voiceDetectRequiresAConfirmedBuds2ProReport() {
+        val state = BudsProtocol.State()
+        val ack = BudsProtocol.Msg(0x42, byteArrayOf(0x7B, 2), verified = true)
+        BudsProtocol.apply(ack, state)
+        assertNull(state.voiceSeconds)
+        val bytes = ByteArray(46)
+        bytes[0] = 14; bytes[14] = 0x46; bytes[15] = 1
+        bytes[26] = 1; bytes[27] = 1
+        BudsProtocol.apply(BudsProtocol.Msg(0x61, bytes), state)
+        assertNull(state.voiceDetect)
+        BudsProtocol.apply(BudsProtocol.Msg(0x61, bytes, verified = true), state)
+        assertEquals(true, state.voiceDetect)
+        assertEquals(10, state.voiceSeconds)
+        BudsProtocol.apply(ack, state)
+        assertEquals(15, state.voiceSeconds)
+        assertTrue(ack.confirms(0x7B, 2))
+        assertFalse(ack.confirms(0x7A, 2))
+        BudsProtocol.apply(BudsProtocol.Msg(0x61, bytes.copyOf(27), verified = true), state)
+        assertEquals(15, state.voiceSeconds)
+        assertEquals(listOf(0, 1, 2), listOf(5, 10, 15).map { BudsProtocol.voiceDurationCommand(it)!![4].toInt() })
+        assertNull(BudsProtocol.voiceDurationCommand(20))
+    }
+
+    @Test fun batteryAgeOnlyChangesOnAReportAndCaseIsMarkedCached() {
+        val state = BudsProtocol.State()
+        val payload = byteArrayOf(0, 82, 80, 0, 0, 0x11, 45, 1)
+        val report = BudsProtocol.Msg(BudsProtocol.ID_STATUS, payload, verified = true)
+        BudsProtocol.apply(report, state, 1000L)
+        assertEquals(1000L, state.batteryAt)
+        assertTrue(state.caseLive)
+        val ack = BudsProtocol.Msg(BudsProtocol.ID_ACK, byteArrayOf(BudsProtocol.ID_NOISE.toByte(), 1), verified = true)
+        BudsProtocol.apply(ack, state, 2000L)
+        assertEquals(1000L, state.batteryAt)
+        assertTrue(ack.confirms(BudsProtocol.ID_NOISE, 1))
+        assertFalse(ack.confirms(BudsProtocol.ID_EQUALIZER, 1))
+        assertFalse(ack.confirms(BudsProtocol.ID_NOISE, 2))
+        payload[6] = 0
+        BudsProtocol.apply(report, state, 3000L)
+        assertEquals(3000L, state.batteryAt)
+        assertEquals(45, state.battCase)
+        assertFalse(state.caseLive)
+        assertFalse(state.chargeCase)
+    }
+
+    @Test fun equalizerRestoreNeedsMatchingVerifiedReadback() {
+        val setting = BudsProtocol.ID_EQUALIZER
+        val payload = ext(0x11).copyOf(13).also { it[9] = 4 }
+        assertFalse(BudsProtocol.Msg(BudsProtocol.ID_EXTENDED_STATUS, payload).confirms(setting, 4))
+        val report = BudsProtocol.Msg(BudsProtocol.ID_EXTENDED_STATUS, payload, verified = true)
+        assertFalse(report.confirms(setting, 1))
+        assertTrue(report.confirms(setting, 4))
+    }
+
     private fun frame(id: Int, payload: ByteArray): List<Byte> {
         val size = 1 + payload.size + 2
         val l = ArrayList<Byte>()
@@ -165,11 +268,11 @@ class BudsProtocolTest {
         assertEquals(true, crc.enforcing)
     }
 
-    @Test fun badChecksumKeptUntilVerifiedThenDropped() {
+    @Test fun badPlacementChecksumIsDroppedEvenBeforeFirstGoodFrame() {
         val crc = BudsProtocol.CrcStats()
-        // Before any frame passed, a bad checksum is kept (the assumption about the checksum may be wrong).
-        assertEquals(1, BudsProtocol.extract(frame(0x61, ext(0x22)).toMutableList(), crc).size)
+        assertTrue(BudsProtocol.extract(frame(0x61, ext(0x22).copyOf(13)).toMutableList(), crc).isEmpty())
         assertEquals(1, crc.bad)
+        assertFalse(crc.enforcing)
         assertEquals(1, BudsProtocol.extract(goodFrame(0x61, ext(0x11)), crc).size)
         // Now verified: a bad frame is dropped and the good frame after it still parses.
         val buf = (frame(0x61, ext(0x22)) + goodFrame(0x61, ext(0x12))).toMutableList()

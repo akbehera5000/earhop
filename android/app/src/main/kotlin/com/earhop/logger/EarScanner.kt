@@ -135,7 +135,7 @@ class EarScanner(private val ctx: Context, private val minRssi: Int, private val
                 ?.let { BeaconPick.inCase(it.status) }.orEmpty()
             val worn = wornSide
             inCase = when {
-                value == "both" -> emptySet()
+                value == "both" || value == "unknown" -> emptySet()
                 direct?.primary == 2 && direct.secondary == 2 -> setOf(BeaconPick.Side.LEFT, BeaconPick.Side.RIGHT)
                 direct?.count == 1 && worn != null ->
                     if (direct.primary == 2 || direct.secondary == 2) setOf(worn.opposite()) else emptySet()
@@ -189,15 +189,9 @@ class EarScanner(private val ctx: Context, private val minRssi: Int, private val
                 if (cs <= 10 && EhState.airPodsConnected(now)) {
                     EhState.rememberAirPodsCase(CaseBattery(cs * 10, now, exact = false))
                 }
-                if (now - EhState.aacpBatAt > 60_000) {
-                    val (left, right) = BeaconPick.batteryLevels(status, pods)
-                    if (left >= 0 || right >= 0) {
-                        EhState.batDev = null; EhState.batProfile = "airpods"
-                        EhState.batA = left
-                        EhState.batB = right
-                        EhState.batAt = now
-                    }
-                }
+                val (left, right) = BeaconPick.batteryLevels(status, pods)
+                if (left >= 0 || right >= 0)
+                    EhState.airPodsBeaconBattery = AacpProtocol.Battery(left = left, right = right, leftAt = now, rightAt = now)
             }
             EhState.beaconInfo = "status=0x%02x model=%04x rssi=$rssi sources=${sources.size}".format(status, model)
         }

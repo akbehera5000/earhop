@@ -95,6 +95,15 @@ class ClipRulesTest {
         assertEquals("", ClipCodec.decode(g, "k")!!.to)
     }
 
+    @Test fun onlyFullSnapshotsCanReplacePendingBluetoothWrites() {
+        assertTrue(ClipRoute.replaceable(EarbudSelection.KIND))
+        assertTrue(ClipRoute.replaceable("settings"))
+        assertFalse(ClipRoute.replaceable("text"))
+        assertFalse(ClipRoute.replaceable("airpods-release"))
+        assertTrue(ClipRoute.urgentHandoff("airpods-release"))
+        assertFalse(ClipRoute.urgentHandoff("settings"))
+    }
+
     @Test fun routeTextOverBluetoothImagesOverWifi() {
         val all = setOf("mac", "tab")
         val r1 = ClipRoute.plan("text", 100, "both", all, all, all, 65536)
@@ -129,6 +138,16 @@ class ClipRulesTest {
         h.report("mac", false, true, t); assertFalse(h.usable("mac", t + 5 * 3600_000L)); assertTrue(h.needsPairing("mac"))
         h.paired("mac"); assertTrue(h.usable("mac", t))
         assertNotNull(h.report("tab", true, false, t)); assertTrue(h.usable("tab", t))
+    }
+
+    @Test fun earlyWriteFailureDoesNotPutUnpairedPeerInPairingBackoff() {
+        val health = BleHealth()
+        val now = 1_000_000L
+        health.report("mac", false, ClipRules.waitingForPairing(bonded = false, writing = true, timedOut = false), now)
+        assertFalse(health.needsPairing("mac"))
+        assertTrue(health.usable("mac", now + 4_000, offlineText = true))
+        assertTrue(ClipRules.waitingForPairing(bonded = false, writing = true, timedOut = true))
+        assertFalse(ClipRules.waitingForPairing(bonded = true, writing = true, timedOut = true))
     }
 
     @Test fun androidHourlyClearIsNotACopy() {

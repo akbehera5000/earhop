@@ -2,6 +2,7 @@ package com.earhop.logger
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -14,7 +15,131 @@ import org.junit.Test
 object SimTiming { var connectMs = 1500L; var disconnectMs = 500L }
 
 open class HandoffSimTest {
+    @Test fun unwornReconnectWaitsBeforeReleasingAgain() {
+        val start = 1_700_000_000_000L
+        val core = HandoffCore(HandoffSettings())
+        val out = EarReading("none", "sim", "high")
+        fun tick(offset: Long, owner: Boolean) =
+            core.tick(HandoffInput(start + offset, false, out, owner, false, emptyList(), null))
+        tick(0, true)
+        assertTrue(tick(121_000, true).any { it is HandoffAction.Release })
+        core.releaseFinished(start + 122_000)
+        tick(122_000, false)
+        tick(123_000, true)
+        assertTrue(tick(128_000, true).isEmpty())
+        assertTrue(tick(244_000, true).any { it is HandoffAction.Release })
+    }
+
+    @Test fun handoffRequiresWearAndSurvivesShortPlaybackGap() {
+        val start = 1_700_000_000_000L
+        val out = EarReading("none", "beacon", "high")
+        for (profile in listOf("airpods", "buds")) {
+            var taking = HandoffCore(HandoffSettings())
+            fun tick(offset: Long, playing: Boolean = true, call: Boolean = false, allowMedia: Boolean = true, ownerWear: String = "unknown") =
+                taking.tick(HandoffInput(start + offset, playing, out, false, call,
+                    listOf(PeerState("tab", false, ownerWear, true, false, "test", start + offset, prof = profile)),
+                    null, profile = profile, allowMediaClaim = allowMedia, settlingMediaRoute = true))
+            tick(0)
+            assertTrue(tick(1000, allowMedia = false).isEmpty())
+            assertTrue(tick(1100, ownerWear = "none").isEmpty())
+            assertFalse(taking.mediaReady)
+            assertTrue(tick(1200).isEmpty())
+            assertTrue(tick(1250, ownerWear = "one").any { it is HandoffAction.Claim })
+            tick(3500, playing = false)
+            assertTrue(taking.holdingMediaIntent)
+            tick(4000, playing = false, call = true)
+            assertEquals("call priority", taking.mediaClaimCancellation)
+            assertFalse(taking.holdingMediaIntent)
+            taking = HandoffCore(HandoffSettings())
+            tick(0, ownerWear = "both")
+            tick(2000, ownerWear = "both")
+            tick(3000, ownerWear = "none")
+            assertEquals("earbuds are out of your ears", taking.mediaClaimCancellation)
+            assertFalse(taking.holdingMediaIntent)
+
+            val returning = HandoffCore(HandoffSettings())
+            fun callReturn(at: Long) = HandoffInput(at, true, out, false, false, emptyList(), null,
+                profile = profile, callReturn = true)
+            returning.tick(callReturn(start))
+            assertFalse(returning.mediaReady)
+            assertTrue(returning.tick(callReturn(start + 2000)).none { it is HandoffAction.Claim })
+        }
+    }
+
+    @Test fun idleStrayOwnerYieldsWhenOriginalReleaseArrivesLate() {
+        val start = 1_000_000L
+        val core = HandoffCore(HandoffSettings(deviceName = "mac"))
+        fun tick(offset: Long, owner: Boolean, tabOwns: Boolean, wear: String = "both"): List<HandoffAction> {
+            val now = start + offset
+            val peers = listOf(
+                PeerState("tab", false, "both", tabOwns, false, "ble", now, prof = "airpods"),
+                PeerState("phone", true, "unknown", false, false, "ble", now, start, prof = "airpods")
+            )
+            return core.tick(HandoffInput(now, false, EarReading(wear, "sim", "high"), owner, false, peers, null,
+                profile = "airpods"))
+        }
+        tick(500, false, true)
+        assertTrue(tick(1800, true, true).isEmpty())
+        assertTrue(tick(2050, true, false, wear = "none").isEmpty())
+        assertTrue(tick(2300, true, false).single() is HandoffAction.Release)
+    }
+
+    @Test fun reinsertionDoesNotResumeTheOldDeviceDuringHandoff() {
+        val start = 1_000_000L
+        for ((owner, receiver) in listOf("phone" to "tab", "tab" to "phone", "mac" to "phone")) {
+            for (profile in listOf("airpods", "buds")) {
+                for (request in listOf(false, true)) {
+                    val core = HandoffCore(HandoffSettings(deviceName = owner, live = true))
+                    fun tick(offset: Long, wear: String, playing: Boolean, requestedAt: Long = 0L) = core.tick(
+                        HandoffInput(start + offset, playing, EarReading(wear, "sim", "high"), true, false,
+                            listOf(PeerState(receiver, requestedAt != 0L, "unknown", false, false, "ble",
+                                start + offset, requestedAt, prof = profile)), null, profile = profile, earbudOutput = true)
+                    )
+                    tick(0, "both", true)
+                    assertTrue(tick(1000, "none", true).any { it is HandoffAction.Pause })
+                    assertTrue(tick(6000, "none", false).isEmpty())
+                    assertTrue(tick(8000, "both", false).isEmpty())
+                    val requestedAt = if (request) start + 9200 else 0L
+                    assertTrue(tick(9200, "both", false, requestedAt).isEmpty())
+                    if (request) {
+                        assertTrue(tick(10_250, "both", false, requestedAt).single() is HandoffAction.Release)
+                        assertTrue(tick(10_750, "both", false, requestedAt).isEmpty())
+                    } else {
+                        assertTrue(tick(10_500, "both", false).single() is HandoffAction.Resume)
+                    }
+                }
+            }
+        }
+    }
+
+    @Test fun airPodsResumeOnlyAfterWearPausedPlayback() {
+        for (removal in listOf("one", "none")) {
+            val core = HandoffCore(HandoffSettings())
+            val start = 1_000_000L
+            fun tick(offset: Long, wearing: String, playing: Boolean) = core.tick(
+                HandoffInput(start + offset, playing, EarReading(wearing, "airpods-direct", "high"),
+                    true, false, emptyList(), null, profile = "airpods", earbudOutput = true)
+            )
+            tick(0, "both", true)
+            tick(250, "both", false)
+            assertFalse(tick(500, removal, false).any { it is HandoffAction.Pause })
+            assertFalse(tick(8_000, "both", false).any { it is HandoffAction.Resume })
+            tick(10_000, "both", true)
+            assertTrue(tick(11_000, removal, true).any { it is HandoffAction.Pause })
+            assertTrue(tick(15_000, "both", false).any { it is HandoffAction.Resume })
+            assertFalse(tick(16_000, "both", false).any { it is HandoffAction.Resume })
+        }
+    }
+
     @org.junit.Before open fun timing() { SimTiming.connectMs = 1500L; SimTiming.disconnectMs = 500L }
+
+    @Test fun moveNoticeCannotInitiateReverseHandoff() {
+        val token = java.util.UUID.randomUUID().toString()
+        assertEquals(listOf("offer", "buds", token), AudioMove.parse("offer|buds|$token"))
+        assertNull(AudioMove.parse("offer|unknown|$token"))
+        assertNull(AudioMove.parse("back|buds|$token"))
+        assertNull(AudioMove.parse("ready|buds|$token"))
+    }
 
     @Test fun changingActivePairDoesNotPauseForLostOwnership() {
         val core = HandoffCore(HandoffSettings(deviceName = "phone"))
@@ -191,32 +316,186 @@ open class HandoffSimTest {
         assertEquals(1, mac.pauses); assertFalse(mac.playerOn)
     }
 
-    @Test fun silentHolderEndsInSafeModeWithoutLooping() {
+    @Test fun silentHolderDoesNotLoopDuringSpeakerPlayback() {
         val w = World(); val mac = w.add("mac", true); val phone = w.add("phone")
         w.holder = "mac"; mac.online = false
         w.play(phone); w.run(90.0)
-        assertTrue(phone.core.safeMode); assertEquals(3, phone.claims)
+        assertEquals(1, phone.claims)
         phone.core.manualClaim(w.now)
         assertEquals(HandoffCore.Pending.CLAIM, phone.core.pending)
     }
 
+    @Test fun speakerPlaybackRespectsSelectedOutputAndAnUnusedBluetoothDisconnect() {
+        val core = HandoffCore(HandoffSettings(deviceName = "phone"))
+        val low = EarReading("both", "assumed", "low")
+        val high = EarReading("both", "test", "high")
+        val base = 1_700_000_000_000L
+        fun tick(ms: Long, ear: EarReading, owner: Boolean = false, allowMediaClaim: Boolean = true) =
+            core.tick(HandoffInput(base + ms, true, ear, owner, false, emptyList(), null,
+                earbudOutput = false, allowMediaClaim = allowMediaClaim))
+
+        tick(0, low, allowMediaClaim = false)
+        assertTrue(tick(5000, low, allowMediaClaim = false).isEmpty())
+        tick(6000, high, allowMediaClaim = false)
+        assertTrue(tick(7000, high, allowMediaClaim = false).isEmpty())
+        assertTrue(tick(8000, high).any { it is HandoffAction.Claim })
+        core.claimFinished(false, false, null, base + 9000)
+        assertTrue(tick(30_000, high).isEmpty())
+        tick(31_000, low, owner = true)
+        assertTrue(tick(32_000, low).none { it is HandoffAction.Pause })
+    }
+
+    @Test fun gateSuppressesIntentAndActiveClaimsCancelWhenPlaybackStopsOrPeerCalls() {
+        val now = 1_700_000_000_000L
+        val core = HandoffCore(HandoffSettings(deviceName = "phone"))
+        val worn = EarReading("both", "test", "high")
+        fun tick(ms: Long, playing: Boolean = true, gate: String? = null, peers: List<PeerState> = emptyList(),
+                 settlingRoute: Boolean = false) =
+            core.tick(HandoffInput(now + ms, playing, worn, false, false, peers, gate, settlingMediaRoute = settlingRoute))
+
+        tick(0, gate = "quiet hours")
+        tick(2000, gate = "quiet hours")
+        assertFalse(core.mediaReady)
+        assertTrue(tick(3000).any { it is HandoffAction.Claim })
+        tick(4500, playing = false)
+        assertTrue(core.cancelMediaClaim)
+        assertFalse(core.mediaReady)
+        core.claimCancelled()
+        tick(7000, playing = false)
+        tick(8000)
+        assertTrue(tick(10000).any { it is HandoffAction.Claim })
+        val peerCall = PeerState("mac", false, "unknown", false, true, "wifi", now + 10250)
+        tick(11500, playing = false, settlingRoute = true)
+        assertFalse(core.cancelMediaClaim)
+        tick(12000, playing = false, peers = listOf(peerCall), settlingRoute = true)
+        assertEquals("call priority", core.mediaClaimCancellation)
+        assertFalse(core.mediaReady)
+    }
+
+    @Test fun intentionalSpeakerFallbackDisconnectDoesNotPauseThePlayer() {
+        val core = HandoffCore(HandoffSettings(deviceName = "phone"))
+        val base = 1_700_000_000_000L
+        val out = EarReading("none", "test", "high")
+        core.tick(HandoffInput(base, true, out, true, false, emptyList(), null, earbudOutput = true))
+        core.preserveMediaOnDisconnect(base + 250)
+        val actions = core.tick(HandoffInput(base + 500, true, out, false, false, emptyList(), null, earbudOutput = false))
+        assertTrue(actions.none { it is HandoffAction.Pause })
+        assertFalse(core.claimBlocked)
+    }
+
     @Test fun safeModeEndsByItself() {
-        val w = World(); val mac = w.add("mac", true); val phone = w.add("phone")
+        val w = World(); val mac = w.add("mac", true); val phone = w.add("phone") { it.safeModeAfter = 1 }
         w.holder = "mac"; mac.online = false
         w.play(phone); w.run(90.0)
         assertTrue(phone.core.safeMode)
         w.run(120.0)
-        assertTrue("claims resume after safe mode ends", phone.claims > 3)
+        assertFalse(phone.core.safeMode)
+        assertEquals(1, phone.claims)
     }
 
     @Test fun safeModeEndsWhenEarbudsAreSeenAgain() {
-        val w = World(); val mac = w.add("mac", true); val phone = w.add("phone")
+        val w = World(); val mac = w.add("mac", true); val phone = w.add("phone") { it.safeModeAfter = 1 }
         w.holder = "mac"; mac.online = false
         w.play(phone); w.run(90.0)
         assertTrue(phone.core.safeMode)
         mac.online = true
         w.run(3.0)
         assertFalse(phone.core.safeMode)
+    }
+
+    @Test fun pinKeepsWearBehaviorAndBlocksCalls() {
+        val w = World()
+        val owner = w.add("mac")
+        val phone = w.add("phone")
+        w.holder = "mac"; w.play(owner); w.run(5.0)
+        owner.core.setPinned(true, true)
+        owner.ear = EarReading("one", "sim", "high")
+        w.run(1.0)
+        assertEquals(1, owner.pauses)
+        owner.ear = EarReading("both", "sim", "high")
+        w.run(1.0)
+        assertEquals(1, owner.resumes)
+        w.play(phone); w.run(3.0)
+        assertEquals("mac", w.holder)
+        assertEquals(0, owner.releases)
+        phone.inCall = true; w.run(15.0)
+        assertEquals("mac", w.holder)
+        assertTrue(owner.core.pinned)
+        assertEquals(0, owner.releases)
+        owner.core.setPinned(false, true)
+        w.run(15.0)
+        assertEquals("phone", w.holder)
+    }
+
+    @Test fun pinClearsOnManualReleaseOwnershipLossOrPairChange() {
+        val core = HandoffCore(HandoffSettings(deviceName = "phone"))
+        val now = 1_700_000_000_000L
+        val input = HandoffInput(now, true, EarReading("both", "sim", "high"), true, false, emptyList(), null)
+        core.tick(input)
+        core.setPinned(true, true)
+        assertTrue(core.manualRelease(now).any { it is HandoffAction.Release })
+        assertFalse(core.pinned)
+        core.releaseFinished(now + 250)
+        assertFalse(core.pinned)
+        core.setPinned(true, true)
+        core.tick(HandoffInput(now + 500, false, input.ear, false, false, emptyList(), null))
+        assertFalse(core.pinned)
+        core.setPinned(true, true)
+        core.earbudsChanged()
+        assertFalse(core.pinned)
+    }
+
+    @Test fun failedPriorityReleaseRetriesTwiceAndResetsForNextCall() {
+        val core = HandoffCore(HandoffSettings())
+        val start = 1_700_000_000_000L
+        fun releases(offset: Long, call: Boolean = true, heard: Boolean = true): Boolean {
+            val now = start + offset
+            val peer = PeerState("mac", false, "both", false, call, "sim", now)
+            return core.tick(HandoffInput(now, true, EarReading("both", "sim", "high"), true, false, if (heard) listOf(peer) else emptyList(), null))
+                .any { it is HandoffAction.Release }
+        }
+        assertTrue(releases(0))
+        core.releaseFinished(start + 500, stillConnected = true)
+        assertFalse(releases(1000))
+        assertTrue(releases(1500))
+        core.releaseFinished(start + 2000, stillConnected = true)
+        assertTrue(releases(3000))
+        core.releaseFinished(start + 3500, stillConnected = true)
+        assertFalse(releases(5000))
+        releases(11_000, heard = false)
+        assertFalse(releases(12_000))
+        releases(13_000, call = false)
+        assertTrue(releases(14_000))
+    }
+
+    @Test fun latePrimaryConnectionTakesPrecedenceOverFallback() {
+        val connected = mutableSetOf<String>()
+        fun target() = connectedClaimTarget("airpods", "buds") { it in connected }
+        assertEquals(null, target())
+        connected += "buds"
+        assertEquals("buds", target())
+        connected += "airpods"
+        assertEquals("airpods", target())
+    }
+
+    @Test fun remotePinBlocksMediaAndCallClaims() {
+        val core = HandoffCore(HandoffSettings())
+        val start = 1_700_000_000_000L
+        fun actions(offset: Long, call: Boolean): List<HandoffAction> {
+            val now = start + offset
+            val peer = PeerState("mac", false, "both", true, false, "sim", now, prof = "airpods", pinned = true)
+            return core.tick(HandoffInput(now, true, EarReading("both", "sim", "high"), false, call, listOf(peer), null, profile = "airpods"))
+        }
+        actions(0, false)
+        assertFalse(actions(3000, false).any { it is HandoffAction.Claim })
+        assertFalse(actions(4000, true).any { it is HandoffAction.Claim })
+        assertTrue(isTabS7Plus("SM-T970"))
+        assertFalse(isTabS7Plus("V2413"))
+        assertTrue(pinLeaseValid(start, start))
+        assertFalse(pinLeaseValid(start - 12_000, start))
+        assertFalse(pinLeaseValid(start + 2001, start))
+        assertEquals(setOf("mac") to setOf("mac"),
+            ClipRoute.plan("settings", 256, "both", setOf("mac"), setOf("mac"), setOf("mac"), 1024))
     }
 
     @Test fun callOnPhoneTakesEarbuds() {
@@ -241,7 +520,8 @@ open class HandoffSimTest {
         w.play(phone); w.run(0.25)
         mac.ear = mac.ear.copy(ear = "none"); w.run(15.0)
         assertEquals(1, mac.pauses); assertFalse(mac.playerOn)
-        assertEquals("phone", w.holder)
+        assertEquals("mac", w.holder); assertEquals(0, phone.claims)
+        assertTrue(phone.playerOn)
     }
 
     @Test fun quickConnectMoveIsNotUndone() {
@@ -287,17 +567,17 @@ open class HandoffSimTest {
     }
 
     /** Own reading unknown, the owner reports the same earbuds in both ears: that counts (same as SimTests.swift). */
-    @Test fun ownerEarReadingCountsWhenOwnIsUnknown() {
-        val w = World(); val mac = w.add("mac", true) { it.requireEar = true }; val phone = w.add("phone")
+    @Test fun handoffWorksOnlyWhenOwnerWearIsKnown() {
+        val w = World(); val mac = w.add("mac", true); val phone = w.add("phone")
         mac.ear = EarReading("unknown", "none", "low")
         w.holder = "phone"; w.play(phone); w.run(5.0)
         w.play(mac); w.run(15.0)
         assertEquals("mac", w.holder); assertEquals(1, phone.pauses)
-        val w2 = World(); val mac2 = w2.add("mac", true) { it.requireEar = true }; val phone2 = w2.add("phone")
+        val w2 = World(); val mac2 = w2.add("mac", true); val phone2 = w2.add("phone")
         mac2.ear = EarReading("unknown", "none", "low"); phone2.ear = EarReading("unknown", "none", "low")
         w2.holder = "phone"; w2.play(phone2); w2.run(5.0)
         w2.play(mac2); w2.run(10.0)
-        assertEquals(0, mac2.claims); assertTrue(w2.holder != "mac")
+        assertEquals(0, mac2.claims); assertEquals("phone", w2.holder)
     }
 
     @Test fun priorityBreaksNearTie() {

@@ -157,7 +157,12 @@ class UdpLink(
     /** Where one device can be reached now: only addresses on a network this device is on (see [LocalNets]). */
     fun hostsOf(dev: String): List<InetAddress> = current(dev).filter { LocalNets.reachable(it) }
     /** Where the other devices can be reached now (see [current]). */
-    fun peerHosts(): List<InetAddress> = book.devices.flatMap { current(it) }.distinct()
+    fun peerHosts(): List<InetAddress> = book.devices.flatMap { hostsOf(it) }.distinct()
+
+    fun networkChanged() {
+        LocalNets.invalidate()
+        broadcastsAt = 0L
+    }
 
     /** The same, leaving out the devices in [skip] (for the clipboard's Send to setting). */
     fun peerHostsExcept(skip: Set<String>): List<InetAddress> =
@@ -222,10 +227,12 @@ object LocalNets {
     @Volatile private var cache: List<Pair<Int, Int>> = emptyList()
     @Volatile private var cachedAt = 0L
 
+    @Synchronized fun invalidate() { cachedAt = 0L }
+
     private fun inet4ToInt(a: java.net.Inet4Address) = java.nio.ByteBuffer.wrap(a.address).int
 
     /** Whether [a] is on a network this device is on now. IPv6 addresses are let through. */
-    fun reachable(a: InetAddress): Boolean {
+    @Synchronized fun reachable(a: InetAddress): Boolean {
         if (a !is java.net.Inet4Address) return true
         val now = System.currentTimeMillis()
         if (now - cachedAt > 5_000) {

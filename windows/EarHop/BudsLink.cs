@@ -29,6 +29,16 @@ sealed class BudsLink : IDisposable
     public BudsProtocol.State State { get; private set; } = new();
     public string Status { get; private set; } = "off";
     public bool Open => socket != null;
+    private (object Token, int Id, int Value)? pending;
+    public bool SettingPending => pending != null;
+    public string? SettingMessage { get; private set; }
+    private DateTime nextBatteryPoll;
+    private bool placementVerified;
+    private object? fitToken;
+    public bool FitActive => fitToken != null;
+    public string FitMessage { get; private set; } = "";
+    private DateTime fitReadyAt;
+    private readonly SemaphoreSlim writes = new(1, 1);
     /// <summary>Called on the UI thread when the Buds report something new.</summary>
     public event Action<BudsProtocol.State>? OnState;
 
@@ -56,7 +66,14 @@ sealed class BudsLink : IDisposable
             if (socket != null || Status != "off") { Close(); Status = "off"; }
             return;
         }
-        if (socket != null || connecting || DateTime.UtcNow < nextTryAt || DateTime.UtcNow < holdUntil) return;
+        if (socket != null)
+        {
+            if (DateTime.UtcNow < nextBatteryPoll) return;
+            nextBatteryPoll = DateTime.UtcNow.AddSeconds(60);
+            _ = Send(BudsProtocol.RequestStatus());
+            return;
+        }
+        if (connecting || DateTime.UtcNow < nextTryAt || DateTime.UtcNow < holdUntil) return;
         connecting = true;
         Status = "connecting";
         _ = Task.Run(Connect);
@@ -114,6 +131,11 @@ sealed class BudsLink : IDisposable
             await s.ConnectAsync(svc.ConnectionHostName, svc.ConnectionServiceName, SocketProtectionLevel.BluetoothEncryptionAllowNullAuthentication);
             socket = s;
             writer = new DataWriter(s.OutputStream);
+            State = new BudsProtocol.State { BattCase = State.BattCase };
+            nextBatteryPoll = DateTime.UtcNow;
+            SettingMessage = null;
+            FitMessage = "";
+            placementVerified = false;
             failures = 0;
             crc = new();
             connecting = false;
@@ -158,7 +180,7 @@ sealed class BudsLink : IDisposable
                 if (n == 0) break;
                 var bytes = new byte[n];
                 reader.ReadBytes(bytes);
-                ui.Post(_ => Received(bytes), null);
+                ui.Post(_ => { if (socket == s) Received(bytes); }, null);
             }
         }
         catch (Exception e) when (!token.IsCancellationRequested) { Log.Write($"buds: status channel read ended ({e.Message.Trim()})"); }
@@ -182,31 +204,151 @@ sealed class BudsLink : IDisposable
         foreach (var m in msgs)
         {
             var before = State;
-            State = BudsProtocol.Apply(m, State);
+            State = BudsProtocol.Apply(m, State, DateTime.UtcNow);
             if (before.Revision < 0 && State.Revision >= 0)
                 Log.Write($"buds: status rev {State.Revision} noise={State.Noise} eq={State.Eq} battery L{State.BattL} R{State.BattR} case {State.BattCase} touch={State.TouchOn}");
-            if (m.Id is BudsProtocol.IdStatus or BudsProtocol.IdExtended)
+            if (m.ReportsPlacement)
             {
+                placementVerified = m.Verified;
                 var e = State.Ear;
                 if (e != ear) Log.Write($"buds: wear {(ear is Ear w ? EarText.Raw(w) : "?")} -> {EarText.Raw(e)} (L={State.PlaceL} R={State.PlaceR})");
                 ear = e;
                 seenAt = DateTime.UtcNow;
             }
-            if (State != before) OnState?.Invoke(State);
+            if (FitActive && m.Verified)
+            {
+                if (m.ReportsPlacement && State.Wearing != 2) FinishFit("A Bud was removed. Wear both and try again.");
+                else if (m.FitResult() is string fit) FinishFit(fit);
+            }
+            if (pending is { } request && m.Confirms(request.Id, request.Value)) FinishSetting(null);
+            else if (State != before) OnState?.Invoke(State);
         }
     }
 
-    public bool Send(byte[] bytes)
+    private async Task<bool> Send(byte[] bytes)
     {
         var w = writer;
         if (w == null) return false;
-        try { w.WriteBytes(bytes); _ = w.StoreAsync(); return true; }
+        await writes.WaitAsync();
+        try
+        {
+            if (writer != w) return false;
+            w.WriteBytes(bytes);
+            return await w.StoreAsync() == bytes.Length;
+        }
         catch (Exception e) { Log.Write($"buds: send failed ({e.Message.Trim()})"); return false; }
+        finally { writes.Release(); }
     }
 
-    public void SetNoise(string mode) { if (Send(BudsProtocol.NoiseCommand(mode))) { State = State with { Noise = mode }; Log.Write($"buds: noise control {mode}"); OnState?.Invoke(State); } }
-    public void SetEq(string preset) { if (Send(BudsProtocol.EqCommand(preset))) { State = State with { Eq = preset }; Log.Write($"buds: equalizer {preset}"); OnState?.Invoke(State); } }
-    public void SetTouch(bool on) { if (Send(BudsProtocol.TouchCommand(on, State))) { State = State with { TouchOn = on }; Log.Write($"buds: touch controls {(on ? "on" : "off")}"); OnState?.Invoke(State); } }
+    private void FinishSetting(string? message)
+    {
+        pending = null;
+        SettingMessage = message;
+        OnState?.Invoke(State);
+    }
+
+    private async Task RequestSetting(byte[] bytes, int? expected = null)
+    {
+        if (!Open || SettingPending || FitActive) return;
+        var request = (Token: new object(), Id: (int)bytes[3], Value: expected ?? bytes[4]);
+        pending = request;
+        SettingMessage = "Waiting for the Buds to confirm.";
+        OnState?.Invoke(State);
+        var send = Send(bytes);
+        var deadline = Task.Delay(3000);
+        if (await Task.WhenAny(send, deadline) == send && !await send)
+        {
+            if (pending?.Token == request.Token) FinishSetting("Couldn’t send the change to the Buds.");
+            return;
+        }
+        if ((expected.HasValue || request.Id is BudsProtocol.IdVoiceDetect or BudsProtocol.IdVoiceDuration or
+            BudsProtocol.IdAmbientLevel or BudsProtocol.IdOneEarNoise or BudsProtocol.IdEdgeVolume) && pending?.Token == request.Token)
+        {
+            await Task.Delay(600);
+            if (pending?.Token == request.Token) _ = Send(BudsProtocol.RequestStatus());
+        }
+        await deadline;
+        if (pending?.Token == request.Token) FinishSetting("The Buds didn’t confirm the change.");
+    }
+
+    public void SetNoise(string mode) => _ = RequestSetting(BudsProtocol.NoiseCommand(mode));
+    public void SetEq(string preset) => _ = RequestSetting(BudsProtocol.EqCommand(preset));
+    public void SetHoldAction(bool left, int action)
+    {
+        if (State.HoldActions is int current && BudsProtocol.HoldActionsFor(current, left, action) is int pair)
+            _ = RequestSetting(BudsProtocol.Encode(BudsProtocol.IdHoldActions, (byte)(pair >> 4), (byte)(pair & 15)), pair);
+    }
+
+    public void SetHoldEnabled(bool on)
+    {
+        if (State.HoldActions.HasValue && State.TouchOn == true)
+            _ = RequestSetting(BudsProtocol.TouchCommand(true, State, hold: on), on ? 3 : 2);
+    }
+
+    public void SetEdgeVolume(bool on)
+    {
+        if (State.EdgeVolume.HasValue) _ = RequestSetting(BudsProtocol.Encode(BudsProtocol.IdEdgeVolume, on ? (byte)1 : (byte)0));
+    }
+
+    public async Task StartFit()
+    {
+        if (!Open || FitActive || SettingPending || DateTime.UtcNow < fitReadyAt) return;
+        if (!State.HoldActions.HasValue || !placementVerified || State.Wearing != 2)
+        {
+            FitMessage = "Wear both Buds to start the fit test.";
+            OnState?.Invoke(State);
+            return;
+        }
+        var token = new object();
+        fitToken = token;
+        FitMessage = "Checking the fit. Keep both Buds in.";
+        OnState?.Invoke(State);
+        var deadline = Task.Delay(TimeSpan.FromSeconds(20));
+        var sent = Send(BudsProtocol.Encode(BudsProtocol.IdFit, 1));
+        if (await Task.WhenAny(sent, deadline) == sent && !await sent)
+        {
+            if (fitToken == token) FinishFit("Couldn’t start the fit test.");
+            return;
+        }
+        await deadline;
+        if (fitToken == token) FinishFit("No fit result received. Try again.");
+    }
+
+    public void CancelFit() => FinishFit("Fit test cancelled.");
+
+    private void FinishFit(string message)
+    {
+        if (!FitActive) return;
+        fitToken = null;
+        FitMessage = message;
+        fitReadyAt = DateTime.UtcNow.AddSeconds(1);
+        _ = Send(BudsProtocol.Encode(BudsProtocol.IdFit, 0));
+        OnState?.Invoke(State);
+    }
+
+    public void SetAmbientLevel(int level)
+    {
+        if (State.Noise == "ambient" && State.AmbientLevel.HasValue && level >= 0 && level <= (State.ExtraHighAmbient ? 3 : 2))
+            _ = RequestSetting(BudsProtocol.Encode(BudsProtocol.IdAmbientLevel, (byte)level));
+    }
+
+    public void SetOneEarNoise(bool on)
+    {
+        if (State.OneEarNoise.HasValue) _ = RequestSetting(BudsProtocol.Encode(BudsProtocol.IdOneEarNoise, on ? (byte)1 : (byte)0));
+    }
+
+    public void SetVoiceDetect(bool on)
+    {
+        if (State.VoiceDetect.HasValue) _ = RequestSetting(BudsProtocol.VoiceDetectCommand(on));
+    }
+
+    public void SetVoiceDuration(int seconds)
+    {
+        if (State.VoiceDetect == true && State.VoiceDuration.HasValue && BudsProtocol.VoiceDurationCommand(seconds) is { } command)
+            _ = RequestSetting(command);
+    }
+
+    public void SetTouch(bool on) => _ = RequestSetting(BudsProtocol.TouchCommand(on, State));
 
     /// <summary>Closes the status channel before EarHop disconnects the Buds and keeps it closed for a few seconds. An
     /// open channel keeps the Bluetooth link alive and makes the disconnect slow.</summary>
@@ -218,11 +360,15 @@ sealed class BudsLink : IDisposable
 
     private void Close()
     {
+        FinishFit("The Buds disconnected. Reconnect and try again.");
+        placementVerified = false;
         try { cts?.Cancel(); } catch { }
         try { writer?.DetachStream(); } catch { }
         try { socket?.Dispose(); } catch { }
         socket = null;
         writer = null;
+        State = State with { BatteryAt = default, CaseLive = false };
+        if (SettingPending) FinishSetting("Connection closed before the Buds confirmed the change.");
         buffer.Clear();
         connecting = false;
     }

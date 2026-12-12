@@ -76,9 +76,37 @@ data class PeerState(
     val v: Int = 4,
     /** v4: the user was active on that device within the last 30 s. */
     val att: Boolean = false,
+    val pinned: Boolean = false,
 )
 
 data class Switch(val at: Long, val kind: String, val reason: String)
+
+internal fun waitingForCallRoute(elapsedMs: Long, airPodsLinkExpected: Boolean) =
+    elapsedMs < if (airPodsLinkExpected) 12_000 else 3_000
+
+internal data class HandoffFailure(val profile: String, val message: String, val callRoute: Boolean = false) {
+    fun forProfile(buds: Boolean): String? = message.takeIf { profile == if (buds) "buds" else "airpods" }
+}
+
+internal fun budsBatteryPeerAge(sender: String, peers: Map<String, PeerState>, now: Long): Long? {
+    val peer = peers[sender] ?: return null
+    val age = now - peer.seenAt
+    if (!peer.owner || peer.prof != "buds" || age !in 0L until 40_000L) return null
+    if (peers.values.any { it.name != sender && it.owner && it.prof == "buds" && now - it.seenAt in 0L until 10_000L })
+        return null
+    return age
+}
+
+internal data class AirPodBatteryReading(
+    val level: Int, val at: Long?, val charging: Boolean = false,
+    val peer: String? = null, val estimated: Boolean = false,
+)
+
+internal fun airPodBatteryReading(
+    exactLevel: Int, exactAt: Long, charging: Boolean,
+    shared: AirPodBatteryReading?, estimate: AirPodBatteryReading?,
+): AirPodBatteryReading? =
+    if (exactAt > 0) AirPodBatteryReading(exactLevel, exactAt, charging) else shared ?: estimate
 
 /** Live state shared between the service and the screen. */
 object EhState {
@@ -88,6 +116,8 @@ object EhState {
     @Volatile var wornAirPod: BeaconPick.Side? = null
     @Volatile var airPodsInCase: Set<BeaconPick.Side> = emptySet()
     @Volatile var playing = false
+    @Volatile internal var budsPresentation = BudsPresentation.fallback("unknown", false)
+    @Volatile internal var peerBudsPresentation: PeerBudsPresentation? = null
     @Volatile var owner = false
     @Volatile var call = false
     /** True while EarHop has moved media to this device's speaker because the earbuds are out (speaker fallback). */
@@ -100,7 +130,7 @@ object EhState {
     @Volatile var aacp = "off"
     /** The AirPods control channel, while it runs (settings and exact battery). */
     @Volatile var aacpClient: AacpClient? = null
-    @Volatile var aacpBatAt = 0L
+    @Volatile internal var airPodsBeaconBattery: AacpProtocol.Battery? = null
     @Volatile internal var airPodsCase: CaseBattery? = null
         private set
     @Synchronized internal fun rememberAirPodsCase(reading: CaseBattery) {
@@ -108,6 +138,19 @@ object EhState {
     }
 
     @Volatile internal var airPodsOwner = false
+    @Volatile internal var airPodsBatteryEstimates = List<AirPodsBatteryCare.Estimate?>(3) { null }
+    @Volatile internal var localAirPodsRoute: String? = null
+    @Volatile internal var airPodsStereoProbedAt = 0L
+    @Volatile internal var peerAirPodsRoute: Triple<String, String, Long>? = null
+    @Volatile internal var peerAirPodsBatteryTimes: Triple<String, Long?, Long?>? = null
+    @Volatile internal var peerAirPodsMode: Triple<String, String, Long>? = null
+    fun remoteAirPodsMode(now: Long = System.currentTimeMillis()): Pair<String, String>? {
+        if (!running || airPodsOwner) return null
+        val (sender, label, at) = peerAirPodsMode ?: return null
+        val peer = peers[sender] ?: return null
+        return if (peer.owner && peer.prof == "airpods" && now - peer.seenAt < 10_000 &&
+            now - at in 0L until 120_000L) sender to label else null
+    }
     @Volatile internal var airPodsHandoffUntil = 0L
     fun airPodsConnected(now: Long = System.currentTimeMillis()) = running &&
         (airPodsOwner ||
@@ -120,30 +163,68 @@ object EhState {
         if (sender != null) {
             val age = now - batAt
             if (!buds && airPodsOwner && age in 0 until 120_000) return true
-            return age in 0 until 600_000 &&
-                peers[sender]?.let { it.owner && it.prof == profile && now - it.seenAt < 10_000 } == true
+            return age in 0 until 600_000 && if (buds) budsBatteryPeerAge(sender, peers, now) != null
+                else peers[sender]?.let { it.owner && it.prof == profile && now - it.seenAt < 10_000 } == true
         }
-        return if (buds) owner && budsClient?.connected == true else airPodsConnected(now)
+        return if (buds) owner && budsClient?.takeIf { it.connected }?.snapshot()?.batteryAge(now) != null else airPodsConnected(now)
     }
+
+    internal fun airPodsBattery(now: Long): Pair<AirPodBatteryReading?, AirPodBatteryReading?> {
+        if (!airPodsConnected(now)) return null to null
+        val exact = aacpClient?.takeIf { airPodsOwner && it.connected }?.battery
+        val sender = batDev?.takeIf { showEarbudBattery(false, now) }
+        val sharedTimes = peerAirPodsBatteryTimes?.takeIf { it.first == sender }
+        val beacon = airPodsBeaconBattery
+        fun estimate(level: Int?, at: Long?): AirPodBatteryReading? =
+            if (level != null && level >= 0 && at != null && now - at in 0L until 60_000L)
+                AirPodBatteryReading(level, at, estimated = true) else null
+        fun shared(level: Int, at: Long?, charging: Boolean): AirPodBatteryReading? =
+            if (sender != null && (level >= 0 || at != null))
+                AirPodBatteryReading(level, at, charging && at != null && now - at in 0L until 120_000L, peer = sender)
+            else null
+        return airPodBatteryReading(exact?.left ?: -1, exact?.leftAt ?: 0, exact?.chargingLeft == true,
+            shared(batA, sharedTimes?.second, remoteBatteryCharging.first), estimate(beacon?.left, beacon?.leftAt)) to
+            airPodBatteryReading(exact?.right ?: -1, exact?.rightAt ?: 0, exact?.chargingRight == true,
+                shared(batB, sharedTimes?.third, remoteBatteryCharging.second), estimate(beacon?.right, beacon?.rightAt))
+    }
+
+    internal fun earbudLevels(buds: Boolean, now: Long): Pair<Int, Int> {
+        if (buds) return if (showEarbudBattery(true, now)) batA to batB else -1 to -1
+        val (left, right) = airPodsBattery(now)
+        return (left?.level ?: -1) to (right?.level ?: -1)
+    }
+
+    fun lastReportedBudsBattery(now: Long): Boolean = batProfile == "buds" &&
+        batDev?.let { budsBatteryPeerAge(it, peers, now) }?.let { it >= 10_000 } == true
 
     fun caseLevel(buds: Boolean) = if (buds) batCase.takeIf { showEarbudBattery(true) } ?: -1
         else if (running && (airPodsConnected() || (airPodsHandoffUntil != 0L &&
             android.os.SystemClock.elapsedRealtime() < airPodsHandoffUntil)))
             airPodsCase?.level ?: -1 else -1
     @Volatile var batProfile = ""
+    @Volatile var remoteBatteryCharging = Triple(false, false, false)
     @Volatile var batDev: String? = null
     @Volatile var buds = "off"
     @Volatile var budsClient: BudsClient? = null
     @Volatile var batA = -1
     @Volatile var batB = -1
     @Volatile var batCase = -1
+    @Volatile var budsCaseLive = false
     @Volatile var batAt = 0L
     @Volatile var controller: HandoffController? = null
     @Volatile var phase = HandoffPhase.IDLE
     /** Switching progress shown on screen, or null when nothing runs. */
     @Volatile var stage: HandoffStage? = null
     @Volatile var holdReason: String? = null
-    @Volatile var lastFailure: String? = null
+    private val failure = java.util.concurrent.atomic.AtomicReference<HandoffFailure?>()
+    internal var lastFailure: HandoffFailure?
+        get() = failure.get()
+        set(value) = failure.set(value)
+
+    internal fun confirmAirPodsCallRoute(): Boolean {
+        val pending = failure.get() ?: return false
+        return pending.profile == "airpods" && pending.callRoute && failure.compareAndSet(pending, null)
+    }
     @Volatile var safeMode = false
     @Volatile var earReading = EarReading.UNKNOWN
     /** Devices whose packets are refused: name to "secret" or "clock". */

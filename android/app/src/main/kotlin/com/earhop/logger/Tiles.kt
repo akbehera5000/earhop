@@ -54,7 +54,7 @@ object TileActions {
             c.manual(take) { ok ->
                 main.post {
                     Toast.makeText(ctx, if (ok) (if (take) "${Earbuds.label(ctx)} connected here" else "${Earbuds.label(ctx)} released")
-                        else (EhState.lastFailure ?: "Could not ${if (take) "connect" else "release"}"), Toast.LENGTH_SHORT).show()
+                        else (EhState.lastFailure?.forProfile(Earbuds.isBuds(ctx)) ?: "Could not ${if (take) "connect" else "release"}"), Toast.LENGTH_SHORT).show()
                     done()
                 }
             }
@@ -97,9 +97,12 @@ object Tiles {
 
     fun battery(ctx: Context): String? {
         val now = System.currentTimeMillis()
-        if (!EhState.showEarbudBattery(Earbuds.isBuds(ctx), now) || now - EhState.batAt > 60000 || (EhState.batA < 0 && EhState.batB < 0)) return null
+        val isBuds = Earbuds.isBuds(ctx)
+        val (left, right) = EhState.earbudLevels(isBuds, now)
+        if (left < 0 && right < 0) return null
         fun p(v: Int) = if (v >= 0) "$v%" else "-"
-        return "L ${p(EhState.batA)}  R ${p(EhState.batB)}"
+        val levels = "L ${p(left)}  R ${p(right)}"
+        return if (isBuds && EhState.lastReportedBudsBattery(now)) "$levels · Last reported" else levels
     }
 }
 
@@ -145,7 +148,10 @@ class ReleaseTile : BaseTile(false)
  * AirPods: Noise cancelling, Transparency, Adaptive, Off, while their direct channel is open here.
  */
 class NoiseTile : TileService() {
-    private fun order() = if (Earbuds.isBuds(this)) listOf("off", "anc", "ambient") else listOf("anc", "transparency", "adaptive", "off")
+    private fun order() = if (Earbuds.isBuds(this)) listOf("off", "anc", "ambient") else {
+        val modes = listOf("anc", "transparency", "adaptive")
+        if (EhState.aacpClient?.switch(AacpProtocol.ALLOW_OFF) == false) modes else modes + "off"
+    }
     private fun word(m: String?) = when (m) {
         "anc" -> "Noise cancelling"; "ambient" -> "Ambient"; "transparency" -> "Transparency"; "adaptive" -> "Adaptive"; "off" -> "Off"; else -> "Unknown"
     }
@@ -178,6 +184,7 @@ class NoiseTile : TileService() {
         } else {
             EhLog.w("aacp: noise $next from tile")
             EhState.aacpClient?.setNoise(next)
+            return
         }
         qsTile?.let { if (android.os.Build.VERSION.SDK_INT >= 29) it.subtitle = word(next); it.state = if (next == "off") Tile.STATE_INACTIVE else Tile.STATE_ACTIVE; it.updateTile() }
     }

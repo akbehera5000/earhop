@@ -57,10 +57,14 @@ sealed class TrayApp : ApplicationContext
     public ClipSync Clip => clip;
     public bool Owner => owner;
     public bool Playing => audio.Playing;
+    public bool InCall => audio.InCall;
     public bool EarbudsKnown => known;
     public string? LastClipEvent { get; private set; }
     public DateTime LastClipEventAt { get; private set; }
-    private string? peerBattery;
+    private (string Text, string Sender, DateTime At, long Stamp)? peerBattery;
+    private DateTime lastBattAt;
+    public int BudsCaseLevel { get; private set; } = -1;
+    public bool LiveBudsBattery => owner && buds.Open && buds.State.BatteryAge(DateTime.UtcNow) != null;
     private string? peerAirPodsBattery;
     private CaseBattery? airPodsCase;
     private (int Level, bool Exact)? lastCaseKey;
@@ -73,7 +77,12 @@ sealed class TrayApp : ApplicationContext
     {
         get
         {
-            if (cfg.IsBuds) return buds.Open && buds.State.BattL >= 0 ? BattText(buds.State) : peerBattery;
+            if (cfg.IsBuds)
+            {
+                if (LiveBudsBattery) return BattText(buds.State with { BattCase = BudsCaseLevel });
+                return !owner && peerBattery is { } b && (DateTime.UtcNow - b.At).TotalMinutes < 10 &&
+                    controller.BudsBatteryOwner(b.Sender) ? b.Text : null;
+            }
             var earbuds = ble.AirPodsBattery ?? peerAirPodsBattery;
             if (!AirPodsConnected) return null;
             if (airPodsCase is not { } reading) return earbuds;
@@ -83,7 +92,7 @@ sealed class TrayApp : ApplicationContext
     public static string BattText(BudsProtocol.State s)
     {
         string P(string l, int v, bool ch) => v >= 0 ? $"{l} {v}%{(ch ? " charging" : "")}" : "";
-        return string.Join(", ", new[] { P("Left", s.BattL, s.ChargeL), P("Right", s.BattR, s.ChargeR), P("Case", s.BattCase, s.ChargeCase) }.Where(x => x.Length > 0));
+        return string.Join(", ", new[] { P("Left", s.BattL, s.ChargeL), P("Right", s.BattR, s.ChargeR), P("Case", s.BattCase, s.CaseLive && s.ChargeCase) }.Where(x => x.Length > 0));
     }
 
     public TrayApp(Config cfg, bool preview = false)
@@ -110,7 +119,11 @@ sealed class TrayApp : ApplicationContext
         controller = new Controller(cfg, bt);
         controller.Nudge = () => this.cfg.IsBuds ? buds.OpenChannel("claim") : Task.FromResult(false);
         controller.BeforeRelease = () => buds.Suspend(5);
-        buds.OnState += _ => { ShareBattery(); flyout?.Refresh(); };
+        buds.OnState += state =>
+        {
+            if (state.BattCase >= 0 && (state.CaseLive || BudsCaseLevel < 0)) BudsCaseLevel = state.BattCase;
+            if (flyout is { } f) f.Dispatcher.BeginInvoke(new Action(f.Refresh));
+        };
         clip = new ClipSync(cfg, link);
         clip.BlePeers = () => ble.Peers();
         Wire();
@@ -193,24 +206,48 @@ sealed class TrayApp : ApplicationContext
                             kinds[item.Dev] = k;
                         }
                     break;
+                case "buds-release":
+                    var now = Proto.NowMs();
+                    if (cfg.IsBuds && item.To == cfg.DeviceName &&
+                        Proto.Decode(item.Data, cfg.Secret, now) is { V: 4, Owner: false, Prof: "buds" } released &&
+                        released.Dev == item.Dev && ClockGuard.Shared.Fresh(released.Dev, released.Ts, now, 5000))
+                        controller.Receive(released, "handoff");
+                    break;
                 case "airpods-case":
                     if (CaseBattery.Decode(Encoding.UTF8.GetString(item.Data), Proto.NowMs()) is { } reading &&
                         reading.NewerThan(airPodsCase)) airPodsCase = reading;
                     break;
                 case "batt":
                     var p = Encoding.UTF8.GetString(item.Data).Split(',');
-                    if (p.Length >= 6)
+                    if (p.Length < 6) break;
+                    string? profile = p.Length > 6 ? p[6] : controller.PeerProfile(item.Dev);
+                    if (profile != cfg.Earbuds) break;
+                    string Part(string label, string v, string ch) => int.TryParse(v, out var n) && n is >= 0 and <= 100 ? $"{label} {n}%{(ch == "1" ? " charging" : "")}" : "";
+                    if (cfg.IsBuds)
                     {
-                        string Part(string label, string v, string ch) => int.TryParse(v, out var n) && n >= 0 ? $"{label} {n}%{(ch == "1" ? " charging" : "")}" : "";
-                        var parts = new[] { Part("Left", p[0], p[3]), Part("Right", p[1], p[4]), Part("Case", p[2], p[5]) }.Where(x => x.Length > 0);
-                        if (cfg.IsBuds)
-                            peerBattery = $"{string.Join(", ", parts)} (from {DeviceNames.Pretty(item.Dev)})";
-                        else
+                        long age = 0;
+                        if (p.Length > 7 && (!long.TryParse(p[7], out age) || age is < 0 or >= 600_000)) break;
+                        if (p.Length > 7 && ClockGuard.Shared.Offset(item.Dev) is long offset)
+                            age += Math.Max(0, Proto.NowMs() - (item.Ts - offset));
+                        if (age >= 600_000) break;
+                        if (peerBattery is { } previous)
                         {
-                            var earbuds = new[] { Part("Left", p[0], p[3]), Part("Right", p[1], p[4]) }.Where(x => x.Length > 0);
-                            peerAirPodsBattery = string.Join(", ", earbuds);
-                            if (peerAirPodsBattery.Length == 0) peerAirPodsBattery = null;
+                            if (previous.Sender == item.Dev && previous.Stamp > item.Ts) break;
+                            if (!controller.BudsBatteryOwner(item.Dev) && controller.BudsBatteryOwner(previous.Sender)) break;
                         }
+                        bool caseLive = p.Length > 8 && p[8] == "1";
+                        if (int.TryParse(p[2], out var caseLevel) && caseLevel is >= 0 and <= 100 && (caseLive || p.Length <= 8 || BudsCaseLevel < 0))
+                            BudsCaseLevel = caseLevel;
+                        var parts = new[] { Part("Left", p[0], p[3]), Part("Right", p[1], p[4]), Part("Case", BudsCaseLevel.ToString(), caseLive ? p[5] : "0") };
+                        string levels = string.Join(", ", parts.Where(x => x.Length > 0));
+                        if (levels.Length > 0)
+                            peerBattery = ($"{levels} · Last reported by {DeviceNames.Pretty(item.Dev)}", item.Dev, DateTime.UtcNow.AddMilliseconds(-age), item.Ts);
+                    }
+                    else
+                    {
+                        var earbuds = new[] { Part("Left", p[0], p[3]), Part("Right", p[1], p[4]) }.Where(x => x.Length > 0);
+                        peerAirPodsBattery = string.Join(", ", earbuds);
+                        if (peerAirPodsBattery.Length == 0) peerAirPodsBattery = null;
                     }
                     break;
             }
@@ -255,23 +292,34 @@ sealed class TrayApp : ApplicationContext
         bool attention = Native.IdleSeconds() < 30;
         if (cfg.Secret.Length == 0) return;
         reading = cfg.IsBuds ? buds.Reading : ble.AirPodsReading;
+        if (audio.InCall && buds.FitActive) buds.CancelFit();
         controller.Tick(audio.Playing, reading, owner, audio.InCall, attention);
         if (ticks % 2 == 0) clip.Tick();
 
-        var st = new Status(cfg.DeviceName, Proto.NowMs(), 0, controller.Core.AdvertisedPlaying(audio.Playing), reading.Trusted ? reading.Ear : Ear.Unknown, owner,
-                            audio.InCall, cfg.Earbuds, attention);
-        string key = $"{st.Playing}{st.Owner}{st.Call}{st.Att}{st.Prof}";
-        if (key != lastKey || (now - lastSent).TotalSeconds >= 1)
+        bool playing = controller.Core.AdvertisedPlaying(audio.Playing);
+        var wireEar = reading.Trusted && (owner || !playing || reading.Ear != Ear.None) ? reading.Ear : Ear.Unknown;
+        var st = new Status(cfg.DeviceName, Proto.NowMs(), 0, playing, wireEar, owner, audio.InCall, cfg.Earbuds, attention);
+        string key = $"{st.Playing}{st.Ear}{st.Owner}{st.Call}{st.Att}{st.Prof}";
+        if (controller.BudsRelease is { } oldRelease && (now - oldRelease.At).TotalSeconds >= 5)
+            controller.BudsRelease = null;
+        var release = cfg.IsBuds && !owner ? controller.BudsRelease : null;
+        if (release != null || key != lastKey || (now - lastSent).TotalSeconds >= 1)
         {
             lastKey = key;
             lastSent = now;
             seq++;
             link.Send(st with { Seq = seq });
+            if (release is { } confirmed)
+            {
+                controller.BudsRelease = null;
+                clip.SendControl("buds-release", Proto.Encode(st with { Seq = seq }, cfg.Secret), confirmed.Peer);
+            }
         }
         if (started) bleOut.Update(st with { Seq = seq });
         if (ticks % 4 == 0)
         {
             ShareAirPodsCase(now);
+            ShareBattery(now);
             var phase = controller.Stage ?? PhaseText.Label(controller.Core.Phase);
             icon.Text = Trim($"EarHop: {phase}");
             var reachable = clip.Devices().ToHashSet();
@@ -313,14 +361,20 @@ sealed class TrayApp : ApplicationContext
     }
 
     /// <summary>Sends the Buds' battery to the other devices while this PC holds them, like the Mac ("batt").</summary>
-    private void ShareBattery()
+    private void ShareBattery(DateTime now)
     {
         var s = buds.State;
-        if (!owner || s.BattL < 0 && s.BattR < 0) return;
-        var key = $"{s.BattL},{s.BattR},{s.BattCase},{(s.ChargeL ? 1 : 0)},{(s.ChargeR ? 1 : 0)},{(s.ChargeCase ? 1 : 0)}";
-        if (key == lastBattKey) return;
-        lastBattKey = key;
-        clip.SendControl("batt", Encoding.UTF8.GetBytes(key), null);
+        if (!cfg.IsBuds || !LiveBudsBattery || s.BatteryAge(now) is not long age)
+        {
+            lastBattKey = "";
+            return;
+        }
+        var key = $"{s.BattL},{s.BattR},{BudsCaseLevel},{(s.ChargeL ? 1 : 0)},{(s.ChargeR ? 1 : 0)},{(s.CaseLive && s.ChargeCase ? 1 : 0)},buds";
+        var signature = $"{key},{s.CaseLive}";
+        if (signature == lastBattKey && (now - lastBattAt).TotalSeconds < 60) return;
+        lastBattKey = signature;
+        lastBattAt = now;
+        clip.SendControl("batt", Encoding.UTF8.GetBytes($"{key},{age},{(s.CaseLive ? 1 : 0)}"), null);
     }
 
     private void ShareAirPodsCase(DateTime now)

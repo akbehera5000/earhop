@@ -8,16 +8,13 @@ package com.earhop.logger
 class EarPolicy(
     private val pauseOnOne: () -> Boolean,
     private val resumeWindowMs: Long = 120_000,
-    private val recentPlayMs: Long = 6_000,
 ) {
-    enum class Action { NONE, PAUSE, REMOVED_ALREADY_STOPPED, REMOVED_NOT_PLAYING, RESUME, ALREADY_PLAYING, EXPIRED }
+    enum class Action { NONE, PAUSE, REMOVED_NOT_PLAYING, RESUME, ALREADY_PLAYING, EXPIRED }
 
     private var lastKnownEar = "unknown"
     private var lastKnownAt = 0L
-    private var lastPlayingAt = 0L
     private var pausedAt = 0L
     private var pausedFrom = "none" // worst state seen since the pause: "none" or "one"
-    private var pausedByKey = false
 
     val waitingToResume get() = pausedAt != 0L
 
@@ -29,7 +26,6 @@ class EarPolicy(
     fun newPair() { pausedAt = 0L; lastKnownEar = "unknown"; lastKnownAt = 0L }
 
     fun update(now: Long, ear: String, playing: Boolean, owner: Boolean): Action {
-        if (playing) lastPlayingAt = now
         val wasEar = lastKnownEar
         val wasAt = lastKnownAt
         if (ear != "unknown") { lastKnownEar = ear; lastKnownAt = now }
@@ -39,12 +35,10 @@ class EarPolicy(
         // it reports the second bud late.
         val becameNone = ear == "none" && wasEar != "none" && wasEar != "unknown"
         if (wasEar != "unknown" && now - wasAt < 30_000 && ((!isOut(wasEar) && isOut(ear)) || (becameNone && pausedAt == 0L))) {
-            val playedRecently = playing || (lastPlayingAt != 0L && now - lastPlayingAt < recentPlayMs)
-            if (!playedRecently) return Action.REMOVED_NOT_PLAYING
+            if (!playing) return Action.REMOVED_NOT_PLAYING
             pausedAt = now
             pausedFrom = if (ear == "none") "none" else "one"
-            pausedByKey = playing
-            return if (playing) Action.PAUSE else Action.REMOVED_ALREADY_STOPPED
+            return Action.PAUSE
         }
         if (pausedAt != 0L) {
             if (now - pausedAt > resumeWindowMs) { pausedAt = 0L; return Action.EXPIRED }
@@ -52,11 +46,10 @@ class EarPolicy(
             // Paused with both buds out: resume as soon as a bud is back. Paused with one bud out: wait for both.
             val back = if (pausedFrom == "none") (ear == "one" || ear == "both") else ear == "both"
             if (back) {
-                // Right after our own pause the player can still look active, so trust the pause for 3 seconds.
-                val trustKey = pausedByKey && now - pausedAt < 3000
+                // Android can keep reporting audio active briefly after our Pause.
+                val mayBeStale = now - pausedAt < 3000
                 pausedAt = 0L
-                pausedByKey = false
-                return if (!playing || trustKey) Action.RESUME else Action.ALREADY_PLAYING
+                return if (!playing || mayBeStale) Action.RESUME else Action.ALREADY_PLAYING
             }
         }
         return Action.NONE
@@ -139,32 +132,78 @@ object BeaconPick {
  * again, without stopping playback. Only a start while the buds are out counts: audio that was already playing when
  * they came out is paused by EarPolicy, not moved.
  */
+enum class MediaOutput { SPEAKER, EARBUDS, OTHER, UNKNOWN }
+
 class SpeakerPolicy {
     enum class Action { TO_SPEAKER, TO_EARBUDS }
 
-    /** True while EarHop has sent the sound to the speaker. */
-    var onSpeaker = false; private set
-    private var wasPlaying = false
-    private var outSince = 0L
+    @Volatile var onSpeaker = false; private set
+    private var wear = "unknown"
+    private var lastKnownWear = "unknown"
+    private var wearSince = 0L
+    private var attempted: Action? = null
+    private var attempts = 0
+    private var retryAt = 0L
+    private var pending: Action? = null
 
-    /** Records what the service did: a route that failed leaves the sound where it was. */
-    @Synchronized fun routed(action: Action, ok: Boolean) {
-        onSpeaker = when (action) { Action.TO_SPEAKER -> ok; Action.TO_EARBUDS -> !ok && onSpeaker }
+    /** Returns true when the two verified routing attempts were spent. */
+    @Synchronized fun routed(action: Action, ok: Boolean): Boolean {
+        if (pending != action) return false
+        pending = null
+        if (ok) {
+            onSpeaker = action == Action.TO_SPEAKER
+            attempts = 2
+        }
+        return !ok && attempts == 2
     }
 
-    @Synchronized fun update(now: Long, enabled: Boolean, owner: Boolean, ear: EarReading, playing: Boolean, call: Boolean): Action? {
-        val out = ear.trusted && ear.ear == "none"
-        val inEar = ear.trusted && (ear.ear == "both" || ear.ear == "one")
-        if (out) { if (outSince == 0L) outSince = now } else if (ear.ear != "unknown") outSince = 0L
-        val started = playing && !wasPlaying
-        wasPlaying = playing
-        if (onSpeaker) {
-            // The earbuds left this device: the sound is on the speaker anyway, nothing to undo.
-            if (!owner) { onSpeaker = false; return null }
-            return if (inEar || !enabled) Action.TO_EARBUDS else null
+    @Synchronized fun cancelled(action: Action) {
+        if (pending != action) return
+        pending = null
+        attempts--
+    }
+
+    @Synchronized fun update(now: Long, enabled: Boolean, owner: Boolean, ear: EarReading, output: MediaOutput, call: Boolean): Action? {
+        if (!owner) {
+            onSpeaker = false
+            wear = "unknown"
+            lastKnownWear = "unknown"
+            attempted = null
+            attempts = 0
+            pending = null
+            return null
         }
-        // Out for at least 1.5 s, so the pause after taking them out is never mistaken for a new start.
-        return if (enabled && owner && !call && out && started && now - outSince >= 1500) Action.TO_SPEAKER else null
+        val verifiedWear = if (!ear.trusted) "unknown" else if (ear.ear == "none") "none" else "both"
+        if (verifiedWear != wear) {
+            if (verifiedWear != "unknown" && verifiedWear != lastKnownWear) {
+                lastKnownWear = verifiedWear
+                attempted = null
+                attempts = 0
+                pending = null
+            }
+            wear = verifiedWear
+            wearSince = now
+        }
+        if (output == MediaOutput.OTHER || output == MediaOutput.EARBUDS && onSpeaker) {
+            onSpeaker = false
+            if (wear == "none") {
+                attempted = Action.TO_SPEAKER
+                attempts = 2
+            }
+        }
+        if (call || output == MediaOutput.UNKNOWN || now - wearSince < 1000) return null
+        val action = when {
+            enabled && wear == "none" && output == MediaOutput.EARBUDS -> Action.TO_SPEAKER
+            onSpeaker && output == MediaOutput.SPEAKER && (!enabled || wear == "both") -> Action.TO_EARBUDS
+            else -> return null
+        }
+        if (pending != null || action == attempted && (attempts >= 2 || now < retryAt)) return null
+        if (action != attempted) attempts = 0
+        attempted = action
+        attempts++
+        retryAt = now + 2000
+        pending = action
+        return action
     }
 }
 

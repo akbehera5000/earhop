@@ -126,7 +126,7 @@ class MainActivity : Activity() {
     private lateinit var transferHistory: LinearLayout
     private lateinit var transferEmpty: LinearLayout
     private val transferViews = HashMap<String, TransferRow>()
-    private data class TransferRow(val body: LinearLayout, val details: TextView, val action: Button, val meter: LinearLayout,
+    private data class TransferRow(val body: LinearLayout, val title: TextView, val details: TextView, val action: Button, val discard: Button, val meter: LinearLayout,
                                    val bar: android.widget.ProgressBar, val percent: TextView)
     private var shownTransfers: List<FileDelivery>? = null
     private lateinit var recentBox: LinearLayout
@@ -155,7 +155,6 @@ class MainActivity : Activity() {
             screen.smallestScreenWidthDp >= 600 && screen.screenWidthDp >= 840
         }
     private var sidePanel: SoundPanel? = null
-    private var budsSoundOptions: LinearLayout? = null
     private var budsExtras: LinearLayout? = null
     // AirPods controls (direct channel): the live noise selector and the settings below it, rebuilt on change.
     private var podsSoundOptions: LinearLayout? = null
@@ -163,14 +162,14 @@ class MainActivity : Activity() {
     private var podsStatus: TextView? = null
     private var podsSettingsNote: TextView? = null
     private var podsNoise: NoiseSelector? = null
+    private var localPodsLocatorButton: View? = null
     private var podsLocator: AirPodsLocator? = null
     private var podsExtras: LinearLayout? = null
-    private var podsBatteryText: TextView? = null
+    private var budsAdvanced: LinearLayout? = null
     private var podsSig = ""
     private var adaptiveSliderActive = false
     private var adaptiveSlider: android.widget.SeekBar? = null
     private var adaptiveLevelText: TextView? = null
-    private var adaptivePending: Pair<Int, Long>? = null
     private lateinit var batteryBox: LinearLayout
     private var batterySig = "init"
     private lateinit var rulesBox: LinearLayout
@@ -914,8 +913,11 @@ class MainActivity : Activity() {
         compatibilityStatus.text = message ?: when (state) {
             null -> "Check whether Vector is ready."
             AirPodsCompatibility.Status.VECTOR_MISSING -> "Vector is unavailable. Install or enable the Vector root module, then check again."
-            AirPodsCompatibility.Status.OTHER_SCOPE -> "LibrePods already uses a different scope. Review it in Vector."
-            AirPodsCompatibility.Status.NOT_INSTALLED -> "Vector is ready. LibrePods needs to be installed."
+            AirPodsCompatibility.Status.OTHER_SCOPE -> "Compatibility has a different scope. In Vector, select Bluetooth in the owner profile only."
+            AirPodsCompatibility.Status.UNSUPPORTED -> "This compatibility module is for the Galaxy Tab S7+ SM-T970 on Android 13."
+            AirPodsCompatibility.Status.MODULE_CONFLICT -> "Another AirPods module is enabled for Bluetooth. Disable it in Vector before enabling EarHop Tablet."
+            AirPodsCompatibility.Status.NOT_INSTALLED -> if (BuildConfig.TABLET_BUILD) "Vector cannot see the EarHop Tablet module yet. Reopen Vector and check again."
+                else "Vector is ready. LibrePods needs to be installed."
             AirPodsCompatibility.Status.OFF -> "Compatibility is off."
             AirPodsCompatibility.Status.ON -> "Compatibility is enabled for Bluetooth in Vector. If you just enabled it, restart Bluetooth."
         }
@@ -1133,8 +1135,8 @@ class MainActivity : Activity() {
             homeNoiseNote = text("", 12.5f, subC).apply { visibility = View.GONE; setPadding(0, 0, 0, dp(6)) }
             nc.addView(homeNoiseNote)
             homeNoise = if (Earbuds.isBuds(this))
-                NoiseSelector(this, resources.displayMetrics.density, g.controls(accent)) { m -> EhState.budsClient?.setNoise(m); budsSig = "" }
-            else NoiseSelector(this, resources.displayMetrics.density, g.controls(accent), AacpProtocol.modes) { m -> EhState.aacpClient?.setNoise(m); podsSig = "" }
+                NoiseSelector(this, resources.displayMetrics.density, g.controls(accent), confirmedOnly = true) { m -> EhState.budsClient?.setNoise(m); budsSig = "" }
+            else NoiseSelector(this, resources.displayMetrics.density, g.controls(accent), AacpProtocol.modes, confirmedOnly = true) { m -> EhState.aacpClient?.setNoise(m); podsSig = "" }
             nc.addView(homeNoise)
         }
 
@@ -1214,6 +1216,14 @@ class MainActivity : Activity() {
         }
         earbudsText = text("", 14f, textC).apply { setPadding(dp(2), dp(10), 0, 0) }
         eb.addView(earbudsText)
+        val pin = switchRow(eb, "Pin earbuds here", "Keeps earbuds here during calls and playback switches. Use Release to let them go.",
+            { EhState.controller?.pinned == true }) { EhState.controller?.setPinned(it) }
+        syncs += {
+            pin.visibility = if (EhState.owner) View.VISIBLE else View.GONE
+            val available = EhState.controller?.canPin == true
+            pin.isEnabled = available
+            pin.getChildAt(pin.childCount - 1).isEnabled = available
+        }
 
         val soundColumn = tabletSoundColumn
         budsCard = card(if (soundColumn == null) "Galaxy Buds" else "Galaxy Buds settings")
@@ -1225,15 +1235,14 @@ class MainActivity : Activity() {
                 divider(sound)
                 switchRow(sound, "Use this tablet’s equalizer", null,
                     { prefs.getBoolean("ownBudsSettings", true) }) { prefs.edit().putBoolean("ownBudsSettings", it).apply() }
-                budsSoundOptions = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }.also { sound.addView(it) }
             }
             budsExtras = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
             budsCard.addView(budsExtras)
+            budsAdvanced = card("Galaxy Buds controls").also { (it.parent as View).visibility = View.GONE }
         }
 
         if (!shownBuds) {
-            val pc = card(if (soundColumn == null) "AirPods Pro" else "AirPods Pro settings",
-                "Read and changed through the AirPods' own channel while they are connected to this device.")
+            val pc = card("AirPods Pro")
             val sound = soundColumn?.let { card("AirPods sound", parent = it, compact = true) } ?: pc
             podsStatus = text("", 13f, subC).apply {
                 visibility = View.GONE
@@ -1243,23 +1252,17 @@ class MainActivity : Activity() {
             if (soundColumn != null) {
                 podsSettingsNote = text("", 13f, subC).also { pc.addView(it) }
             }
-            sound.addView(text("Noise control", 13f, subC).apply { setPadding(0, dp(2), 0, dp(6)) })
-            podsNoise = NoiseSelector(this, resources.displayMetrics.density, g.controls(accent), AacpProtocol.modes) { m -> EhState.aacpClient?.setNoise(m); podsSig = "" }
+            podsNoise = NoiseSelector(this, resources.displayMetrics.density, g.controls(accent), AacpProtocol.modes, confirmedOnly = true) { m -> EhState.aacpClient?.setNoise(m); podsSig = "" }
             sound.addView(podsNoise)
             if (soundColumn != null) {
                 podsAdaptive = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }.also { sound.addView(it) }
                 podsSoundOptions = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }.also { sound.addView(it) }
-                sound.addView(button("Find AirPods", false) { showAirPodsLocator() }, lp(6))
+                localPodsLocatorButton = button("Play locator sound", false) { showAirPodsLocator() }.also { sound.addView(it, lp(6)) }
             }
-            podsExtras = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-            pc.addView(podsExtras)
-            podsBatteryText = text("", 13f, subC).apply {
-                visibility = View.GONE
-                setPadding(0, dp(10), 0, 0)
-            }.also { pc.addView(it) }
+            podsExtras = card("AirPods settings").also { (it.parent as View).visibility = View.GONE }
             val find = if (soundColumn == null) {
                 card("Find AirPods", "Take both AirPods out before playing a sound here or in Apple Find My.").also {
-                    it.addView(button("Play locator sound", false) { showAirPodsLocator() })
+                    localPodsLocatorButton = button("Play locator sound", false) { showAirPodsLocator() }.also(it::addView)
                 }
             } else card("Apple Find My", "Take both AirPods out before playing a sound.")
             find.addView(button("Open Apple Find My", false) {
@@ -1271,12 +1274,56 @@ class MainActivity : Activity() {
             }, lp())
         }
 
-        val bat = card("Battery")
+        val bat = card(if (shownBuds) "Battery" else "AirPods status")
         switchRow(bat, "Low battery alerts", "Alerts at 20% and 10% for each earbud and case",
             { prefs.getBoolean("lowBatteryAlerts", true) }) { prefs.edit().putBoolean("lowBatteryAlerts", it).apply() }
         divider(bat)
         batteryBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         bat.addView(batteryBox)
+        if (!shownBuds) {
+            val care = card("Battery care")
+            switchRow(care, "Battery estimates", "Learn listening and charging times on this device.",
+                { prefs.getBoolean("airPodsBatteryEstimates", false) }) {
+                prefs.edit().putBoolean("airPodsBatteryEstimates", it).apply()
+            }
+            val resetRates = button("Reset learned data", false) {
+                showAlert("Reset learned battery data?") {
+                    setMessage("EarHop will start learning battery estimates again on this device.")
+                    setNegativeButton("Cancel", null)
+                    setPositiveButton("Reset") { _, _ ->
+                        prefs.edit().putLong("airPodsBatteryReset", System.currentTimeMillis()).apply()
+                        getSharedPreferences("airpods-battery-estimates", MODE_PRIVATE).edit().clear().apply()
+                        EhState.airPodsBatteryEstimates = List(3) { null }
+                        refreshBattery()
+                    }
+                }
+            }
+            care.addView(resetRates, lp(6))
+            divider(care)
+            switchRow(care, "Charged notification", "Notify when the parts that were charging reach the target.",
+                { prefs.getBoolean("airPodsChargedAlert", false) }) {
+                prefs.edit().putBoolean("airPodsChargedAlert", it).apply()
+            }
+            val target = button("", false) {
+                sheet("Charge target") { body, close ->
+                    for (level in listOf(80, 90, 100)) {
+                        sheetRow(body, null, "$level%", null, null, prefs.getInt("airPodsChargeTarget", 100) == level) {
+                            prefs.edit().putInt("airPodsChargeTarget", level).apply()
+                            close()
+                        }
+                    }
+                }
+            }
+            care.addView(target, lp(6))
+            syncs += {
+                target.text = "Charge target · ${prefs.getInt("airPodsChargeTarget", 100)}%"
+                resetRates.visibility = if (prefs.getBoolean("airPodsBatteryEstimates", false)) View.VISIBLE else View.GONE
+            }
+            switchRow(care, "Case battery reminder", "Notify when you put an AirPod away and the case recently reported 20% or less.",
+                { prefs.getBoolean("airPodsCaseReminder", false) }) {
+                prefs.edit().putBoolean("airPodsCaseReminder", it).apply()
+            }
+        }
 
         val prefsLinks = card("Earbud behavior")
         settingsLink(prefsLinks, "Wear & playback", "Pause on removal, speaker fallback and detection", R.drawable.ic_earbuds) {
@@ -1287,6 +1334,17 @@ class MainActivity : Activity() {
         }
 
         root = pages.getValue("Wear & playback")
+        if (android.os.Build.VERSION.SDK_INT >= 24 && runCatching {
+                @Suppress("DEPRECATION")
+                packageManager.getPackageInfo("com.earhop.keyboard", 0).versionCode >= 4202
+            }.getOrDefault(false)) {
+            val voice = card("Voice typing")
+            switchRow(voice, "Keep stereo during voice typing",
+                "EarHop Keyboard’s on-device voice typing uses this device’s microphone and leaves Bluetooth media playing.",
+                { prefs.getBoolean("keepStereoDuringVoiceTyping", false) }) {
+                prefs.edit().putBoolean("keepStereoDuringVoiceTyping", it).apply()
+            }
+        }
         val earCard = card("In-ear detection")
         earInfo = text("", 13f, subC)
         earCard.addView(earInfo)
@@ -1329,7 +1387,7 @@ class MainActivity : Activity() {
         settingsLink(clipboardLinks, "Clipboard settings", "Automatic copies, privacy and connection", R.drawable.ic_nav_settings) {
             showPage("Clipboard settings")
         }
-        val recent = card("Recent clips", "Kept only in memory on this device and cleared when EarHop stops; pinned clips are kept, encrypted with your shared secret. Never logged. Tap one to copy it again.")
+        val recent = card("Recent clips", "Kept only in memory on this device and cleared when EarHop stops; pinned clips are kept, encrypted with your shared secret. Never logged. Tap a text or available file to copy it again.")
         switchRow(recent, "Keep recent clips", null, { ClipSync.keepRecent(this) }) { on ->
             prefs.edit().putBoolean("clipHistory", on).apply(); if (!on) ClipSync.recent.clear(); recentSig = ""; refresh()
         }
@@ -1630,13 +1688,13 @@ class MainActivity : Activity() {
 
     private fun buildSwitchingSettings() {
         val ho = card("Automatic switching", "After 3 failed switches in a row (for example the earbuds were in their case), switching " +
-            "pauses for 2 minutes or until a device has the earbuds again. Take and Release always work.")
+            "pauses for 2 minutes or until a device has the earbuds again. Release and Take are still available. A pinned pair must be released from its current device.")
         switchRow(ho, "Switch automatically", "Take the earbuds when this device starts playing",
             { prefs.getBoolean("auto", true) }) { prefs.edit().putBoolean("auto", it).apply(); try { Tiles.refreshAll(applicationContext) } catch (e: Exception) { } }
         divider(ho)
         pauseRow(ho, "autoPausedUntil")
 
-        val smart = card("Attention & volume", "Calls and meetings always come first: a call, or an app in call mode (Zoom, Meet, WhatsApp) for 2 s, takes the earbuds before music. Shared: change these on one device and they change on all.")
+        val smart = card("Attention & volume", "Calls and meetings take priority over music when the earbuds are unpinned. Shared: change these on one device and they change on all.")
         switchRow(smart, "Follow my attention", "Audio on the device you just unlocked wins, even if another is still playing", { prefs.getBoolean("followAttention", false) }) { prefs.edit().putBoolean("followAttention", it).apply() }
         divider(smart)
         switchRow(smart, "Keep the same volume", "When the earbuds move here, use the volume the other device had", { prefs.getBoolean("volumeHandover", true) }) { prefs.edit().putBoolean("volumeHandover", it).apply() }
@@ -1741,7 +1799,7 @@ class MainActivity : Activity() {
             if (currentPage == "Compatibility") {
                 val live = when {
                     Earbuds.isBuds(this) || !EhState.owner -> "AirPods aren’t connected to this device."
-                    EhState.aacp == "connected" -> "Direct channel connected."
+                    EhState.aacpClient?.connected == true -> "Receiving direct AirPods reports."
                     EhState.aacp == "unavailable" -> "Direct channel unavailable. Restart Bluetooth and reconnect the AirPods."
                     else -> "Waiting for a direct channel report."
                 }
@@ -1756,7 +1814,8 @@ class MainActivity : Activity() {
             } else {
                 val title = if (enable) "Enable AirPods compatibility?" else "Disable AirPods compatibility?"
                 showAlert(title) {
-                    setMessage(if (enable) "EarHop will install the verified LibrePods module if needed and enable it for Bluetooth on this device."
+                    setMessage(if (enable && BuildConfig.TABLET_BUILD) "Vector will enable EarHop Tablet for the Bluetooth service in your owner profile. Restart Bluetooth to apply it."
+                        else if (enable) "EarHop will install the verified LibrePods module if needed and enable it for Bluetooth on this device."
                         else "Vector will stop loading the AirPods compatibility module on this device.")
                     setNegativeButton("Cancel", null)
                     setPositiveButton(if (enable) "Enable" else "Disable") { _, _ ->
@@ -1783,13 +1842,19 @@ class MainActivity : Activity() {
         paintCompatibility()
 
         val manual = card("Manual setup")
-        listOf(
+        val compatibilitySteps = if (BuildConfig.TABLET_BUILD) listOf(
+            "1. Open Vector on your tablet and turn on EarHop Tablet.",
+            "2. Under Scope, select only Bluetooth (com.android.bluetooth) in the owner profile.",
+            "3. Restart Bluetooth here, or reboot if Vector asks you to.",
+            "4. Connect the AirPods and check for a direct report. Galaxy Buds2 Pro use their existing connection."
+        ) else listOf(
             "1. Enable the Vector module in your root manager. Reboot after installing Vector or changing its enabled state.",
             "2. Open the LibrePods release below and install the LibrePods 1.0.4 FOSS APK on the tablet.",
             "3. In Vector → Modules → LibrePods, enable LibrePods. Under Scope, select only Bluetooth (com.android.bluetooth) in the owner profile.",
             "4. Reboot the tablet and reconnect the AirPods. Return here to check that compatibility is enabled and the direct channel connects."
-        ).forEach { step -> manual.addView(text(step, 14f, subC).apply { setPadding(0, 0, 0, dp(10)) }) }
-        manual.addView(button("Open LibrePods release", false) {
+        )
+        compatibilitySteps.forEach { step -> manual.addView(text(step, 14f, subC).apply { setPadding(0, 0, 0, dp(10)) }) }
+        if (!BuildConfig.TABLET_BUILD) manual.addView(button("Open LibrePods release", false) {
             if (!tryOpen(Intent(Intent.ACTION_VIEW, Uri.parse(AirPodsCompatibility.RELEASE_URL)))) {
                 Toast.makeText(this, "Open the LibrePods release on GitHub in a browser.", Toast.LENGTH_LONG).show()
             }
@@ -1925,7 +1990,12 @@ class MainActivity : Activity() {
 
     private fun refreshDashboard(run: Boolean) {
         val now = System.currentTimeMillis()
-        val holder = EhState.peers.values.firstOrNull { it.owner && now - it.seenAt < 5000 }?.name
+        val isBuds = Earbuds.isBuds(this)
+        val profile = if (isBuds) "buds" else "airpods"
+        val remote = EhState.peers.values.firstOrNull {
+            it.owner && now - it.seenAt in 0L until 5000L && (it.prof.isEmpty() || it.prof == profile)
+        }
+        val holder = remote?.name
         val stage = EhState.stage
         val phase = EhState.phase
         val switching = run && (stage != null || phase == HandoffPhase.CLAIM_PENDING || phase == HandoffPhase.RELEASE_PENDING)
@@ -1956,42 +2026,55 @@ class MainActivity : Activity() {
 
         // The picture: both earbuds and the case with their batteries, and where each bud is. Galaxy Buds report every
         // bud and the case over their channel; AirPods give the wear state and the two buds' levels.
-        val live = EhState.budsClient?.takeIf { it.connected }?.snapshot()
+        val live = EhState.budsClient?.takeIf { it.connected && EhState.owner }?.snapshot()
         // Battery reports arrive only when a level changes, so a level stays good while the channel is open and for
         // 10 minutes after (it used to vanish after a minute of no change).
-        val isBuds = Earbuds.isBuds(this)
-        val fresh = EhState.showEarbudBattery(isBuds, now) &&
-            (live != null || (EhState.batAt != 0L && now - EhState.batAt < 600_000))
+        val fresh = isBuds && EhState.showEarbudBattery(true, now)
+        val (airPodsLeft, airPodsRight) = if (isBuds) null to null else EhState.airPodsBattery(now)
         val ear = EhState.ear
-        val wornAirPod = EhState.wornAirPod
-        val inCase = EhState.airPodsInCase
-        fun place(p: String?, side: Int): String = when {
-            !run -> "unknown"
-            p != null && p != "unknown" -> if (p == "disconnected") "unknown" else p
-            !EhState.owner -> "unknown"
-            !isBuds && (if (side == 0) BeaconPick.Side.LEFT else BeaconPick.Side.RIGHT) in inCase -> "case"
-            ear == "both" -> "wearing"
-            ear == "one" -> when {
-                isBuds -> "unknown"
-                wornAirPod == null -> "unknown"
-                wornAirPod == (if (side == 0) BeaconPick.Side.LEFT else BeaconPick.Side.RIGHT) -> "wearing"
-                else -> "idle"
+        val picture = when {
+            !run -> BudsPresentation.fallback("unknown", false)
+            EhState.owner -> EhState.budsPresentation
+            remote == null -> BudsPresentation.fallback("unknown", false)
+            else -> {
+                val playing = remote.playing && !remote.call
+                val detail = EhState.peerBudsPresentation?.takeIf {
+                    it.device == remote.name && it.profile == profile &&
+                        ClockGuard.shared.fresh(it.device, it.stamp, now, BudsPresentation.MAX_AGE_MS)
+                }
+                detail?.picture?.forPeer(remote.ear, playing) ?: BudsPresentation.fallback(remote.ear, playing)
             }
-            ear == "none" -> "idle"
-            else -> "unknown"
         }
         val podsPower = EhState.aacpClient?.takeIf { !isBuds && EhState.owner && it.connected }?.battery
+        val lastReportedBuds = isBuds && fresh && EhState.lastReportedBudsBattery(now)
+        val sharedPower = EhState.remoteBatteryCharging.takeIf { fresh && !lastReportedBuds && EhState.batDev != null }
+        val peerCaseCharging = !isBuds && !EhState.airPodsOwner &&
+            EhState.batDev != null && EhState.showEarbudBattery(false, now) && EhState.remoteBatteryCharging.third &&
+            EhState.airPodsCase?.let { it.exact && now - it.measuredAt in 0L until 120_000L } == true
+        val case = EhState.caseLevel(isBuds).takeIf { fresh || !isBuds } ?: -1
         heroBuds.model = BudsView.Model(
-            left = BudsView.Bud(if (fresh) EhState.batA else -1, place(live?.placeL?.takeIf { run && EhState.owner }, 0), live?.chargeL == true || podsPower?.chargingLeft == true),
-            right = BudsView.Bud(if (fresh) EhState.batB else -1, place(live?.placeR?.takeIf { run && EhState.owner }, 1), live?.chargeR == true || podsPower?.chargingRight == true),
-            case = EhState.caseLevel(isBuds).takeIf { fresh || !isBuds } ?: -1,
-            caseCharging = live?.chargeCase == true || podsPower?.chargingCase == true,
-            playing = EhState.playing, here = run && EhState.owner, stem = !Earbuds.isBuds(this),
+            left = BudsView.Bud(
+                if (fresh) EhState.batA else airPodsLeft?.level ?: -1,
+                picture.left,
+                live?.chargeL == true || sharedPower?.first == true || airPodsLeft?.charging == true),
+            right = BudsView.Bud(
+                if (fresh) EhState.batB else airPodsRight?.level ?: -1,
+                picture.right,
+                live?.chargeR == true || sharedPower?.second == true || airPodsRight?.charging == true),
+            case = case,
+            caseCharging = case >= 0 && if (isBuds) {
+                EhState.budsCaseLive && (live?.chargeCase == true || sharedPower?.third == true)
+            } else {
+                podsPower?.takeIf { it.case == case }?.chargingCase == true || peerCaseCharging
+            },
+            playing = picture.playing, here = run && EhState.owner, stem = !isBuds,
+            stowed = !run || (!EhState.owner && holder == null && !switching),
         )
         heroUnit.text = when {
             !run -> "Start EarHop to follow your earbuds"
             EhState.owner && !fresh && Earbuds.isBuds(this) -> "Reading the Buds\u2026 (${EhState.buds})"
             EhState.owner && EhState.onSpeaker -> "Out of your ears \u00B7 playing on the speaker"
+            lastReportedBuds -> "Battery last reported by ${pretty(EhState.batDev.orEmpty())}"
             EhState.owner -> when (ear) { "both" -> "Both in your ears"; "one" -> "One in your ear"; "none" -> "Out of your ears"; else -> "" }
             else -> ""
         }
@@ -2005,7 +2088,7 @@ class MainActivity : Activity() {
         }
 
         // Wrong secret, clock and duplicate names are on the Needs attention card; here only the switching state.
-        val failure = EhState.lastFailure
+        val failure = EhState.lastFailure?.forProfile(isBuds)
         val hold = EhState.holdReason
         // Decided once: setting a view visible and then hidden again in one refresh counts as a change every second.
         val note = when {
@@ -2328,26 +2411,73 @@ class MainActivity : Activity() {
 
     // ---------- Buds: battery ----------
 
-    private fun placeWord(p: String, charging: Boolean) = when (p) {
-        "wearing" -> "in ear"; "idle" -> "out"; "case" -> if (charging) "charging" else "in case"; "disconnected" -> "off"; else -> ""
-    }
-
     private fun refreshBattery() {
-        val c = EhState.budsClient?.takeIf { it.connected }
         val isBuds = Earbuds.isBuds(this)
-        val sn = if (isBuds && EhState.owner) c?.snapshot() else null
-        val show = EhState.showEarbudBattery(isBuds)
-        val l = sn?.battL ?: EhState.batA.takeIf { show } ?: -1
-        val r = sn?.battR ?: EhState.batB.takeIf { show } ?: -1
-        val cs = sn?.battCase ?: EhState.caseLevel(isBuds)
-        val ago = if (EhState.batAt == 0L) -1L else (System.currentTimeMillis() - EhState.batAt) / 60000
-        val wl = if (sn != null) placeWord(sn.placeL, sn.chargeL) else ""
-        val wr = if (sn != null) placeWord(sn.placeR, sn.chargeR) else ""
-        val wc = if (sn?.chargeCase == true) "charging" else ""
-        val sig = "$l$r$cs$ago$wl$wr$wc"
+        val model = heroBuds.model
+        val l = model.left.battery
+        val r = model.right.battery
+        val cs = model.case
+        val wl = if (model.left.charging) "Charging" else ""
+        val wr = if (model.right.charging) "Charging" else ""
+        val wc = when {
+            model.caseCharging -> "Charging"
+            !isBuds && cs >= 0 -> if (EhState.airPodsCase?.exact == false) "Bluetooth estimate" else "Last reported"
+            else -> ""
+        }
+        val source = EhState.batDev?.takeIf { isBuds && (l >= 0 || r >= 0 || cs >= 0) }
+            ?.let { "Last reported by ${pretty(it)}" }
+        val provenance = when {
+            isBuds && cs >= 0 && !EhState.budsCaseLive && source != null -> "$source. Case uses its last known level."
+            isBuds && cs >= 0 && !EhState.budsCaseLive -> "Case last reported"
+            else -> source
+        }
+        val now = System.currentTimeMillis()
+        val holder = EhState.peers.values.filter { it.owner && it.prof == "airpods" && now - it.seenAt < 10_000 }
+            .maxByOrNull { it.seenAt }
+        val route = if (EhState.airPodsOwner) EhState.localAirPodsRoute
+            else EhState.peerAirPodsRoute?.takeIf { it.first == holder?.name && now - it.third in 0L until 20_000L }?.second
+        val routeOwner = if (EhState.airPodsOwner) "This device" else holder?.name?.let(::pretty)
+        val routeLine = when (route) {
+            "stereo" -> "$routeOwner · Stereo verified"
+            "media" -> "$routeOwner · Media route selected"
+            "call" -> "$routeOwner · Call audio verified"
+            else -> routeOwner?.let { "$it · Audio route unverified" } ?: "No AirPods audio route"
+        }
+        val modeLine = if (!EhState.airPodsOwner) EhState.remoteAirPodsMode(now)?.let { "${it.second} · Last reported by ${pretty(it.first)}" }
+            else EhState.aacpClient?.noise()?.let(AacpProtocol::modeLabel)
+        val reportLines = if (isBuds) emptyList() else buildList {
+            val (left, right) = EhState.airPodsBattery(now)
+            val format = java.text.DateFormat.getDateTimeInstance(java.text.DateFormat.SHORT, java.text.DateFormat.SHORT)
+            for ((part, reading) in listOf("Left" to left, "Right" to right)) {
+                if (reading == null || reading.level < 0) continue
+                val detail = when {
+                    reading.estimated -> "Bluetooth estimate"
+                    reading.peer != null -> "Last reported by ${pretty(reading.peer)}"
+                    else -> "Reported by AirPods"
+                }
+                val time = reading.at?.let { format.format(java.util.Date(it)) } ?: "Report time unavailable"
+                add("$part battery · $detail · $time")
+            }
+            EhState.airPodsCase?.takeIf { cs >= 0 && it.level == cs }?.let {
+                add("Case battery · Last seen ${format.format(java.util.Date(it.measuredAt))}")
+            }
+        }
+        val airPodsStatus = if (isBuds) emptyList() else listOfNotNull(routeLine, modeLine)
+        val estimateLines = if (isBuds || !prefs.getBoolean("airPodsBatteryEstimates", false)) emptyList()
+            else EhState.airPodsBatteryEstimates.mapIndexedNotNull { index, estimate ->
+                val result = estimate ?: return@mapIndexedNotNull null
+                val part = listOf("Left", "Right", "Case")[index]
+                val hours = result.minutes / 60
+                val minutes = result.minutes % 60
+                val duration = if (hours == 0) "${minutes}m" else if (minutes == 0) "${hours}h" else "${hours}h ${minutes}m"
+                val detail = if (result.charging) "to charge target" else "of listening left"
+                "$part · About $duration $detail"
+            }.ifEmpty { listOf("Battery estimates need more listening or charging data.") }
+        val sig = listOf(l, r, cs, wl, wr, wc, provenance, airPodsStatus, reportLines, estimateLines).joinToString("/")
         if (sig == batterySig) return
         batterySig = sig
         batteryBox.removeAllViews()
+        airPodsStatus.forEach { batteryBox.addView(text(it, 13f, subC).apply { setPadding(0, 0, 0, dp(8)) }) }
         if (l < 0 && r < 0 && cs < 0) {
             batteryBox.addView(status(if (Earbuds.isBuds(this)) "Shown while the Galaxy Buds are connected to this device." else "Shown while the AirPods are connected to an EarHop device.", subC, 13f))
             return
@@ -2368,12 +2498,15 @@ class MainActivity : Activity() {
             row.addView(t, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { if (name != "Left") leftMargin = dp(10) })
         }
         batteryBox.addView(row)
-        if (sn == null && ago >= 1) batteryBox.addView(text("Updated $ago min ago", 12f, subC).apply { setPadding(dp(2), dp(8), 0, 0) })
+        reportLines.forEach { batteryBox.addView(text(it, 12f, subC).apply { setPadding(dp(2), dp(6), 0, 0) }) }
+        estimateLines.forEach { batteryBox.addView(text(it, 12f, subC).apply { setPadding(dp(2), dp(6), 0, 0) }) }
+        if (provenance != null) batteryBox.addView(text(provenance, 12f, subC).apply { setPadding(dp(2), dp(8), 0, 0) })
     }
 
     // ---------- clipboard ----------
 
     private fun refreshTransfers() {
+        FileShare.initialize(this)
         val rows = FileShare.deliveries()
         if (rows == shownTransfers) return
         val (history, active) = rows.partition { it.state.inHistory }
@@ -2416,14 +2549,22 @@ class MainActivity : Activity() {
                     }
                 }
 
+                row.title.text = file.name
+                row.title.contentDescription = file.name
                 val size = if (file.size < 0) "Unknown size" else android.text.format.Formatter.formatShortFileSize(this, file.size)
                 val status = if (file.state == FileState.FAILED && !file.incoming && !file.canRetry)
                     "Failed · share again to retry" else file.state.label
                 val peer = "${if (file.incoming) "From" else "To"} ${pretty(file.peer)}"
                 row.details.text = "$status · $peer · $size"
                 val resend = file.state == FileState.FAILED && file.canRetry
-                row.action.visibility = if (!file.incoming && (file.state.canCancel || resend)) View.VISIBLE else View.GONE
-                row.action.text = if (resend) "Resend" else "Cancel"
+                val open = file.state == FileState.RECEIVED && file.location != null
+                row.action.visibility = if (open || !file.incoming && (file.state.canCancel || resend)) View.VISIBLE else View.GONE
+                row.action.text = when {
+                    open -> "Open"
+                    resend -> "Retry"
+                    else -> "Cancel"
+                }
+                row.discard.visibility = if (!file.incoming && file.state == FileState.FAILED) View.VISIBLE else View.GONE
                 row.action.contentDescription = "${row.action.text} ${file.name} $peer"
                 val percent = file.percent
                 row.meter.visibility = if (file.state.showsProgress && percent != null) View.VISIBLE else View.GONE
@@ -2446,22 +2587,34 @@ class MainActivity : Activity() {
         }
         val header = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
         val labels = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        labels.addView(text(file.name, 14.5f, textC, true).apply {
+        val title = text(file.name, 14.5f, textC, true).apply {
             setSingleLine()
             ellipsize = android.text.TextUtils.TruncateAt.MIDDLE
             contentDescription = file.name
-        })
+        }
+        labels.addView(title)
         val details = text("", 12.5f, subC)
         labels.addView(details, lp(3))
         header.addView(labels, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         val action = button("", false) {
             val current = FileShare.deliveries().firstOrNull { it.id == file.id }
-            if (current?.state == FileState.FAILED) FileShare.retry(this, file.id)
-            else FileShare.cancel(file.id)
+            when (current?.state) {
+                FileState.RECEIVED -> FileShare.openReceived(this, file.id)
+                FileState.FAILED -> FileShare.retry(this, file.id)
+                else -> FileShare.cancel(file.id)
+            }
             refreshTransfers()
         }.apply { textSize = 13f }
         header.addView(action, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(48)).apply { marginStart = dp(8) })
         body.addView(header)
+        val discard = button("Discard", false) {
+            FileShare.discard(file.id)
+            refreshTransfers()
+        }.apply {
+            textSize = 13f
+            contentDescription = "Discard failed transfer of ${file.name}"
+        }
+        body.addView(discard, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(48)).apply { gravity = Gravity.END })
 
         val meter = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
         val bar = android.widget.ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
@@ -2479,7 +2632,7 @@ class MainActivity : Activity() {
         meter.addView(percent, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
             .apply { marginStart = dp(9) })
         body.addView(meter, lp(6))
-        return TransferRow(body, details, action, meter, bar, percent)
+        return TransferRow(body, title, details, action, discard, meter, bar, percent)
     }
 
     private val clipMethods = listOf("ble" to "Bluetooth", "both" to "Both", "wifi" to "Wi-Fi")
@@ -2487,7 +2640,7 @@ class MainActivity : Activity() {
     private fun clipMethodWords(m: String) = when (m) {
         "ble" -> "Text over Bluetooth LE only, works without Wi-Fi within about a room. Large images require Wi-Fi."
         "wifi" -> "Everything over Wi-Fi. The devices must be on the same network."
-        else -> "Text over Bluetooth LE and Wi-Fi at once, the first copy to arrive wins. Images over Wi-Fi. Recommended."
+        else -> "Text prefers Bluetooth LE and falls back to Wi-Fi. Images prefer Wi-Fi."
     }
 
     private fun setClipSync(on: Boolean) {
@@ -2558,7 +2711,7 @@ class MainActivity : Activity() {
     }
 
     /** Copy to run on the Mac with the phone connected: starts the clipboard helper as the shell user. */
-    private fun helperCommand() = "adb shell 'kill \$(pidof earhop-clip) 2>/dev/null; CLASSPATH=\$(pm path $packageName | cut -d: -f2) " +
+    private fun helperCommand() = "adb shell 'kill $(pidof earhop-clip) 2>/dev/null; CLASSPATH=$(pm path $packageName | cut -d: -f2) " +
         "setsid nohup app_process /system/bin --nice-name=earhop-clip com.earhop.logger.ClipHelper >/dev/null 2>&1 </dev/null &'"
 
     /**
@@ -2788,19 +2941,19 @@ class MainActivity : Activity() {
             row.addView(badge, LinearLayout.LayoutParams(dp(28), dp(28)).apply { rightMargin = dp(12) })
             val words = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
             val preview = when {
-                r.kind == "image" -> "Image, ${r.size / 1024} KB"
+                r.kind == "image" -> "Image · ${android.text.format.Formatter.formatShortFileSize(this, r.size.toLong())}"
                 r.kind == "file" -> "File: ${r.text ?: ""}"
                 r.kind == "link" -> "Link: ${r.text ?: ""}"
-                r.text == null -> "Long text, ${r.size / 1024} KB"
+                r.text == null -> "Text"
                 else -> r.text.replace(Regex("\\s+"), " ").trim().take(90)
             }
             words.addView(text(preview, 14.5f, textC).apply { maxLines = 2; ellipsize = android.text.TextUtils.TruncateAt.END })
             val ago = (System.currentTimeMillis() - r.at) / 60000
             val whenS = if (ago < 1) "just now" else if (ago < 60) "$ago min ago" else shortTime(r.at)
-            words.addView(text("${if (r.sent) "Sent" else "From ${pretty(r.dev)}"}, $whenS", 12f, subC))
-            if (r.sent && r.receipt.isNotEmpty()) words.addView(text(r.receipt, 12f, subC))
+            val delivery = if (r.sent) r.receipt.ifEmpty { "Outgoing" } else "From ${pretty(r.dev)}"
+            words.addView(text("$delivery · $whenS", 12f, subC))
             row.addView(words, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-            if (r.text != null && r.kind != "image") {
+            if (r.text != null && r.kind != "image" && (r.kind != "file" || ClipSync.isPinned(r))) {
                 val pin = text(if (ClipSync.isPinned(r)) "Unpin" else "Pin", 13f, textC).apply {
                     setPadding(dp(10), dp(6), dp(10), dp(6)); background = round(chipC, 12)
                     contentDescription = if (ClipSync.isPinned(r)) "Unpin, saved clips are kept after a restart" else "Pin: keep it after a restart"
@@ -2808,9 +2961,11 @@ class MainActivity : Activity() {
                 }
                 row.addView(pin)
             }
-            if (r.text != null) row.setOnClickListener {
-                tap(it, true); ClipSync.copyBack(applicationContext, r.text)
-                Toast.makeText(this, "Copied", Toast.LENGTH_SHORT).show()
+            if (r.kind == "file" || r.text != null) row.setOnClickListener {
+                tap(it, true)
+                val copied = if (r.kind == "file") ClipSync.copyBackFile(applicationContext, r)
+                    else { ClipSync.copyBack(applicationContext, requireNotNull(r.text)); true }
+                Toast.makeText(this, if (copied) "Copied" else "File is no longer available", Toast.LENGTH_SHORT).show()
             }
             recentBox.addView(row)
     }
@@ -2824,25 +2979,44 @@ class MainActivity : Activity() {
     inner class SoundPanel(box: LinearLayout, compact: Boolean = false) {
         private val colors = g.controls(accent)
         val status = text("", 13f, subC).apply { visibility = View.GONE; setPadding(0, 0, 0, dp(12)) }
-        val noise = NoiseSelector(this@MainActivity, resources.displayMetrics.density, colors) { m -> EhState.budsClient?.setNoise(m); budsSig = "" }
+        val noise = NoiseSelector(this@MainActivity, resources.displayMetrics.density, colors, confirmedOnly = true) { m -> EhState.budsClient?.setNoise(m); budsSig = "" }
         val eq = EqButtons(this@MainActivity, resources.displayMetrics.density, colors) { i ->
             EhState.budsClient?.setEq(BudsProtocol.EQ_PRESETS[i]); budsSig = ""
         }
+        private val noiseLabel = text("Noise control", 13f, subC).apply { setPadding(0, dp(2), 0, dp(6)) }
+        private val eqLabel = text("Equalizer", 13f, subC).apply { setPadding(0, dp(if (compact) 12 else 16), 0, dp(8)) }
 
         init {
             box.addView(status)
-            box.addView(text("Noise control", 13f, subC).apply { setPadding(0, dp(2), 0, dp(6)) })
+            box.addView(noiseLabel)
             box.addView(noise)
-            box.addView(text("Equalizer", 13f, subC).apply { setPadding(0, dp(if (compact) 12 else 16), 0, dp(8)) })
+            box.addView(eqLabel)
             box.addView(eq)
         }
 
         fun update(c: BudsClient?, sn: BudsProtocol.State?) {
             val live = c != null && sn != null
             status.visibility = if (live) View.GONE else View.VISIBLE
-            status.text = "Take the Buds to this device to control them (wear channel: ${EhState.buds})."
-            for (v in listOf<View>(noise, eq)) v.alpha = if (live) 1f else 0.45f
-            noise.enabledChoice = live; eq.enabledChoice = live
+            status.text = if (EhState.owner) "Waiting for the Galaxy Buds control connection."
+                else "Connect your Galaxy Buds here to change their sound."
+            noise.enabledChoice = live && sn?.noise != "unknown"
+            eq.enabledChoice = live && sn?.eq != "unknown"
+            noise.visibility = if (noise.enabledChoice) View.VISIBLE else View.GONE
+            eq.visibility = if (eq.enabledChoice) View.VISIBLE else View.GONE
+            if (c?.settingPending == true) {
+                noise.enabledChoice = false
+                eq.enabledChoice = false
+            }
+            noiseLabel.visibility = noise.visibility
+            eqLabel.visibility = eq.visibility
+            if (live && sn?.noise == "unknown") {
+                status.text = "Waiting for the Buds to report their listening mode."
+                status.visibility = View.VISIBLE
+            }
+            c?.settingMessage?.let {
+                status.text = it
+                status.visibility = View.VISIBLE
+            }
             if (!live) return
             noise.setMode(sn!!.noise)
             eq.setIndex(BudsProtocol.EQ_PRESETS.indexOf(sn.eq))
@@ -2852,48 +3026,74 @@ class MainActivity : Activity() {
     /** The AirPods card and the Home noise selector, from what the AirPods reported over their channel. */
     private fun refreshPods() {
         val a = EhState.aacpClient?.takeIf { it.connected }
+        localPodsLocatorButton?.visibility = if (EhState.airPodsOwner) View.VISIBLE else View.GONE
         val mode = a?.noise()
         for (n in listOfNotNull(podsNoise, homeNoise)) {
-            n.enabledChoice = a != null; n.alpha = if (a != null) 1f else 0.45f
-            if (mode != null) n.setMode(mode)
+            n.enabledChoice = mode != null
+            n.unavailableMode = if (a?.switch(AacpProtocol.ALLOW_OFF) == false) "off" else null
+            n.visibility = if (mode == null) View.GONE else View.VISIBLE
+            n.setMode(mode.orEmpty())
         }
-        homeNoiseNote?.text = "Take the AirPods to this device to change it."
-        homeNoiseNote?.visibility = if (a == null) View.VISIBLE else View.GONE
-        podsStatus?.text = "Take the AirPods to this device to control them (direct channel: ${EhState.aacp})."
-        podsStatus?.visibility = if (a == null) View.VISIBLE else View.GONE
+        val noiseRequest = a?.noiseRequest
+        val peerMode = EhState.remoteAirPodsMode()
+        val note = when {
+            a == null && peerMode != null -> "${peerMode.second} · Last reported by ${pretty(peerMode.first)}"
+            a == null && !EhState.airPodsOwner -> "Connect your AirPods here to change their listening mode."
+            a == null -> "Waiting for the AirPods control connection."
+            mode == null -> "Waiting for the AirPods to report their listening mode."
+            noiseRequest == null -> null
+            android.os.SystemClock.elapsedRealtime() - noiseRequest.second < 2500 -> "Waiting for AirPods confirmation."
+            else -> "The AirPods did not confirm the listening mode."
+        }
+        for (label in listOfNotNull(homeNoiseNote, podsStatus)) {
+            label.text = note.orEmpty()
+            label.visibility = if (note == null) View.GONE else View.VISIBLE
+        }
         podsSettingsNote?.text = "Take the AirPods to this device to change their settings."
         podsSettingsNote?.visibility = if (a == null) View.VISIBLE else View.GONE
         val box = podsExtras ?: return
         val s = a?.settings
         val request = a?.oneBudRequest
-        val pendingOneBud = request?.takeIf { android.os.SystemClock.elapsedRealtime() - it.second < 3000 }?.first
+        val pendingOneBud = request?.takeIf { android.os.SystemClock.elapsedRealtime() - it.second < 7000 }?.first
         val oneBudTimedOut = request != null && pendingOneBud == null
-        val caseLevel = EhState.caseLevel(false)
-        val battery = a?.battery?.takeIf { EhState.airPodsConnected() }
-        podsBatteryText?.let { label ->
-            fun one(name: String, level: Int, charging: Boolean) =
-                if (level < 0) null else "$name $level%" + if (charging) " charging" else ""
-            val summary = listOfNotNull(
-                one("Left", battery?.left ?: -1, battery?.chargingLeft == true),
-                one("Right", battery?.right ?: -1, battery?.chargingRight == true),
-                one("Case", caseLevel, battery?.chargingCase == true)
-            ).joinToString("   ")
-            if (label.text.toString() != summary) label.text = summary
-            val visibility = if (summary.isEmpty()) View.GONE else View.VISIBLE
-            if (label.visibility != visibility) label.visibility = visibility
+        val conversation = a?.conversationRequest
+        val conversationPending = conversation != null &&
+            android.os.SystemClock.elapsedRealtime() - conversation.second < 7000
+        val reportedLevel = s?.get(AacpProtocol.ADAPTIVE_LEVEL)?.takeIf { it in 0..100 }
+        val adaptivePending = a?.pendingSetting(AacpProtocol.ADAPTIVE_LEVEL)?.let {
+            android.os.SystemClock.elapsedRealtime() - it.second < 7000
+        } == true
+        fun advancedStatus(id: Int): String? {
+            val request = a?.pendingSetting(id) ?: return null
+            val timeout = if (id == AacpProtocol.ADAPTIVE_LEVEL) 7000 else 2500
+            return if (android.os.SystemClock.elapsedRealtime() - request.second < timeout)
+                "Waiting for AirPods confirmation." else "The AirPods did not confirm the change. Try again."
         }
-        val reportedLevel = s?.get(AacpProtocol.ADAPTIVE_LEVEL)
-        val pendingLevel = adaptivePending?.takeIf { it.first != reportedLevel && a != null &&
-            android.os.SystemClock.elapsedRealtime() - it.second < 2000 }
-        adaptivePending = pendingLevel
-        val visibleLevel = pendingLevel?.first ?: reportedLevel
-        if (!adaptiveSliderActive && visibleLevel != null && adaptiveSlider?.progress != visibleLevel) {
-            adaptiveSlider?.progress = visibleLevel
-            adaptiveLevelText?.text = "How much noise Adaptive lets through: $visibleLevel of 100."
+        val volumeStatus = advancedStatus(AacpProtocol.PERSONAL_VOLUME)
+        val adaptiveStatus = advancedStatus(AacpProtocol.ADAPTIVE_LEVEL)
+        val cycleStatus = advancedStatus(AacpProtocol.CYCLE)
+        fun levelDetail(level: Int) = adaptiveStatus ?: if (mode == "adaptive")
+            "Noise filtering strength: $level of 100."
+        else "Select Adaptive in Noise control to adjust this level."
+        val visibleLevel = reportedLevel
+        if (!adaptiveSliderActive && visibleLevel != null) {
+            adaptiveSlider?.progress = AacpProtocol.adaptiveLevelIndex(visibleLevel)
+            adaptiveLevelText?.text = levelDetail(visibleLevel)
         }
-        val sig = if (a == null) "off" else listOf(
+        val extraSettings = listOf(AacpProtocol.PRESS_SPEED, AacpProtocol.HOLD_DURATION, AacpProtocol.SWIPE_WAIT,
+            AacpProtocol.VOLUME_SWIPE, AacpProtocol.CHIME_VOLUME, AacpProtocol.ALLOW_OFF)
+        val eqClient = EhState.aacpClient?.takeIf { EhState.airPodsOwner }
+        val eqStarted = eqClient?.equalizerRequest?.second ?: eqClient?.equalizerCheckAt ?: 0L
+        val eqStatus = when {
+            eqStarted == 0L || eqClient?.equalizerRequest == null && eqClient?.equalizer != null -> null
+            android.os.SystemClock.elapsedRealtime() - eqStarted < 6000 -> "Waiting for AirPods to report their equalizer."
+            else -> "The AirPods did not confirm an equalizer setting."
+        }
+        val sig = if (a == null) "off/$eqStatus" else listOf(
             s!![AacpProtocol.CONVERSATION], s[AacpProtocol.PERSONAL_VOLUME], s[AacpProtocol.ONE_BUD],
-            reportedLevel != null, s[AacpProtocol.CYCLE], pendingOneBud, oneBudTimedOut
+            reportedLevel != null, s[AacpProtocol.CYCLE], pendingOneBud, oneBudTimedOut, conversation, conversationPending,
+            volumeStatus, adaptiveStatus, mode == "adaptive", cycleStatus, extraSettings.map { s[it] to advancedStatus(it) },
+            a.equalizer, eqStatus
         ).joinToString("/")
         if (sig == podsSig || adaptiveSliderActive) return
         podsSig = sig
@@ -2903,21 +3103,34 @@ class MainActivity : Activity() {
         adaptiveSlider = null
         adaptiveLevelText = null
         val soundOptions = podsSoundOptions ?: box
+        (box.parent as View).visibility = if (a != null || eqStatus != null) View.VISIBLE else View.GONE
         fun toggle(id: Int, label: String, sub: String) {
-            val v = a?.switch(id)
-            if (v == null && (podsSoundOptions == null || a != null)) return
+            val v = a?.switch(id) ?: return
             divider(soundOptions)
-            val row = switchRow(soundOptions, label, if (podsSoundOptions == null) sub else null,
-                { v == true }, track = false) { a?.setSwitch(id, it); podsSig = "" }
-            if (v == null) {
+            val isConversation = id == AacpProtocol.CONVERSATION
+            val detail = when {
+                isConversation && conversationPending -> "Waiting for AirPods confirmation."
+                isConversation && conversation != null -> "The AirPods did not confirm the change. Try again."
+                id == AacpProtocol.PERSONAL_VOLUME && volumeStatus != null -> volumeStatus
+                podsSoundOptions == null -> sub
+                else -> null
+            }
+            val row = switchRow(soundOptions, label, detail, { v }, track = false) {
+                val sent = a.setSwitch(id, it)
+                podsSig = ""
+                if (!sent) Toast.makeText(this, "Couldn’t reach the AirPods.", Toast.LENGTH_SHORT).show()
+                refreshPods()
+            }
+            if (isConversation && conversationPending) {
                 row.isEnabled = false
                 row.getChildAt(row.childCount - 1).isEnabled = false
-                row.alpha = 0.55f
             }
         }
         toggle(AacpProtocol.CONVERSATION, "Conversation Awareness", "Lowers the media and lets voices in when you start speaking.")
         toggle(AacpProtocol.PERSONAL_VOLUME, "Personalized Volume", "Adjusts the media volume to your surroundings.")
+        if (eqStatus != null) box.addView(text(eqStatus, 12.5f, subC))
         if (a == null) return
+        airPodsAdvancedSettings(box, a, ::advancedStatus, eqStatus)
         s!![AacpProtocol.ONE_BUD]?.let { value ->
             divider(box)
             val explanation = "Allows noise cancellation when only one AirPod is worn. Transparency is always available."
@@ -2926,36 +3139,45 @@ class MainActivity : Activity() {
                 oneBudTimedOut -> "$explanation The AirPods did not confirm the change."
                 else -> explanation
             }
-            switchRow(box, "Allow ANC with one AirPod", detail, { value == 1 }, track = false) {
-                a.setSwitch(AacpProtocol.ONE_BUD, it)
+            val row = switchRow(box, "Allow ANC with one AirPod", detail, { value == 1 }, track = false) {
+                if (!a.setSwitch(AacpProtocol.ONE_BUD, it))
+                    Toast.makeText(this, "Couldn’t reach the AirPods.", Toast.LENGTH_SHORT).show()
                 podsSig = ""
+                refreshPods()
+            }
+            if (pendingOneBud != null) {
+                row.isEnabled = false
+                row.getChildAt(row.childCount - 1).isEnabled = false
             }
         }
         visibleLevel?.let { level ->
             val adaptiveBox = podsAdaptive ?: box
             divider(adaptiveBox)
             adaptiveBox.addView(text("Adaptive Audio level", 16f, textC).apply { setPadding(0, dp(8), 0, 0) })
-            val levelText = text("How much noise Adaptive lets through: $level of 100.", 12.5f, subC)
+            val levelText = text(levelDetail(level), 12.5f, subC)
             adaptiveLevelText = levelText
             adaptiveBox.addView(levelText)
             val slider = android.widget.SeekBar(this).apply {
-                max = 100; progress = level
+                max = AacpProtocol.adaptiveLevels.lastIndex
+                progress = AacpProtocol.adaptiveLevelIndex(level)
                 contentDescription = "Adaptive Audio level"
+                isEnabled = mode == "adaptive" && !adaptivePending
                 progressTintList = android.content.res.ColorStateList.valueOf(textC)
                 thumbTintList = android.content.res.ColorStateList.valueOf(textC)
                 progressBackgroundTintList = android.content.res.ColorStateList.valueOf(sepC)
                 setOnSeekBarChangeListener(object : android.widget.SeekBar.OnSeekBarChangeListener {
                     private var dragging = false
                     private val save = Runnable {
-                        if (EhState.aacpClient === a && a.connected && a.set(AacpProtocol.ADAPTIVE_LEVEL, progress)) {
-                            adaptivePending = progress to android.os.SystemClock.elapsedRealtime()
-                        }
                         adaptiveSliderActive = false
+                        if (EhState.aacpClient === a && a.connected && !a.set(AacpProtocol.ADAPTIVE_LEVEL, AacpProtocol.adaptiveLevels[progress])) {
+                            Toast.makeText(this@MainActivity, "Couldn’t reach the AirPods.", Toast.LENGTH_SHORT).show()
+                        }
+                        refreshPods()
                     }
                     override fun onProgressChanged(b: android.widget.SeekBar?, p: Int, user: Boolean) {
                         if (!user) return
                         adaptiveSliderActive = true
-                        levelText.text = "How much noise Adaptive lets through: $p of 100."
+                        levelText.text = "Noise filtering strength: ${AacpProtocol.adaptiveLevels[p]} of 100."
                         handler.removeCallbacks(save)
                         if (!dragging) handler.postDelayed(save, 250)
                     }
@@ -2966,7 +3188,7 @@ class MainActivity : Activity() {
                     }
                     override fun onStopTrackingTouch(b: android.widget.SeekBar?) {
                         dragging = false
-                        if (progress != a.settings[AacpProtocol.ADAPTIVE_LEVEL]) save.run()
+                        if (AacpProtocol.adaptiveLevels[progress] != a.settings[AacpProtocol.ADAPTIVE_LEVEL]) save.run()
                         else adaptiveSliderActive = false
                     }
                 })
@@ -2977,16 +3199,130 @@ class MainActivity : Activity() {
         s[AacpProtocol.CYCLE]?.let { bits ->
             divider(box)
             box.addView(text("Press and hold cycles through", 13f, subC).apply { setPadding(0, dp(10), 0, 0) })
+            cycleStatus?.let { box.addView(text(it, 12.5f, subC)) }
             val chosen = AacpProtocol.cycleModes(bits)
             val names = mapOf("off" to "Off", "anc" to "Noise Cancellation", "transparency" to "Transparency", "adaptive" to "Adaptive")
-            for (m in AacpProtocol.modes) {
+            for (m in AacpProtocol.modes.filter { it != "off" || a.switch(AacpProtocol.ALLOW_OFF) != false }) {
                 switchRow(box, names.getValue(m), null, { m in chosen }, track = false) { on ->
                     val next = if (on) chosen + m else chosen - m
                     // The AirPods need at least two modes to switch between.
                     if (next.size < 2) { Toast.makeText(this, "Keep at least two modes", Toast.LENGTH_SHORT).show(); podsSig = ""; return@switchRow }
-                    a.set(AacpProtocol.CYCLE, AacpProtocol.cycleBits(next)); podsSig = ""
+                    if (!a.set(AacpProtocol.CYCLE, AacpProtocol.cycleBits(next))) {
+                        Toast.makeText(this, "Couldn’t reach the AirPods.", Toast.LENGTH_SHORT).show()
+                    }
+                    podsSig = ""
+                    refreshPods()
                 }
             }
+        }
+    }
+
+    private fun airPodsAdvancedSettings(box: LinearLayout, client: AacpClient, settingStatus: (Int) -> String?, eqStatus: String?) {
+        fun update(send: () -> Boolean) {
+            if (EhState.aacpClient !== client || !EhState.airPodsOwner || !send()) {
+                Toast.makeText(this, "Couldn’t reach the AirPods.", Toast.LENGTH_SHORT).show()
+            }
+            podsSig = ""
+            refreshPods()
+        }
+        fun detail(id: Int) {
+            settingStatus(id)?.let { box.addView(text(it, 12.5f, subC)) }
+        }
+        fun choice(id: Int, title: String, names: List<String>) {
+            val value = client.settings[id]?.takeIf { it in names.indices } ?: return
+            box.addView(button("$title · ${names[value]}", false) {
+                sheet(title) { body, close ->
+                    names.forEachIndexed { index, name ->
+                        sheetRow(body, null, name, null, null, value == index) {
+                            close()
+                            update { client.set(id, index) }
+                        }
+                    }
+                }
+            }, lp(6))
+            detail(id)
+        }
+        fun toggle(id: Int, title: String, sub: String, allowed: (Boolean) -> Boolean = { true }) {
+            val value = client.switch(id) ?: return
+            divider(box)
+            switchRow(box, title, settingStatus(id) ?: sub, { value }, track = false) { on ->
+                if (allowed(on)) update { client.setSwitch(id, on) }
+                else { podsSig = ""; refreshPods() }
+            }
+        }
+        val eq = client.equalizer
+        val caption = when {
+            eq == null -> "Equalizer · Check support"
+            !eq.custom -> "Equalizer · Recommended"
+            else -> "Equalizer · ${eq.low} / ${eq.mid} / ${eq.high}"
+        }
+        box.addView(button(caption, false) {
+            val current = client.equalizer
+            if (current == null) update { client.requestEqualizer() }
+            else sheet("AirPods equalizer", "Adjust Low, Mid and High. EarHop waits for the AirPods to report the result.") { body, close ->
+                var custom = current.custom
+                val sliders = listOf("Low" to current.low, "Mid" to current.mid, "High" to current.high)
+                    .map { (name, level) -> airPodsSlider(body, name, 0, level) }
+                switchRow(body, "Use custom equalizer", "Turn off to use the recommended sound.", { current.custom }, track = false) {
+                    custom = it
+                    sliders.forEach { slider -> slider.isEnabled = it }
+                }
+                sliders.forEach { it.isEnabled = custom }
+                body.addView(button("Reset bands to 50", false) { sliders.forEach { it.progress = 50 } }, lp(6))
+                body.addView(button("Apply", true) {
+                    val next = AacpProtocol.Equalizer(custom, sliders[0].progress, sliders[1].progress, sliders[2].progress)
+                    close()
+                    if (next != current) update { client.setEqualizer(next) }
+                }, lp(6))
+            }
+        }.apply { isEnabled = eqStatus?.startsWith("Waiting") != true }, lp(6))
+
+        client.settings[AacpProtocol.CHIME_VOLUME]?.takeIf { it in 15..100 }?.let { volume ->
+            box.addView(button("Chime Volume · $volume%", false) {
+                sheet("Chime Volume", "Adjust supported AirPods sounds from 15% to 100%.") { body, close ->
+                    val slider = airPodsSlider(body, "Chime Volume", 15, volume, "%")
+                    body.addView(button("Apply", true) {
+                        close()
+                        update { client.set(AacpProtocol.CHIME_VOLUME, slider.progress) }
+                    }, lp(6))
+                }
+            }, lp(6))
+            detail(AacpProtocol.CHIME_VOLUME)
+        }
+        choice(AacpProtocol.PRESS_SPEED, "Press speed", listOf("Default", "Slower", "Slowest"))
+        choice(AacpProtocol.HOLD_DURATION, "Press and hold duration", listOf("Default", "Shorter", "Shortest"))
+        toggle(AacpProtocol.VOLUME_SWIPE, "Volume Swipe", "Swipe on the AirPods stem to adjust volume.")
+        choice(AacpProtocol.SWIPE_WAIT, "Volume Swipe wait time", listOf("Default", "Longer", "Longest"))
+        toggle(AacpProtocol.ALLOW_OFF, "Allow Off mode", "Include Off in the noise control choices.") { on ->
+            val cycle = client.settings[AacpProtocol.CYCLE]
+            if (on || (client.noise() != "off" && (cycle == null || Integer.bitCount(cycle and 0x0e) >= 2))) true
+            else {
+                val message = if (client.noise() == "off") "Select another listening mode first."
+                    else "Keep at least two other modes in the press-and-hold cycle."
+                Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
+                false
+            }
+        }
+    }
+
+    private fun airPodsSlider(body: LinearLayout, name: String, minimum: Int, initial: Int, unit: String = ""): android.widget.SeekBar {
+        val label = text("$name · $initial$unit", 13f, subC)
+        body.addView(label, lp(8))
+        return android.widget.SeekBar(this).apply {
+            min = minimum; max = 100; progress = initial
+            minimumHeight = dp(48)
+            contentDescription = name
+            progressTintList = android.content.res.ColorStateList.valueOf(textC)
+            thumbTintList = android.content.res.ColorStateList.valueOf(textC)
+            progressBackgroundTintList = android.content.res.ColorStateList.valueOf(sepC)
+            setOnSeekBarChangeListener(object : android.widget.SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(bar: android.widget.SeekBar?, value: Int, fromUser: Boolean) {
+                    label.text = "$name · $value$unit"
+                }
+                override fun onStartTrackingTouch(bar: android.widget.SeekBar?) = Unit
+                override fun onStopTrackingTouch(bar: android.widget.SeekBar?) = Unit
+            })
+            body.addView(this, lp())
         }
     }
 
@@ -3022,25 +3358,31 @@ class MainActivity : Activity() {
         if (!Earbuds.isBuds(this)) { budsCard.visibility = View.GONE; refreshPods(); return }
         val c = EhState.budsClient
         val live = c != null && c.connected
-        val visible = if (live || budsSoundOptions == null) View.VISIBLE else View.GONE
+        val visible = if (live || tabletSoundColumn == null) View.VISIBLE else View.GONE
         if (budsCard.visibility != visible) budsCard.visibility = visible
         val sn = if (live) c!!.snapshot() else null
         pagePanel?.update(if (live) c else null, sn)
         homeNoise?.let { hn ->
-            hn.enabledChoice = sn != null; hn.alpha = if (sn != null) 1f else 0.45f
+            hn.enabledChoice = sn != null && sn.noise != "unknown"
+            hn.visibility = if (hn.enabledChoice) View.VISIBLE else View.GONE
             if (sn != null) hn.setMode(sn.noise)
-            homeNoiseNote?.text = "Take the Buds to this device to change it."
-            homeNoiseNote?.visibility = if (sn == null) View.VISIBLE else View.GONE
+            if (c?.settingPending == true) hn.enabledChoice = false
+            homeNoiseNote?.text = if (sn == null) "Take the Buds to this device to change it."
+                else "Waiting for the Buds to report their listening mode."
+            c?.settingMessage?.let { homeNoiseNote?.text = it }
+            homeNoiseNote?.visibility = if (hn.enabledChoice && c?.settingMessage == null) View.GONE else View.VISIBLE
         }
         sidePanel?.update(if (live) c else null, sn)
         // The switches and Find below the sound controls: rebuilt only when they change.
         val box = budsExtras ?: return
-        val sig = if (sn == null) "off" else with(sn) { "$touchOn$seamless${c!!.findActive}${c.findMessage}" } + prefs.getBoolean("ownBudsSettings", true)
+        val sig = if (sn == null) "off" else with(sn) { "$touchOn$seamless${c!!.findActive}${c.findMessage}" } + listOf(sn?.voiceDetect, sn?.voiceSeconds, sn?.noise, sn?.ambientLevel, sn?.extraHighAmbient, sn?.oneEarNoise, sn?.holdActions, sn?.hold, sn?.edgeVolume, c?.fitActive, c?.fitMessage, EhState.call, c?.settingPending, prefs.getBoolean("ownBudsSettings", true))
         if (sig == budsSig) return
         budsSig = sig
         box.removeAllViews()
-        budsSoundOptions?.removeAllViews()
-        if (budsSoundOptions == null) {
+        val advanced = budsAdvanced ?: return
+        advanced.removeAllViews()
+        (advanced.parent as View).visibility = if (sn?.touchOn != null || sn?.seamless != null || sn?.voiceDetect != null || sn?.oneEarNoise != null || sn?.holdActions != null || sn?.edgeVolume != null || (sn?.noise == "ambient" && sn.ambientLevel != null)) View.VISIBLE else View.GONE
+        if (tabletSoundColumn == null) {
             divider(box)
             switchRow(box, "Use this device’s own equalizer", "Applies this device’s equalizer when the Buds connect.",
                 { prefs.getBoolean("ownBudsSettings", true) }, track = false) { prefs.edit().putBoolean("ownBudsSettings", it).apply(); budsSig = "" }
@@ -3049,16 +3391,94 @@ class MainActivity : Activity() {
         fun toggle(parent: LinearLayout, label: String, sub: String?, v: Boolean?, act: (Boolean) -> Unit) {
             if (v == null) return
             divider(parent)
-            switchRow(parent, label, sub, { v }, track = false) { act(it); budsSig = "" }
+            switchRow(parent, label, sub, { v }, track = false) {
+                act(it)
+                budsSig = ""
+                refreshBuds()
+            }.apply {
+                isEnabled = !c.settingPending && !c.fitActive
+                getChildAt(1).isEnabled = isEnabled
+            }
         }
-        toggle(budsSoundOptions ?: box, "Touch controls", null, sn.touchOn) { c.setTouch(it) }
-        toggle(box, "Quick connect", "Samsung's own switching. Turn off if it fights EarHop.", sn.seamless) { c.setSeamless(it) }
+        if (sn.noise == "ambient" && sn.ambientLevel != null) {
+            val level = sn.ambientLevel!!
+            divider(advanced)
+            advanced.addView(button("Ambient Sound level · ${BudsProtocol.AMBIENT_LEVELS[level]}", false) {
+                sheet("Ambient Sound level") { body, close ->
+                    BudsProtocol.AMBIENT_LEVELS.take(if (sn.extraHighAmbient) 4 else 3).forEachIndexed { index, name ->
+                        val selected = index == level
+                        sheetRow(body, null, name, null, if (selected) "✓" else null, selected) {
+                            close()
+                            if (!selected) c.setAmbientLevel(index)
+                            budsSig = ""
+                            refreshBuds()
+                        }
+                    }
+                }
+            }.apply { isEnabled = !c.settingPending }, lp(8))
+        }
+        toggle(advanced, "Noise controls with one earbud", "Allows noise cancellation and Ambient Sound with one Bud in.", sn.oneEarNoise) { c.setOneEarNoise(it) }
+        toggle(advanced, "Voice Detect", "Turns on Ambient sound and lowers media volume when you speak.", sn.voiceDetect) { c.setVoiceDetect(it) }
+        if (sn.voiceDetect == true && sn.voiceSeconds != null) {
+            advanced.addView(button("Return after ${sn.voiceSeconds} seconds", false) {
+                sheet("Return after silence") { body, close ->
+                    for (seconds in BudsProtocol.VOICE_SECONDS) {
+                        val selected = seconds == sn.voiceSeconds
+                        sheetRow(body, null, "$seconds seconds", null, if (selected) "✓" else null, selected) {
+                            close()
+                            if (!selected) c.setVoiceDuration(seconds)
+                            budsSig = ""
+                            refreshBuds()
+                        }
+                    }
+                }
+            }.apply { isEnabled = !c.settingPending }, lp(8))
+        }
+        toggle(advanced, "Touch controls", null, sn.touchOn) { c.setTouch(it) }
+        sn.holdActions?.let { pair ->
+            if (sn.touchOn == true) toggle(advanced, "Touch and hold", null, sn.hold, c::setHoldEnabled)
+            if (sn.touchOn == true && sn.hold) {
+                for (left in listOf(true, false)) {
+                    val title = if (left) "Left touch and hold" else "Right touch and hold"
+                    val current = if (left) pair shr 4 else pair and 15
+                    val name = BudsProtocol.HOLD_ACTIONS[current] ?: "Other action"
+                    advanced.addView(button("$title · $name", false) {
+                        sheet(title, "Volume assigns both Buds. Voice assistant and Spotify depend on your device.") { body, close ->
+                            BudsProtocol.HOLD_ACTIONS.forEach { (action, label) ->
+                                val selected = action == current
+                                sheetRow(body, null, label, null, if (selected) "✓" else null, selected) {
+                                    close()
+                                    if (!selected) c.setHoldAction(left, action)
+                                    budsSig = ""
+                                    refreshBuds()
+                                }
+                            }
+                        }
+                    }.apply { isEnabled = !c.settingPending && !c.fitActive }, lp(8))
+                }
+            }
+        }
+        toggle(advanced, "Edge double-tap volume", "Double-tap the left edge to turn volume down, or the right edge to turn it up.",
+            sn.edgeVolume, c::setEdgeVolume)
+        toggle(advanced, "Quick connect", "Samsung’s automatic switching.", sn.seamless) { c.setSeamless(it) }
+        if (sn.holdActions != null) {
+            divider(box)
+            box.addView(text("Ear-tip Fit Test", 15f, textC).apply { setPadding(0, dp(10), 0, 0) })
+            box.addView(text(c.fitMessage.ifEmpty { "Wear both Buds and pause media to check the seal in each ear." }, 13f, subC).apply {
+                accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+            }, lp(4))
+            box.addView(button(if (c.fitActive) "Cancel test" else "Start fit test", false) {
+                if (c.fitActive) c.cancelFit() else c.startFit()
+                budsSig = ""
+                refreshBuds()
+            }.apply { isEnabled = c.fitActive || !c.settingPending && !c.findActive && !EhState.call }, lp(8))
+        }
         divider(box)
         box.addView(text("Find my Buds", 13f, subC).apply { setPadding(0, dp(10), 0, 0) })
         if (c.findActive) box.addView(button("Stop search", true) { c.findStop(); budsSig = "" }, lp(8))
-        else box.addView(button("Ring the Buds", false) { c.findStart(); budsSig = "" }, lp(8))
+        else box.addView(button("Ring the Buds", false) { c.findStart(); budsSig = "" }.apply { isEnabled = !c.fitActive }, lp(8))
         if (c.findMessage.isNotEmpty()) box.addView(text(c.findMessage, 12f, subC))
-        box.addView(text("Take both Buds out of your ears and leave at least one outside the case. The sound can get loud and stops after a minute. Noise cancelling needs both Buds in your ears unless Galaxy Wearable allows one.", 11.5f, subC).apply { setPadding(0, dp(6), 0, 0) })
+        box.addView(text("Take both Buds out of your ears and leave at least one outside the case. The sound can get loud and stops after a minute. Noise cancellation usually needs both Buds in your ears.", 11.5f, subC).apply { setPadding(0, dp(6), 0, 0) })
     }
 
     // ---------- onboarding ----------
@@ -3832,7 +4252,6 @@ class MainActivity : Activity() {
 
         refreshHistory()
         refreshBuds()
-        refreshBattery()
         refreshOnboarding()
         if (AppRules.hasAccess(this) != appAccessShown) { appAccessShown = !appAccessShown; rebuildAppRules() }
         val err = EhState.error
@@ -3840,6 +4259,7 @@ class MainActivity : Activity() {
         errorText.text = err ?: ""
 
         refreshDashboard(run)
+        refreshBattery()
         refreshHealth(run)
         refreshStrip(run)
         refreshPeers(run)
@@ -3894,7 +4314,7 @@ class MainActivity : Activity() {
             else -> ClipSync.rootWatching && ClipSync.watchMode == "root"
         }
         val ago = (System.currentTimeMillis() - ClipSync.lastEventAt) / 1000
-        val last = if (ClipSync.lastEventAt > 0 && ago < 3600) "${ClipSync.lastEvent}, ${if (ago < 60) "$ago s" else "${ago / 60} min"} ago." else ""
+        val last = if (ClipSync.lastEventAt > 0 && ago < 120) "${ClipSync.lastEvent}, ${if (ago < 60) "$ago s" else "${ago / 60} min"} ago." else ""
         val clipOn = prefs.getBoolean("clipSync", true)
         val state = when {
             !clipOn -> "Off. Copies stay on this device."
