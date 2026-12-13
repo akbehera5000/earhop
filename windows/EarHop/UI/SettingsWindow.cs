@@ -29,7 +29,7 @@ namespace EarHop.Win.UI;
 /// setting cards on the right. Every switch applies at once; the name and the secret apply with Save (they restart the
 /// links, like the Mac).
 /// </summary>
-sealed class SettingsWindow : Window
+sealed partial class SettingsWindow : Window
 {
     private readonly TrayApp app;
     private readonly StackPanel nav = new() { Margin = new Thickness(0, 4, 0, 0) };
@@ -50,6 +50,7 @@ sealed class SettingsWindow : Window
         ("General", "", WpfColor.FromRgb(0x8E, 0x8E, 0x96), WpfColor.FromRgb(0x63, 0x63, 0x6B)),
         ("Devices", "", WpfColor.FromRgb(0x4D, 0x9E, 0xFF), WpfColor.FromRgb(0x2E, 0x6E, 0xE0)),
         ("Earbuds", "", WpfColor.FromRgb(0xA8, 0x85, 0xFF), WpfColor.FromRgb(0x7A, 0x52, 0xE8)),
+        ("Windows Audio", "\uE767", WpfColor.FromRgb(0x5A, 0xA7, 0xBC), WpfColor.FromRgb(0x37, 0x74, 0x92)),
         ("Switching", "", WpfColor.FromRgb(0xFF, 0xA6, 0x4D), WpfColor.FromRgb(0xE8, 0x7A, 0x1F)),
         ("Transfers", "\uE8B5", WpfColor.FromRgb(0x55, 0x7D, 0xA8), WpfColor.FromRgb(0x42, 0x61, 0x80)),
         ("Clipboard", "", WpfColor.FromRgb(0x3C, 0xC8, 0xC0), WpfColor.FromRgb(0x1C, 0x9A, 0x94)),
@@ -125,6 +126,7 @@ sealed class SettingsWindow : Window
         timer.Tick += (_, _) => live?.Invoke();
         timer.Start();
         Closed += (_, _) => timer.Stop();
+        Closed += (_, _) => app.WindowsAudio.Inspecting = false;
         Fluent.Changed += Rebuild;
         Closed += (_, _) => Fluent.Changed -= Rebuild;
         Select(first);
@@ -171,6 +173,7 @@ sealed class SettingsWindow : Window
     {
         if (name == current) return;
         current = name;
+        app.WindowsAudio.Inspecting = name == "Windows Audio";
         live = null;
         page.Children.Clear();
         pageTitle.Text = name;
@@ -179,6 +182,7 @@ sealed class SettingsWindow : Window
             case "General": General(); break;
             case "Devices": Devices(); break;
             case "Earbuds": Earbuds(); break;
+            case "Windows Audio": AudioSettings(); break;
             case "Switching": Switching(); break;
             case "Clipboard": Clipboard(); break;
             case "Transfers": Transfers(); break;
@@ -215,6 +219,8 @@ sealed class SettingsWindow : Window
         var cfg = app.Cfg;
         Add(Kit.Row("", "Start EarHop when I sign in", "EarHop runs in the notification area and starts quietly.",
             Kit.Toggle(cfg.StartAtLogin, v => app.Update(c => c.StartAtLogin = v))));
+        Add(Kit.Row("\uE7F5", "Keep earbuds disconnected at sign-in", "When EarHop starts with Windows, it checks both paired models for 30 seconds. Take lets you connect sooner.",
+            Kit.Toggle(cfg.KeepEarbudsDisconnectedAtLogin, v => app.Update(c => c.KeepEarbudsDisconnectedAtLogin = v))));
         string[] themes = ["system", "light", "dark"];
         Add(Kit.Row("\uE790", "Appearance", "Follow Windows or choose a theme for EarHop.",
             Kit.Segmented(["System", "Light", "Dark"], Math.Max(0, Array.IndexOf(themes, cfg.Theme)),
@@ -307,7 +313,7 @@ sealed class SettingsWindow : Window
         if (cfg.IsBuds) Add(Kit.Row("\uE9E9", "Buds controls channel", "Battery, which bud is in an ear, noise control and equalizer, while the Buds are connected here.", chan));
         else
         {
-            Add(Kit.Row("\uE9E9", "Ear detection", "Read from nearby AirPods Bluetooth beacons when the hardware supplies them.", chan));
+            Add(Kit.Row("\uE9E9", "Wear status", "Uses the direct connection when available.", chan));
             Add(Kit.Row("\uE707", "Find AirPods", "Locate your AirPods through your Apple account.",
                 Kit.Button("Open Find My", () => Open("https://www.icloud.com/find"))));
         }
@@ -333,11 +339,12 @@ sealed class SettingsWindow : Window
             controlsPanel.Children.Add(Kit.Row("\uE815", "Touch controls", "Tap and hold on the earbuds.", touch));
             Add(controlsPanel);
         }
+        Action? refreshAirPods = cfg.IsBuds ? null : AirPodsControls();
         Head("Playback");
         Add(Kit.Row("\uE768", "One player at a time", "Starting or resuming a player pauses the previous app when both expose Windows media controls.",
             Kit.Toggle(cfg.OnePlayerAtATime, v => app.Update(c => c.OnePlayerAtATime = v))));
         Head("When an earbud comes out");
-        Add(Kit.Row("\uE769", "Pause when an earbud comes out", "Galaxy Buds: from the Buds' controls channel while they are connected here. AirPods: from their Bluetooth signal. Play resumes when it goes back in within the time below.",
+        Add(Kit.Row("\uE769", "Pause when one earbud comes out", "Turn off to pause only after removing both earbuds. Playback can resume when the earbud goes back in.",
             Kit.Toggle(cfg.PauseWhenOneOut, v => app.Update(c => c.PauseWhenOneOut = v))));
         var resume = Kit.Segmented(new[] { "Never", "30 s", "2 min", "5 min" }, cfg.ResumeWithinSeconds switch { <= 0 => 0, <= 30 => 1, <= 120 => 2, _ => 3 },
             i => app.Update(c => c.ResumeWithinSeconds = i switch { 0 => 0, 1 => 30, 2 => 120, _ => 300 }));
@@ -356,8 +363,10 @@ sealed class SettingsWindow : Window
             else
             {
                 var r = app.Reading;
-                chan.Content = StatusText(r.Ear switch { Ear.Both => "Both in", Ear.One => "One in", Ear.None => "Out of ears", _ => "Not heard" }, r.Ear != Ear.Unknown);
+                string state = r.Ear switch { Ear.Both => "Both in", Ear.One => "One in", Ear.None => "Out of ears", _ => "Not heard" };
+                chan.Content = StatusText(app.AirPods.Ready ? $"Direct · {state}" : state, r.Ear != Ear.Unknown);
             }
+            refreshAirPods?.Invoke();
             batt.Text = app.LastBattery is string b ? b : "Battery shows while the earbuds are connected to one of your devices.";
             controlsPanel.IsEnabled = open;
             controlsPanel.Opacity = open ? 1 : 0.45;
@@ -457,6 +466,13 @@ sealed class SettingsWindow : Window
 
     private void Transfers()
     {
+        Head("Edge sharing");
+        var portalState = Kit.Text("", 12, "Text2", wrap: true);
+        Add(Kit.Row("", "Show portals while dragging", "Drag files or selected text to a paired device at either screen edge.",
+            Kit.Toggle(app.Cfg.EdgeSharing, on => app.Update(c => c.EdgeSharing = on))));
+        Add(portalState);
+        var choosePortal = Kit.Button("Choose files", () => app.ChoosePortalFiles());
+        Add(Kit.Row("", "Send through a portal", "Choose a destination using the keyboard or mouse.", choosePortal));
         var choose = Kit.Button("Choose files", () => app.ChooseFiles(), accent: true);
         Add(Kit.Row("\uE8B5", "Send files", "Share with a paired device over Wi-Fi.", choose));
         Add(Kit.Row("\uE8B7", "Received files", app.Clip.DownloadDir,
@@ -474,7 +490,12 @@ sealed class SettingsWindow : Window
         Head("In progress");
         Add(active);
         Head("History");
-        var clear = Kit.Button("Clear history", () => app.Clip.ClearFileHistory());
+        var clear = Kit.Button("Clear history", () =>
+        {
+            if (System.Windows.MessageBox.Show(this, "Clear completed transfer entries? Files and retryable transfers will be kept.",
+                "Clear transfer history", MessageBoxButton.OKCancel, MessageBoxImage.Question, MessageBoxResult.Cancel) == MessageBoxResult.OK)
+                app.Clip.ClearFileHistory();
+        });
         clear.HorizontalAlignment = WpfHA.Left;
         clear.Margin = new Thickness(0, 0, 0, 8);
         Add(clear);
@@ -483,6 +504,8 @@ sealed class SettingsWindow : Window
         live = () =>
         {
             var rows = app.Clip.Transfers.ToArray();
+            portalState.Text = app.Clip.PortalStatus;
+            choosePortal.IsEnabled = app.Clip.PortalDevices().Length > 0;
             bool reachable = app.Clip.WifiDevices().Count > 0;
             choose.IsEnabled = reachable;
             var next = string.Join("|", rows.Select(r => (r.Id, r.State)));
@@ -491,13 +514,15 @@ sealed class SettingsWindow : Window
                 key = next;
                 active.Children.Clear();
                 history.Children.Clear();
-                clear.IsEnabled = rows.Any(t => !t.Active);
+                clear.IsEnabled = rows.Any(t => !t.Active && !t.CanResend);
                 foreach (var row in rows.Where(r => r.Active).Concat(rows.Where(r => !r.Active).Reverse()))
                 {
                     var panel = row.Active ? active : history;
                     var action = row.Active ? Kit.Button("Cancel", () => app.Clip.CancelFile(row))
                         : row.CanResend ? Kit.Button("Resend", () => app.Clip.ResendFile(row))
-                        : row.State == ClipSync.FileState.Received ? Kit.Button("Show file", () =>
+                        : File.Exists(row.Path) && row.PortalRoute.Length > 0 && row.State is ClipSync.FileState.Received or ClipSync.FileState.Sent
+                            ? Kit.Button("Open", () => PortalCards.Open(row.Path))
+                        : File.Exists(row.Path) && row.State == ClipSync.FileState.Received ? Kit.Button("Show file", () =>
                         {
                             if (File.Exists(row.Path)) Process.Start(new ProcessStartInfo("explorer.exe", $"/select,\"{row.Path}\"") { UseShellExecute = true });
                         }) : null;
@@ -519,6 +544,8 @@ sealed class SettingsWindow : Window
                     fileName.VerticalAlignment = WpfVA.Center;
                     titleRow.Children.Add(fileName);
                     body.Children.Add(titleRow);
+                    if (!row.Active && row.State is ClipSync.FileState.Received or ClipSync.FileState.Sent && PortalCards.Thumbnail(row.Path) is { } thumbnail)
+                        body.Children.Add(new System.Windows.Controls.Image { Source = thumbnail, Height = 42, HorizontalAlignment = WpfHA.Left });
                     body.Children.Add(status);
                     body.Children.Add(progress);
                     var card = Kit.Card(body, new Thickness(14, 10, 14, 10));
@@ -541,10 +568,14 @@ sealed class SettingsWindow : Window
                 string state = row.State switch
                 {
                     ClipSync.FileState.Sending => $"Sending · {percent:0}%",
+                    ClipSync.FileState.Receiving => $"Receiving · {percent:0}%",
                     ClipSync.FileState.Confirming => "Waiting for confirmation",
                     _ => row.State.ToString()
                 };
-                label.Text = $"{state} · {DeviceNames.Pretty(row.Peer)}";
+                string direction = row.Incoming ? "From" : "To";
+                string size = row.Size >= 1024 * 1024 ? $"{row.Size / 1048576.0:0.#} MB" : $"{row.Size / 1024.0:0.#} KB";
+                string missing = !row.Active && (row.State is ClipSync.FileState.Sent or ClipSync.FileState.Received) && !File.Exists(row.Path) ? " · File unavailable" : "";
+                label.Text = $"{state} · {direction} {DeviceNames.Pretty(row.Peer)} · {size}{missing}";
                 progress.Value = row.State == ClipSync.FileState.Confirming ? 100 : percent;
             }
         };
@@ -642,6 +673,8 @@ sealed class SettingsWindow : Window
         Add(wifiRow);
         Add(bleRow);
         Add(Kit.Row("", "This PC's status over Bluetooth LE", "So that devices set to Connection: Bluetooth hear this PC too.", bleOutState));
+        Add(Kit.Row("", "Bluetooth-only audio switching", "Use Bluetooth LE for switching and earbud pins. Clipboard and file settings are separate.",
+            Kit.Toggle(app.Cfg.BluetoothOnlyHandoff, v => app.Update(c => c.BluetoothOnlyHandoff = v))));
         Add(Kit.Row("", "Clipboard port", "Other devices send clips and files to this port.", port));
         Head("If nothing is heard");
         Note("1. All devices use the same secret (Pairing page).\n2. The Wi-Fi network is set to Private in Windows Settings, Network and internet.\n3. When Windows asked, EarHop was allowed on private networks. If you clicked Cancel, allow EarHop in Windows Security, Firewall and network protection, Allow an app through firewall.\n4. If this PC cannot send its status over Bluetooth LE, set Connection to Both on the Mac and Android devices so they also listen on Wi-Fi.");

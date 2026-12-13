@@ -11,6 +11,188 @@ void Check(string name, bool ok) { count++; if (Environment.GetEnvironmentVariab
 static string Hex(byte[] b) => Convert.ToHexString(b).ToLowerInvariant();
 static byte[] Bytes(string hex) => Convert.FromHexString(hex);
 
+var priorCulture = System.Globalization.CultureInfo.CurrentCulture;
+System.Globalization.CultureInfo.CurrentCulture = System.Globalization.CultureInfo.GetCultureInfo("de-DE");
+Check("Portal route is invariant and rejects malformed positions",
+    EdgeRoute.TryParse("edge:R:0.75", out var edge) && edge == new EdgeRoute(false, .75) && edge.ToString() == "edge:R:0.75" &&
+    new[] { "edge:R:0,75", "edge:X:0.5", "edge:L:NaN", "edge:L:1.1", "edge:R:0.5:x", "edge:L:1e0", "edge:R:-0.1" }
+        .All(value => !EdgeRoute.TryParse(value, out _)));
+System.Globalization.CultureInfo.CurrentCulture = priorCulture;
+const string portalText = " first ✓\nsecond line \n";
+Check("Portal text preserves whitespace and enforces UTF-8 byte limits",
+    PortalProtocol.DecodeText(PortalProtocol.EncodeText(edge, portalText)!) == (edge, portalText) &&
+    PortalProtocol.EncodeText(edge, new string('é', 32768)) != null &&
+    PortalProtocol.EncodeText(edge, new string('é', 32769)) == null &&
+    PortalProtocol.DecodeText(Encoding.ASCII.GetBytes("edge:R:0.75\n").Append((byte)0xff).ToArray()) == null);
+var portalPeers = new PortalPeers();
+Check("No offers means no visible portals", portalPeers.Eligible(["tab", "phone"], 0).Length == 0);
+portalPeers.Observe("tab", 1000); portalPeers.Observe("phone", 1000); portalPeers.Observe("mac", 1000);
+var frozenPortalRows = portalPeers.Eligible(["tab", "phone", "mac"], 2000);
+Check("Portal targets are sorted and a disappearing target is never replaced",
+    frozenPortalRows.SequenceEqual(["mac", "phone", "tab"]) &&
+    PortalPeers.DropTarget(frozenPortalRows, 1, ["mac", "tab"]) == null &&
+    PortalPeers.DropTarget(frozenPortalRows, 2, ["mac", "tab"]) == "tab");
+Check("Portal presence expires at twelve seconds", portalPeers.Eligible(["mac", "phone", "tab"], 13000).Length == 0);
+const string portalId = "41373bbb-5e32-48a4-8e27-16ca99b31818";
+Check("Portal cancel requires the correct transfer direction and canonical UUID",
+    PortalProtocol.DecodeCancel(Encoding.UTF8.GetBytes(portalId), "pc") == (false, portalId) &&
+    PortalProtocol.DecodeCancel(Encoding.UTF8.GetBytes($"in:pc:{portalId}"), "pc") == (true, portalId) &&
+    PortalProtocol.DecodeCancel(Encoding.UTF8.GetBytes($"in:phone:{portalId}"), "pc") == null &&
+    PortalProtocol.DecodeCancel(Encoding.UTF8.GetBytes(portalId.Replace("-", "")), "pc") == null);
+var portalRate = new PortalRate();
+portalRate.Reset(1000); portalRate.Sample(1000, 1500); portalRate.Sample(3000, 2000);
+Check("Portal throughput uses the 70/30 monotonic average", Math.Abs(portalRate.Speed - 2600) < .001);
+
+Check("Galaxy Buds start RFCOMM preparation early while a native route is settling",
+    !BudsClaimTiming.PrepareSerial(TimeSpan.FromSeconds(1), true, false) &&
+    BudsClaimTiming.PrepareSerial(TimeSpan.FromSeconds(1.5), true, false) &&
+    !BudsClaimTiming.PrepareSerial(TimeSpan.FromSeconds(2), true, true));
+Check("Galaxy Buds keep waiting for a late stereo route after a working RFCOMM connection",
+    !BudsClaimTiming.RetryNative(TimeSpan.FromSeconds(4), true, true, true, false) &&
+    BudsClaimTiming.Deadline(true, true) > TimeSpan.FromSeconds(23));
+Check("Galaxy Buds allow one native retry on failure and bound a connection without progress",
+    BudsClaimTiming.RetryNative(TimeSpan.FromSeconds(4), true, true, false, false) &&
+    !BudsClaimTiming.RetryNative(TimeSpan.FromSeconds(5), true, true, false, true) &&
+    BudsClaimTiming.Deadline(false, false) == TimeSpan.FromSeconds(10));
+
+Check("USB/IP Bluetooth routing and packet validation", UsbBluetoothTest.Packets());
+Check("USB Bluetooth descriptors route active endpoints", UsbBluetoothTest.DescriptorRouting());
+Check("USB/IP AirPods Basic Mode channel negotiation", UsbBluetoothTest.Channel());
+Check("AirPods can configure the channel before the final connection reply", UsbBluetoothTest.EarlyPeerConfiguration());
+Check("USB/IP shares the Windows Classic ACL with AirPods controls", UsbBluetoothTest.Multiplexer());
+Check("USB/IP radio export transfers and cancellation on loopback", await UsbBluetoothTest.Loopback());
+
+Check("AirPods direct wear reports detect either bud out",
+    AirPodsProtocol.Wear(Bytes("0400040006000100")) == Ear.One &&
+    AirPodsProtocol.Wear(Bytes("0400040006000001")) == Ear.One &&
+    AirPodsProtocol.Wear(Bytes("0400040006000000")) == Ear.Both &&
+    AirPodsProtocol.Wear(Bytes("0400040006000102")) == Ear.None &&
+    AirPodsProtocol.Wear(Bytes("0400040006000003")) is null &&
+    AirPodsProtocol.Wear(Bytes("04000400060000")) is null);
+Check("AirPods direct listening modes come from setting reports",
+    AirPodsProtocol.Mode(Bytes("0400040009000d01000000")) == AirPodsMode.Off &&
+    AirPodsProtocol.Mode(Bytes("0400040009000d02000000")) == AirPodsMode.Cancellation &&
+    AirPodsProtocol.Mode(Bytes("0400040009000d03000000")) == AirPodsMode.Transparency &&
+    AirPodsProtocol.Mode(Bytes("0400040009000d04000000")) == AirPodsMode.Adaptive &&
+    AirPodsProtocol.Mode(Bytes("0400040009003401000000")) is null);
+Check("AirPods settings keep the required command fields",
+    AirPodsProtocol.Setting(Bytes("0400040009002801000000")) == (AirPodsSetting.ConversationAwareness, (byte)1, (byte)0) &&
+    Hex(AirPodsProtocol.Command(AirPodsSetting.ToneVolume, 15)) == "0400040009001f0f500000" &&
+    Hex(AirPodsProtocol.Command(AirPodsSetting.HearingAid, 1, 2)) == "0400040009002c01020000");
+Check("AirPods stem cycle needs two valid modes",
+    AirPodsProtocol.ValidStemModes(6) && AirPodsProtocol.ValidStemModes(15) &&
+    !AirPodsProtocol.ValidStemModes(2) && !AirPodsProtocol.ValidStemModes(17));
+Check("AirPods conversation events distinguish ducking and restore",
+    AirPodsProtocol.ConversationLevel(Bytes("040004004b0000000007")) == 7 &&
+    AirPodsProtocol.ConversationLevel(Bytes("040004004b0000000009")) == 9 &&
+    AirPodsProtocol.ConversationLevel(Bytes("040004004b00000000")) is null);
+var airPodsBattery = AirPodsProtocol.Battery(Bytes("04000400040003040157020102014F010108015A0101"));
+Check("AirPods batteries preserve exact levels, charging, and side",
+    airPodsBattery?.Encode() == "87,79,90,0,1,1" &&
+    AirPodsProtocol.Battery(Bytes("040004000400020401570201")) is null &&
+    AirPodsProtocol.Battery(Bytes("040004000400010801FF0401"))?.Case is null);
+var pinTime = new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+var pinnedCore = new HandoffCore(new HandoffSettings());
+var interruptedClaim = new HandoffCore(new HandoffSettings());
+var interruptedAt = DateTime.UnixEpoch.AddHours(1);
+interruptedClaim.ManualClaim(interruptedAt);
+interruptedClaim.ClaimCancelled(interruptedAt.AddSeconds(1));
+Check("cancelled Windows claim does not consume retries and leaves manual take available",
+    interruptedClaim.Pending == null && interruptedClaim.Failures == 0 &&
+    interruptedClaim.ManualClaim(interruptedAt.AddSeconds(2)).OfType<HandoffAction.Claim>().Any());
+var worn = new EarReading(Ear.Both, "airpods-direct", EarConfidence.High);
+var idleDwell = new HandoffCore(new HandoffSettings { ReleaseAfterOut = 3 });
+var unworn = new HandoffInput(pinTime, false, worn with { Ear = Ear.None }, false, false, [], null);
+idleDwell.Tick(unworn);
+Check("Unworn idle dwell starts when the current owner connects",
+    !idleDwell.Tick(unworn with { Now = pinTime.AddSeconds(5), Owner = true }).OfType<HandoffAction.Release>().Any() &&
+    idleDwell.Tick(unworn with { Now = pinTime.AddSeconds(8), Owner = true }).OfType<HandoffAction.Release>().Any());
+var inbox = new ClipboardInbox();
+var olderCopy = new ClipItem("old", "phone", "text", "text/plain", 1000, []);
+var newerCopy = olderCopy with { Id = "newer", Ts = 2000, Kind = "image" };
+inbox.LocalCopy(1500, "local");
+Check("A delayed text cannot overwrite a newer local copy", inbox.Check(olderCopy, 0, 2500) == ClipboardInbox.Decision.Stale);
+Check("A causal text reply can follow a copy despite clock skew",
+    inbox.Check(olderCopy with { After = "local" }, 0, 2500) == ClipboardInbox.Decision.Apply);
+Check("Clipboard duplicates repeat only after a successful write",
+    inbox.Check(newerCopy, 0, 2500) == ClipboardInbox.Decision.Apply && inbox.Check(newerCopy, 0, 2500) == ClipboardInbox.Decision.Apply);
+inbox.DidApply(newerCopy, 0, 2500);
+Check("Text and images share their ordering across transports",
+    inbox.Check(newerCopy, 0, 2600) == ClipboardInbox.Decision.Repeat && inbox.Check(olderCopy, 0, 2600) == ClipboardInbox.Decision.Stale);
+var rejectedReceipt = new Receipts();
+rejectedReceipt.Track("old", ["phone", "pc"], pinTime);
+Check("A stale receipt stops retries for that peer without reporting delivery",
+    rejectedReceipt.Reject("old", "phone") && rejectedReceipt.Due(pinTime.AddSeconds(5)).Single().Devs.SequenceEqual(["pc"]) &&
+    rejectedReceipt.State("old", pinTime.AddSeconds(5)).Delivered.Count == 0);
+pinnedCore.Tick(new HandoffInput(pinTime, true, worn, true, false, [], null));
+pinnedCore.Pinned = true;
+var pinPeer = new HandoffPeer("phone", true, Ear.Both, false, false, pinTime.AddSeconds(5), pinTime.AddSeconds(2), pinTime.AddSeconds(5));
+var pinInput = new HandoffInput(pinTime.AddSeconds(5), true, worn, true, false, [pinPeer], null);
+Check("Pin holds playback handoff but lets a call take priority",
+    !pinnedCore.Tick(pinInput).Any(a => a is HandoffAction.Release) && pinnedCore.Pinned &&
+    pinnedCore.Tick(pinInput with { Peers = [pinPeer with { Call = true }] }).Any(a => a is HandoffAction.Release) && !pinnedCore.Pinned);
+var manualPin = new HandoffCore(new HandoffSettings()) { Pinned = true };
+Check("Manual release clears the pin", manualPin.ManualRelease(pinTime).Any(a => a is HandoffAction.Release) && !manualPin.Pinned);
+var wearPin = new HandoffCore(new HandoffSettings());
+wearPin.Tick(new HandoffInput(pinTime, true, worn, true, false, [], null));
+wearPin.Pinned = true;
+var outReading = worn with { Ear = Ear.One };
+Check("A pin still pauses on removal and clears when ownership is lost",
+    wearPin.Tick(pinInput with { Ear = outReading, Peers = [] }).Any(a => a is HandoffAction.Pause) &&
+    wearPin.Pinned &&
+    !wearPin.Tick(pinInput with { Owner = false, Peers = [] }).Any(a => a is HandoffAction.Release) && !wearPin.Pinned);
+
+var strictEar = new HandoffCore(new Config().HandoffSettings());
+var held = pinPeer with { Owner = true, Playing = false, Ear = Ear.Unknown, ReportAt = pinTime, LastPlayingAt = null };
+var trying = new HandoffInput(pinTime, true, worn, false, false, [held], null);
+strictEar.Tick(trying);
+Check("Windows waits for a matching holder's confirmed wear before taking existing playback",
+    !strictEar.Tick(trying with { Now = pinTime.AddSeconds(2) }).OfType<HandoffAction.Claim>().Any() &&
+    strictEar.Tick(trying with { Now = pinTime.AddSeconds(3), Peers = [held with { Ear = Ear.One }] }).OfType<HandoffAction.Claim>().Any());
+Check("A stale duplicate or another pair cannot supply Windows wear evidence",
+    !HandoffCore.ConfirmedWear(EarReading.Unknown, [held with { Ear = Ear.One, SeenAt = pinTime.AddSeconds(6) }], pinTime.AddSeconds(6)) &&
+    !HandoffCore.ConfirmedWear(EarReading.Unknown, [held with { Ear = Ear.One, SameEarbuds = false }], pinTime));
+var strictPin = new HandoffCore(new Config().HandoffSettings());
+strictPin.Tick(pinInput with { Now = pinTime, Peers = [] });
+strictPin.Pinned = true;
+var calling = pinInput with { Peers = [pinPeer with { Call = true }] };
+Check("Windows pins outrank a call, and an unpinned holder still needs wear to yield",
+    strictPin.Tick(calling).Count == 0 && strictPin.Pinned &&
+    strictPin.Tick(calling with { Ear = EarReading.Unknown }).Count == 0);
+strictPin.Pinned = false;
+Check("Unpin lets a worn Windows pair yield to the call",
+    !strictPin.Tick(calling with { Ear = EarReading.Unknown }).OfType<HandoffAction.Release>().Any() &&
+    strictPin.Tick(calling).OfType<HandoffAction.Release>().Any());
+Check("A known remote pin holds both manual and automatic Windows claims",
+    !strictEar.ManualClaim(pinTime, "phone").OfType<HandoffAction.Claim>().Any() &&
+    !new HandoffCore(new Config().HandoffSettings()).Tick(trying with { InCall = true, RemotePin = "phone" }).OfType<HandoffAction.Claim>().Any());
+foreach (bool releaseArrivesFirst in new[] { true, false })
+{
+    var stray = new HandoffCore(new Config().HandoffSettings());
+    var requesting = pinPeer with { SeenAt = pinTime.AddSeconds(3), PlayingSince = pinTime };
+    var strayAt = pinTime.AddSeconds(2);
+    var releaseAt = strayAt.AddSeconds(releaseArrivesFirst ? -1 : 1);
+    var input = new HandoffInput(strayAt, false, worn, true, false, [requesting], null,
+        ConfirmedReleaseAt: releaseArrivesFirst ? releaseAt : null);
+    var actions = stray.Tick(input);
+    if (!releaseArrivesFirst) actions = stray.Tick(input with { Now = releaseAt, ConfirmedReleaseAt = releaseAt });
+    Check($"A worn idle Windows stray connection yields, release arrives first = {releaseArrivesFirst}",
+        actions.OfType<HandoffAction.Release>().SingleOrDefault()?.To == "phone");
+}
+var releaseStatus = new Status("phone", 1700000000000, 8, false, Ear.Both, false, Prof: "airpods");
+var releaseFrame = new ClipItem("release-test", "phone", HandoffRelease.AirPods, "application/octet-stream", releaseStatus.Ts,
+    Proto.Encode(releaseStatus, "test-secret"));
+Check("Release contract rejects stale or misdirected notices and requires both authenticated identities to match",
+    HandoffRelease.Decode(releaseFrame, "pc", "test-secret", releaseStatus.Ts, 0) == releaseStatus &&
+    HandoffRelease.Decode(releaseFrame with { Dev = "mac" }, "pc", "test-secret", releaseStatus.Ts, 0) == null &&
+    HandoffRelease.Decode(releaseFrame with { To = "pc" }, "pc", "test-secret", releaseStatus.Ts, 0) == null &&
+    HandoffRelease.Decode(releaseFrame, "pc", "test-secret", releaseStatus.Ts + 5001, 0) == null &&
+    HandoffRelease.Decode(releaseFrame, "pc", "bad-secret", releaseStatus.Ts, 0) == null);
+var budsReleaseFrame = releaseFrame with { Kind = HandoffRelease.Buds, To = "pc", Data = Proto.Encode(releaseStatus with { Prof = "buds" }, "test-secret") };
+Check("A Buds release is addressed only to the next owner",
+    HandoffRelease.Decode(budsReleaseFrame, "pc", "test-secret", releaseStatus.Ts, 0) != null &&
+    HandoffRelease.Decode(budsReleaseFrame, "tab", "test-secret", releaseStatus.Ts, 0) == null);
+
 var s = new Status("mac", 1700000000000, 7, true, Ear.Both, false);
 var casePeer = new[] { "mac" };
 var sharedBuds = new EarbudSelection("buds", 1000);
@@ -160,6 +342,22 @@ Check("Windows reserved download names are escaped", FileCrypt.SafeName("folder/
         n => progress = n).Result && progress == bytes.Length);
     Check("clipboard file preserves batch", fileGot.Task.Wait(3000) && fileGot.Task.Result.Item1.After == batch &&
         fileGot.Task.Result.Item2 is string copiedPath && File.ReadAllBytes(copiedPath).SequenceEqual(bytes));
+    long portalBytes = 0;
+    server.AcceptPortalFile = (it, from, size) => it.To == "wb" && PortalProtocol.ValidId(it.Id) &&
+        EdgeRoute.TryParse(it.After, out _) && size == bytes.Length
+        ? new ClipTcp.IncomingFile(Path.Combine(dir, "portal.part"), default, n => portalBytes = n) : null;
+    fileGot = new TaskCompletionSource<(ClipItem, string?)>();
+    var portalFile = ClipCodec.Encode(new ClipItem(portalId, "wa", "file", "application/octet-stream", Proto.NowMs(), meta, "wb", "edge:R:0.75"), "k")!;
+    Check("Portal uses the ordinary encrypted file stream with a separate route", client.SendFile(src, portalFile, portalId, System.Net.IPAddress.Loopback).Result &&
+        fileGot.Task.Wait(3000) && fileGot.Task.Result is ({ Kind: "file", After: "edge:R:0.75" }, string portalPath) &&
+        File.ReadAllBytes(portalPath).SequenceEqual(bytes) && portalBytes == bytes.Length);
+    using var stopPortal = new CancellationTokenSource();
+    var cancelledPath = Path.Combine(dir, "cancelled.part");
+    server.AcceptPortalFile = (_, _, _) => new ClipTcp.IncomingFile(cancelledPath, stopPortal.Token, _ => stopPortal.Cancel());
+    fileGot = new TaskCompletionSource<(ClipItem, string?)>();
+    client.SendFile(src, portalFile, portalId, System.Net.IPAddress.Loopback).Wait();
+    Check("Portal receiver cancellation aborts and removes an incomplete stream", fileGot.Task.Wait(3000) &&
+        fileGot.Task.Result.Item2 == null && !File.Exists(cancelledPath));
     var invalidBatch = ClipCodec.Encode(new ClipItem("f5", "wa", "clip-file", "application/octet-stream",
         Proto.NowMs(), meta, "wb", "not-a-uuid"), "k")!;
     fileGot = new TaskCompletionSource<(ClipItem, string?)>();

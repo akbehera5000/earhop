@@ -111,6 +111,28 @@ sealed class BtAudio
 {
     public string NameFilter = "Buds2 Pro";
 
+    // The default route can lag behind endpoint activation. A shared stream can be opened without
+    // starting it or changing the default endpoint, volume, or playback on another output.
+    public string SelectedRoute(bool call)
+    {
+        try
+        {
+            using var en = new MMDeviceEnumerator();
+            using var endpoint = en.GetDefaultAudioEndpoint(DataFlow.Render, call ? Role.Communications : Role.Multimedia);
+            if (endpoint.State != DeviceState.Active ||
+                !endpoint.FriendlyName.Contains(NameFilter, StringComparison.OrdinalIgnoreCase)) return "other output";
+            using var client = endpoint.AudioClient;
+            var format = client.MixFormat;
+            if (!call && format.Channels != 2) return "non-stereo output";
+            client.Initialize(AudioClientShareMode.Shared, AudioClientStreamFlags.None, 0, 0, format, Guid.Empty);
+            return call ? "call output" : "stereo output";
+        }
+        catch (Exception e) when (e is COMException or InvalidOperationException or InvalidCastException)
+        {
+            return "output unavailable";
+        }
+    }
+
     // A new enumerator for every call: claims and releases run on worker threads, the owner check on the UI thread, and
     // Core Audio objects must not cross apartments.
     private IEnumerable<MMDevice> Endpoints(DeviceState states)
@@ -145,7 +167,13 @@ sealed class BtAudio
     }
 
     /// <summary>Whether any endpoint of the earbuds is known to Windows (they were paired here).</summary>
-    public bool Known() => Endpoints(DeviceState.Active | DeviceState.Unplugged | DeviceState.Disabled).Any();
+    public bool Known()
+    {
+        using var endpoints = Endpoints(DeviceState.All).GetEnumerator();
+        if (!endpoints.MoveNext()) return false;
+        endpoints.Current.Dispose();
+        return true;
+    }
 
     /// <summary>Asks the Bluetooth audio driver to connect the earbuds. Returns how many endpoints accepted it. Asks the
     /// music (render) endpoints first and the hands-free ones too when none accepted. Endpoints of earbuds that are on
@@ -194,17 +222,20 @@ sealed class BtAudio
             var paths = KsDirect.Interfaces(address, NameFilter);
             if (paths.Count == 0) Log.Write($"bt: no Bluetooth audio driver interface for \"{NameFilter}\" yet (are they paired with this PC?)");
             int sent = 0;
+            int attempted = 0;
             foreach (var p in paths)
             {
-                int err = KsDirect.Send(p, id);
                 bool music = !p.Contains("bthhfenum", StringComparison.OrdinalIgnoreCase) && !p.Contains("hfp", StringComparison.OrdinalIgnoreCase);
+                if (id == Ks.OneshotReconnect && music != render) continue;
+                attempted++;
+                int err = KsDirect.Send(p, id);
                 string kind = music ? "music" : "headset";
                 if (err == 0) sent++;
                 else Log.Write($"bt: {what} ({kind}) refused by the driver, error {err}");
             }
             if (sent > 0 || paths.Count > 0)
             {
-                Log.Write($"bt: {what} sent to {sent} of {paths.Count} audio interface(s)");
+                Log.Write($"bt: {what} sent to {sent} of {attempted} audio interface(s)");
                 return sent;
             }
         }

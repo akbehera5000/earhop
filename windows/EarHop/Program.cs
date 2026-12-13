@@ -12,8 +12,26 @@ static class Program
     static void Main(string[] args)
     {
         if (args.Length > 0 && args[0] == "--kstest") { KsTest(); return; }
+        if (args.Contains("--route-check"))
+        {
+            Config.ReadOnly = true;
+            Log.ToFile = false;
+            var config = Config.Load();
+            foreach (var (profile, filter) in new[] { ("airpods", config.AirPodsName), ("buds", config.BudsName) })
+            {
+                var audio = new BtAudio { NameFilter = filter };
+                bool connected = audio.Connected();
+                Console.WriteLine($"{profile}: paired {audio.Known()}, connected {connected}, {audio.SelectedRoute(false)}");
+            }
+            return;
+        }
         if (args.Contains("--uninstall")) { Application.EnableVisualStyles(); Installer.Uninstall(args.Contains("--quiet")); return; }
-        if (Installer.IsSetup(args)) { Installer.RunSetup(); return; }
+        if (Installer.IsSetup(args))
+        {
+            if (args.Contains("--install") && args.Contains("--quiet")) Environment.ExitCode = Installer.RunQuietSetup(args.Contains("--enable-portal"));
+            else Installer.RunSetup();
+            return;
+        }
         var files = args.Where(a => !a.StartsWith("--")).ToList();
         bool preview = args.Contains("--preview");
         using var single = new Mutex(true, preview ? MutexName + "-preview" : MutexName, out bool first);
@@ -30,7 +48,8 @@ static class Program
         Application.ThreadException += (_, e) => Log.Write($"crash (UI): {e.Exception}");
         AppDomain.CurrentDomain.UnhandledException += (_, e) => Log.Write($"crash: {e.ExceptionObject}");
         if (preview) { Config.ReadOnly = true; Log.ToFile = false; }
-        var app = new TrayApp(preview ? new Config { StartAtLogin = false } : Config.Load(), preview);
+        var app = new TrayApp(preview ? new Config { StartAtLogin = false } : Config.Load(), preview,
+                              atLogin: args.Contains("--at-login"));
         if (files.Count > 0) SynchronizationContext.Current?.Post(_ => PipeServer.Deliver(files), null);
         if (args.FirstOrDefault(a => a.StartsWith("--settings=")) is string page)
             SynchronizationContext.Current?.Post(_ => app.ShowSettings(page["--settings=".Length..]), null);
@@ -127,7 +146,7 @@ static class Startup
         {
             using var k = Registry.CurrentUser.OpenSubKey(Key, true);
             if (k == null) return;
-            if (on && Environment.ProcessPath is string exe) k.SetValue("EarHop", $"\"{exe}\" --background");
+            if (on && Environment.ProcessPath is string exe) k.SetValue("EarHop", $"\"{exe}\" --background --at-login");
             else if (!on && k.GetValue("EarHop") != null) k.DeleteValue("EarHop");
         }
         catch (Exception e) { Log.Write($"startup: {e.Message}"); }

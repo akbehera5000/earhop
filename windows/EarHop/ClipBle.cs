@@ -102,7 +102,7 @@ sealed class ClipBle : IDisposable
 
     /// <summary>Sends a frame to each device over Bluetooth, each on its own queue. A device that cannot be reached
     /// (or is resting after failures) goes to onFail, which sends it over Wi-Fi instead.</summary>
-    public void Send(byte[] frame, IEnumerable<(string Dev, ulong Address)> peers, bool urgent, Action<string> onFail)
+    public void Send(byte[] frame, IEnumerable<(string Dev, ulong Address)> peers, bool urgent, Action<string> onFail, Func<bool>? current = null)
     {
         uint tag = BitConverter.ToUInt32(RandomNumberGenerator.GetBytes(4));
         foreach (var (dev, address) in peers)
@@ -124,6 +124,7 @@ sealed class ClipBle : IDisposable
                 await q.WaitAsync();
                 try
                 {
+                    if (current?.Invoke() == false) return;
                     var (ok, why) = await SendOne(a, frame, tag);
                     bool pairing = !ok && why.StartsWith("not paired");
                     Log.Write($"clip: Bluetooth send to {d} {(ok ? "done" : $"failed ({why})")}");

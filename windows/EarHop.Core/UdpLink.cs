@@ -171,6 +171,14 @@ public sealed class UdpLink : IDisposable
         }
     }
 
+    public bool IsPeerAddress(string device, IPAddress address)
+    {
+        if (address.IsIPv4MappedToIPv6) address = address.MapToIPv4();
+        lock (gate)
+            return heardAt.TryGetValue(device, out var addresses) && addresses.TryGetValue(address, out var at) &&
+                DateTime.UtcNow - at < TimeSpan.FromMinutes(10);
+    }
+
     public void Dispose() { var r = recv; recv = null; Thread.Sleep(0); try { r?.Client.Shutdown(SocketShutdown.Both); } catch (SocketException) { } r?.Dispose(); send.Dispose(); }
 }
 

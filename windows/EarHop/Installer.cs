@@ -37,6 +37,15 @@ static class Installer
 
     // MARK: setup window
 
+    public static int RunQuietSetup(bool enablePortal)
+    {
+        string? error = Install(startAtLogin: true, desktopShortcut: File.Exists(DesktopLink), enablePortal);
+        if (error != null) return 1;
+        try { Process.Start(new ProcessStartInfo(Exe, "--background") { UseShellExecute = false, WindowStyle = ProcessWindowStyle.Hidden }); return 0; }
+        catch (Exception e) when (e is System.ComponentModel.Win32Exception or InvalidOperationException)
+        { Log.Write($"setup: background launch failed ({e.GetType().Name})"); return 1; }
+    }
+
     public static void RunSetup()
     {
         var app = new System.Windows.Application { ShutdownMode = ShutdownMode.OnMainWindowClose };
@@ -65,7 +74,7 @@ static class Installer
             : installed ? $"EarHop {oldVersion} is installed. This updates it to {TrayApp.Version}. Your devices, secret and settings stay."
             : "Your earbuds follow whichever device starts playing, and the clipboard travels between your devices.", 13, "Text2", wrap: true));
         var startup = Kit.Toggle(true, _ => { });
-        var desktop = Kit.Toggle(false, _ => { });
+        var desktop = Kit.Toggle(File.Exists(DesktopLink), _ => { });
         var opts = new StackPanel { Margin = new Thickness(0, 18, 0, 0) };
         opts.Children.Add(Kit.Row("", "Start EarHop when I sign in", null, startup));
         opts.Children.Add(Kit.Row("", "Shortcut on the desktop", null, desktop));
@@ -110,7 +119,7 @@ static class Installer
     }
 
     /// <summary>Copies the app, writes the shortcuts and the Installed apps entry. Returns an error text, or null.</summary>
-    private static string? Install(bool startAtLogin, bool desktopShortcut)
+    private static string? Install(bool startAtLogin, bool desktopShortcut, bool enablePortal = false)
     {
         try
         {
@@ -144,6 +153,7 @@ static class Installer
             // Start at login follows the app's own setting; the installed app writes the Run key with its own path.
             var cfg = Config.Load();
             cfg.StartAtLogin = startAtLogin;
+            if (enablePortal) cfg.EdgeSharing = true;
             cfg.Save();
             Startup.Apply(false); // the Run key is written again by the installed EarHop, pointing at it
             Log.Write($"setup: installed {TrayApp.Version} in {Dir}");

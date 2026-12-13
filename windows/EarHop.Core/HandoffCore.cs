@@ -42,7 +42,7 @@ public static class PhaseText
 public abstract record HandoffAction
 {
     public sealed record Claim(string Reason, bool Manual) : HandoffAction;
-    public sealed record Release(string Reason) : HandoffAction;
+    public sealed record Release(string Reason, string? To = null) : HandoffAction;
     public sealed record Pause(string Reason) : HandoffAction;
     public sealed record Resume(string Reason) : HandoffAction;
     public sealed record Info(string Text) : HandoffAction;
@@ -51,7 +51,7 @@ public abstract record HandoffAction
 
 public sealed record HandoffPeer(string Name, bool Playing, Ear Ear, bool Owner, bool Call, DateTime SeenAt,
                                  DateTime? PlayingSince, DateTime? LastPlayingAt, bool Att = false,
-                                 bool SameEarbuds = true);
+                                 bool SameEarbuds = true, DateTime? ReportAt = null);
 
 public sealed class HandoffSettings
 {
@@ -69,12 +69,14 @@ public sealed class HandoffSettings
     public double SafeModeSeconds = 120;
     /// <summary>When false, an unknown ear state counts as "in" for claims.</summary>
     public bool RequireEar = true;
+    public bool ConfirmHandoffWear;
     /// <summary>A busy microphone counts as a call only while this device also plays.</summary>
     public bool CallNeedsPlaying = true;
 }
 
 public sealed record HandoffInput(DateTime Now, bool Playing, EarReading Ear, bool Owner, bool InCall, List<HandoffPeer> Peers,
-                                  string? Gate, bool OnSpeaker = false, bool Attention = false);
+                                  string? Gate, bool OnSpeaker = false, bool Attention = false, string? RemotePin = null,
+                                  DateTime? ConfirmedReleaseAt = null);
 
 /// <summary>Pause and resume on ear removal (EarPolicy in HandoffCore.swift). Only trusted readings count.</summary>
 public sealed class EarPolicy
@@ -93,7 +95,7 @@ public sealed class EarPolicy
 
     public static bool IsOut(Ear e, bool pauseOnOne) => e == Ear.None || (pauseOnOne && e == Ear.One);
 
-    public Act Update(DateTime now, EarReading reading, bool playing, bool owner, bool pauseOnOne, double resumeWithin)
+    public Act Update(DateTime now, EarReading reading, bool playing, bool owner, bool pauseOnOne, double resumeWithin, bool holdResume = false)
     {
         if (playing) LastPlayingAt = now;
         var ear = reading.Trusted ? reading.Ear : Ear.Unknown;
@@ -117,7 +119,7 @@ public sealed class EarPolicy
             if ((now - at).TotalSeconds > resumeWithin) { PausedAt = null; return Act.Expired; }
             if (ear == Ear.None) PausedFromNone = true;
             bool back = PausedFromNone ? (ear == Ear.One || ear == Ear.Both) : ear == Ear.Both;
-            if (back)
+            if (back && !holdResume)
             {
                 PausedAt = null;
                 bool trustKey = PausedByKey;
@@ -143,6 +145,7 @@ public sealed class HandoffCore
     public int Failures { get; private set; }
     public string? HoldReason { get; private set; }
     public bool ClaimBlocked { get; private set; }
+    public bool Pinned { get; set; }
     public EarPolicy Ears { get; } = new();
 
     private DateTime? playingSince;
@@ -163,6 +166,7 @@ public sealed class HandoffCore
     private HashSet<string> peerOwners = new();
     private DateTime peerLetGoAt = DateTime.MinValue;
     private DateTime safeSince = DateTime.MinValue;
+    private DateTime? wearResumeSettleSince;
 
     public HandoffCore(HandoffSettings settings) { Settings = settings; }
 
@@ -173,8 +177,16 @@ public sealed class HandoffCore
     private bool EarIn(EarReading r) => r.Ear == Ear.Both || r.Ear == Ear.One || (!Settings.RequireEar && r.Ear == Ear.Unknown);
 
     // Worn, for taking the earbuds: with no reading here, the device holding the same earbuds knows (as in HandoffCore.swift).
-    private bool EarInForClaim(HandoffInput i, List<HandoffPeer> fresh) =>
-        EarIn(i.Ear) || (i.Ear.Ear == Ear.Unknown && fresh.Any(p => p.Owner && p.SameEarbuds && (p.Ear == Ear.Both || p.Ear == Ear.One)));
+    private static bool Worn(Ear ear) => ear is Ear.Both or Ear.One;
+    public static bool ConfirmedWear(EarReading local, IEnumerable<HandoffPeer> peers, DateTime now)
+    {
+        var holders = peers.Where(p => p.Owner && p.SameEarbuds && Sec(now, p.ReportAt ?? p.SeenAt) < 5).ToArray();
+        return holders.Length == 0 ? local.Trusted && Worn(local.Ear) : holders.All(p => Worn(p.Ear));
+    }
+
+    private bool EarInForClaim(HandoffInput i, List<HandoffPeer> fresh) => Settings.ConfirmHandoffWear
+        ? ConfirmedWear(i.Ear, fresh, i.Now)
+        : EarIn(i.Ear) || (i.Ear.Ear == Ear.Unknown && fresh.Any(p => p.Owner && p.SameEarbuds && Worn(p.Ear)));
 
     private double CooldownNow => Settings.Cooldown * Math.Pow(2, Math.Min(Failures, 3));
 
@@ -189,12 +201,13 @@ public sealed class HandoffCore
         return new() { new HandoffAction.Claim(reason, manual) };
     }
 
-    private List<HandoffAction> StartRelease(string reason, DateTime now)
+    private List<HandoffAction> StartRelease(string reason, DateTime now, string? to = null)
     {
         if (Pending != null) return new();
+        Pinned = false;
         lastHandoff = now;
         if (Settings.Live) { Pending = PendingKind.Release; Block(now); lastReleaseAt = now; }
-        return new() { new HandoffAction.Release(reason) };
+        return new() { new HandoffAction.Release(reason, to) };
     }
 
     private HandoffAction DoPause(string reason, DateTime now) { lastPauseAt = now; return new HandoffAction.Pause(reason); }
@@ -205,7 +218,8 @@ public sealed class HandoffCore
         return new() { DoPause(reason, now) };
     }
 
-    public List<HandoffAction> ManualClaim(DateTime now) => StartClaim("manual", true, now);
+    public List<HandoffAction> ManualClaim(DateTime now, string? remotePin = null) => remotePin == null
+        ? StartClaim("manual", true, now) : new() { new HandoffAction.Info($"earbuds pinned to {remotePin}") };
     public List<HandoffAction> ManualRelease(DateTime now) => StartRelease("manual", now);
 
     public List<HandoffAction> ClaimFinished(bool ok, bool manual, string? failure, DateTime now)
@@ -237,6 +251,13 @@ public sealed class HandoffCore
         lastReleaseAt = now;
     }
 
+    public void ClaimCancelled(DateTime now)
+    {
+        if (Pending != PendingKind.Claim) return;
+        Pending = null;
+        lastHandoff = now;
+    }
+
     public void ClearSafeMode() { SafeMode = false; Failures = 0; }
 
     /// <summary>What this device tells the others: right after it let go or lost the earbuds, never "playing".</summary>
@@ -259,9 +280,12 @@ public sealed class HandoffCore
         bool playedJustNow = i.Playing || Sec(now, lastLocalPlayingAt) < 1.5;
         if (ClaimBlocked && !i.Playing && Sec(now, lastLocalPlayingAt) >= 2 && Sec(now, blockedAt) >= 4) ClaimBlocked = false;
         if (i.Playing) { lastLocalPlayingAt = now; playingSince ??= now; } else playingSince = null;
-        if (i.Ear.Ear == Ear.None) earOutSince ??= now; else earOutSince = null;
-        if (i.Owner) ownerSince ??= now; else ownerSince = null;
-        var fresh = i.Peers.Where(p => Sec(now, p.SeenAt) < 5).ToList();
+        if (i.Owner && i.Ear.Trusted && i.Ear.Ear == Ear.None) earOutSince ??= now; else earOutSince = null;
+        if (i.Owner) ownerSince ??= now;
+        else { ownerSince = null; Pinned = false; }
+        var fresh = i.Peers.Where(p => Settings.ConfirmHandoffWear
+            ? p.SameEarbuds && Sec(now, p.ReportAt ?? p.SeenAt) < 5
+            : Sec(now, p.SeenAt) < 5).ToList();
         var ownersNow = fresh.Where(p => p.Owner).Select(p => p.Name).ToHashSet();
         if (peerOwners.Except(ownersNow).Any(n => fresh.Any(p => p.Name == n))) peerLetGoAt = now;
         peerOwners = ownersNow;
@@ -280,10 +304,17 @@ public sealed class HandoffCore
         }
         bool cooled = Sec(now, lastHandoff) >= CooldownNow;
         inCallPhase = false;
+        if (!i.Owner && i.RemotePin is { } pin)
+        {
+            HoldReason = $"earbuds pinned to {pin}";
+            return output;
+        }
 
         // A call anywhere gets the earbuds. The device with the call has priority.
-        var cp = fresh.FirstOrDefault(p => p.Call);
-        if (cp != null && !i.InCall)
+        bool localWear = i.Ear.Trusted && Worn(i.Ear.Ear);
+        bool mayYield = !Settings.ConfirmHandoffWear || localWear;
+        var cp = fresh.FirstOrDefault(p => p.Call && (!Settings.ConfirmHandoffWear || p.SameEarbuds));
+        if (cp != null && !i.InCall && (!i.Owner || !Settings.ConfirmHandoffWear || (!Pinned && mayYield)))
         {
             inCallPhase = true;
             Ears.Clear();
@@ -292,7 +323,7 @@ public sealed class HandoffCore
             {
                 yieldedForCall = cp.Name;
                 if (i.Playing) output.AddRange(PauseBeforeRelease($"call on {cp.Name}", now));
-                output.AddRange(StartRelease($"call on {cp.Name}", now));
+                output.AddRange(StartRelease($"call on {cp.Name}", now, cp.Name));
             }
             return output;
         }
@@ -303,12 +334,21 @@ public sealed class HandoffCore
             Ears.Clear();
             HoldReason = null;
             if (!i.Owner && (i.Playing || !Settings.CallNeedsPlaying) && cooled && Pending == null && !SafeMode && !ClaimBlocked
-                && i.Gate == null && EarInForClaim(i, fresh))
+                && (Settings.ConfirmHandoffWear || i.Gate == null) && EarInForClaim(i, fresh))
                 output.AddRange(StartClaim("call here", false, now));
             return output;
         }
 
-        switch (Ears.Update(now, i.Ear, i.Playing, i.Owner, Settings.PauseWhenOneOut, Settings.ResumeWithin))
+        bool holdResume = false;
+        bool wearBack = localWear && (Ears.PausedFromNone || i.Ear.Ear == Ear.Both);
+        if (Settings.ConfirmHandoffWear && i.Owner && !Pinned && Ears.Waiting && wearBack && fresh.Count > 0)
+        {
+            wearResumeSettleSince ??= now;
+            holdResume = Pending == PendingKind.Release || Sec(now, wearResumeSettleSince.Value) < 2.5 ||
+                fresh.Any(p => !p.Owner && p.Playing && p.PlayingSince > ownerSince);
+        }
+        else wearResumeSettleSince = null;
+        switch (Ears.Update(now, i.Ear, i.Playing, i.Owner, Settings.PauseWhenOneOut, Settings.ResumeWithin, holdResume))
         {
             case EarPolicy.Act.Pause: output.Add(DoPause($"earbud removed ({i.Ear.Summary})", now)); break;
             case EarPolicy.Act.RemovedAlreadyStopped: output.Add(new HandoffAction.Info("earbud removed, playback already stopped, will resume when back")); break;
@@ -372,41 +412,46 @@ public sealed class HandoffCore
             else output.AddRange(StartClaim("playing here", false, now));
             return output;
         }
+        if (i.Owner && Pinned) return output;
         if (i.Owner && cooled && Pending == null && earOutSince is DateTime eo && Sec(now, eo) >= Settings.ReleaseAfterOut
             && (!i.OnSpeaker || Sec(now, lastLocalPlayingAt) >= Settings.ReleaseAfterOut))
         {
             output.AddRange(StartRelease("out of ears", now));
             return output;
         }
+        if (!mayYield) return output;
         if (i.Owner && cooled && Pending == null && i.Playing && playingSince is DateTime mine2)
         {
-            var taker = fresh.FirstOrDefault(p => !p.Owner && p.Playing && p.Ear != Ear.None
+            var taker = fresh.FirstOrDefault(p => !p.Owner && p.Playing && (Settings.ConfirmHandoffWear || p.Ear != Ear.None)
                 && p.PlayingSince is DateTime s && Sec(now, s) >= relNeed
                 && ((s > mine2.AddSeconds(1) && s > (ownerSince ?? DateTime.MinValue))
                     || (Settings.FollowAttention && p.Att && !i.Attention)));
             if (taker != null)
             {
                 output.AddRange(PauseBeforeRelease($"{taker.Name} started playing", now));
-                output.AddRange(StartRelease($"{taker.Name} started playing", now));
+                output.AddRange(StartRelease($"{taker.Name} started playing", now, taker.Name));
                 return output;
             }
         }
-        if (i.Owner && strayOwner && Pending == null && !i.Playing && ownerSince is DateTime os && Sec(now, os) < 20)
+        bool lateRelease = Settings.ConfirmHandoffWear && i.ConfirmedReleaseAt is DateTime released &&
+            ownerSince is DateTime joined && Sec(now, released) < 5 && Math.Abs(Sec(released, joined)) < 5 &&
+            Sec(joined, claimStartedAt) >= 30;
+        if (i.Owner && (strayOwner || lateRelease) && Pending == null && !i.Playing && ownerSince is DateTime os && Sec(now, os) < 20)
         {
-            var taker = fresh.FirstOrDefault(p => !p.Owner && p.Playing && p.Ear != Ear.None
-                && p.PlayingSince is DateTime s && Sec(now, s) >= relNeed);
+            var taker = fresh.FirstOrDefault(p => !p.Owner && p.Playing && (Settings.ConfirmHandoffWear || p.Ear != Ear.None)
+                && p.PlayingSince is DateTime s && Sec(now, s) >= relNeed && (!Settings.ConfirmHandoffWear || s <= os));
             if (taker != null)
             {
                 strayOwner = false;
-                output.AddRange(StartRelease($"the earbuds came here by themselves while {taker.Name} was taking them", now));
+                output.AddRange(StartRelease($"the earbuds came here by themselves while {taker.Name} was taking them", now, taker.Name));
                 return output;
             }
         }
         if (i.Owner && cooled && Pending == null && !i.Playing && Sec(now, lastLocalPlayingAt) >= Settings.Quiet)
         {
-            var taker = fresh.FirstOrDefault(p => !p.Owner && p.Playing && p.Ear != Ear.None
+            var taker = fresh.FirstOrDefault(p => !p.Owner && p.Playing && (Settings.ConfirmHandoffWear || p.Ear != Ear.None)
                 && p.PlayingSince is DateTime since && Sec(now, since) >= relNeed && since > (ownerSince ?? DateTime.MinValue));
-            if (taker != null) output.AddRange(StartRelease($"{taker.Name} is playing", now));
+            if (taker != null) output.AddRange(StartRelease($"{taker.Name} is playing", now, taker.Name));
         }
         return output;
     }

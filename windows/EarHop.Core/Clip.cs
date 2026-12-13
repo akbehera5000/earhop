@@ -146,6 +146,7 @@ public sealed class Receipts
         lock (gate)
         {
             Entries = Entries.Where(kv => (now - kv.Value.SentAt).TotalSeconds < 600).ToDictionary(kv => kv.Key, kv => kv.Value);
+            if (Entries.TryGetValue(id, out var existing)) { existing.Targets.UnionWith(targets); return; }
             Entries[id] = new Entry { Targets = targets.ToHashSet(), SentAt = now };
         }
     }
@@ -159,6 +160,14 @@ public sealed class Receipts
             return true;
         }
     }
+
+    public bool Reject(string id, string dev)
+    {
+        lock (gate)
+            return Entries.TryGetValue(id, out var entry) && !entry.Delivered.Contains(dev) && entry.Targets.Remove(dev);
+    }
+
+    public void Forget(string id) { lock (gate) Entries.Remove(id); }
 
     public List<(string Id, List<string> Devs)> Due(DateTime now)
     {

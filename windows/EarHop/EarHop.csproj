@@ -13,7 +13,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <RootNamespace>EarHop.Win</RootNamespace>
     <AssemblyName>EarHop</AssemblyName>
-    <Version>1.4.6</Version>
+    <Version>1.4.13</Version>
     <Product>EarHop</Product>
     <ApplicationIcon>EarHop.ico</ApplicationIcon>
     <ApplicationManifest>app.manifest</ApplicationManifest>
@@ -29,6 +29,8 @@
     <ProjectReference Include="../EarHop.Core/EarHop.Core.csproj" />
     <!-- MIT licensed (github.com/naudio/NAudio): Core Audio sessions, peak meters and endpoints. -->
     <PackageReference Include="NAudio.Wasapi" Version="2.2.1" />
+    <!-- Managed FFmpeg bindings only. The optional WPods installation provides the native decoder. -->
+    <PackageReference Include="FFmpeg.AutoGen" Version="7.1.1" />
     <!-- MIT licensed (github.com/codebude/QRCoder): the pairing QR code on the Pairing page. -->
     <PackageReference Include="QRCoder" Version="1.6.0" />
   </ItemGroup>

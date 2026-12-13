@@ -50,7 +50,7 @@ sealed class BudsLink : IDisposable
     /// <summary>Call about once a second on the UI thread. Opens the channel only while the Buds are connected here.</summary>
     public void Update(bool owner, bool wanted)
     {
-        // A channel opened by a claim stays open while the earbuds come over (up to 20 s).
+        // Keep the status channel open through the bounded stereo route verification during a claim.
         if (!wanted || (!owner && DateTime.UtcNow > claimUntil))
         {
             if (socket != null || Status != "off") { Close(); Status = "off"; }
@@ -63,12 +63,12 @@ sealed class BudsLink : IDisposable
     }
 
     /// <summary>Finds the paired Buds in Windows (name contains the filter).</summary>
-    public static async Task<BluetoothDevice?> FindDevice(string filter)
+    public static async Task<BluetoothDevice?> FindDevice(string filter, CancellationToken stop = default)
     {
-        var all = await DeviceInformation.FindAllAsync(BluetoothDevice.GetDeviceSelectorFromPairingState(true));
+        var all = await DeviceInformation.FindAllAsync(BluetoothDevice.GetDeviceSelectorFromPairingState(true)).AsTask(stop);
         foreach (var d in all)
             if (d.Name.Contains(filter, StringComparison.OrdinalIgnoreCase))
-                return await BluetoothDevice.FromIdAsync(d.Id);
+                return await BluetoothDevice.FromIdAsync(d.Id).AsTask(stop);
         return null;
     }
 
@@ -76,44 +76,47 @@ sealed class BudsLink : IDisposable
     /// which Windows connects the audio profiles of a paired headset.</summary>
     private readonly SemaphoreSlim opening = new(1, 1);
 
-    public async Task<bool> OpenChannel(string why)
+    public async Task<bool> OpenChannel(string why, CancellationToken stop = default)
     {
-        if (why == "claim") claimUntil = DateTime.UtcNow.AddSeconds(20);
+        if (why == "claim") claimUntil = DateTime.UtcNow.AddSeconds(30);
         // One open at a time: the claim's open and the regular one ran together and the second failed with "Only one
         // usage of each socket address (protocol/network address/port) is normally permitted".
-        await opening.WaitAsync();
+        await opening.WaitAsync(stop);
         try
         {
             if (socket != null) return true;
             for (int tryNo = 1; ; tryNo++)
             {
-                var r = await OpenOnce(why);
+                var r = await OpenOnce(why, stop);
                 if (r != null) return r.Value;
                 if (tryNo >= 2) { Fail("the channel is still in use, will try again"); return false; }
-                await Task.Delay(1200); // the previous socket is still being released by Windows
+                await Task.Delay(1200, stop); // the previous socket is still being released by Windows
             }
         }
         finally { opening.Release(); }
     }
 
     /// <summary>One open. Null when the address was still in use (worth one more try after a moment).</summary>
-    private async Task<bool?> OpenOnce(string why)
+    private async Task<bool?> OpenOnce(string why, CancellationToken stop)
     {
+        StreamSocket? pending = null;
         try
         {
-            var dev = await FindDevice(NameFilter);
+            using var dev = await FindDevice(NameFilter, stop);
             if (dev == null) { Fail("the Buds are not paired with this PC"); return false; }
-            var svcs = await dev.GetRfcommServicesForIdAsync(RfcommServiceId.FromUuid(ServiceUuid), BluetoothCacheMode.Uncached);
+            var svcs = await dev.GetRfcommServicesForIdAsync(RfcommServiceId.FromUuid(ServiceUuid), BluetoothCacheMode.Cached).AsTask(stop);
             if (svcs.Services.Count == 0)
             {
-                svcs = await dev.GetRfcommServicesForIdAsync(RfcommServiceId.FromUuid(ServiceUuid), BluetoothCacheMode.Cached);
+                svcs = await dev.GetRfcommServicesForIdAsync(RfcommServiceId.FromUuid(ServiceUuid), BluetoothCacheMode.Uncached).AsTask(stop);
                 if (svcs.Services.Count == 0) { Fail($"service not found ({svcs.Error})"); return false; }
             }
-            var svc = svcs.Services[0];
-            var s = new StreamSocket();
-            await s.ConnectAsync(svc.ConnectionHostName, svc.ConnectionServiceName, SocketProtectionLevel.BluetoothEncryptionAllowNullAuthentication);
-            socket = s;
+            using var svc = svcs.Services[0];
+            var s = pending = new StreamSocket();
+            await s.ConnectAsync(svc.ConnectionHostName, svc.ConnectionServiceName, SocketProtectionLevel.BluetoothEncryptionAllowNullAuthentication).AsTask(stop);
+            stop.ThrowIfCancellationRequested();
             writer = new DataWriter(s.OutputStream);
+            socket = s;
+            pending = null;
             failures = 0;
             crc = new();
             connecting = false;
@@ -124,6 +127,7 @@ sealed class BudsLink : IDisposable
             _ = Task.Run(() => ReadLoop(s, token));
             return true;
         }
+        catch (OperationCanceledException) when (stop.IsCancellationRequested) { throw; }
         catch (Exception e) when ((uint)e.HResult == 0x80072740) // WSAEADDRINUSE
         {
             return null;
@@ -133,6 +137,7 @@ sealed class BudsLink : IDisposable
             Fail(e.Message.Trim());
             return false;
         }
+        finally { pending?.Dispose(); }
     }
 
     private async Task Connect() => await OpenChannel("Buds connected here");

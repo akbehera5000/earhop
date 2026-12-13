@@ -8,15 +8,15 @@ sealed class SendPicker : Form
 {
     private static SendPicker? current;
 
-    public static void Open(string title, List<string> devices, Action<string?> pick)
+    public static void Open(string title, List<string> devices, Action<string?> pick, bool allowAll = true)
     {
         current?.Close();
-        current = new SendPicker(title, devices, pick);
+        current = new SendPicker(title, devices, pick, allowAll);
         current.Show();
         current.Activate();
     }
 
-    private SendPicker(string title, List<string> devices, Action<string?> pick)
+    private SendPicker(string title, List<string> devices, Action<string?> pick, bool allowAll)
     {
         Text = "Send with EarHop";
         FormBorderStyle = FormBorderStyle.FixedDialog;
@@ -36,7 +36,7 @@ sealed class SendPicker : Form
         root.Controls.Add(new Label { Text = "Send to", Font = new Font("Segoe UI Semibold", 15f), AutoSize = true, Margin = new Padding(0, 0, 0, 2) });
         root.Controls.Add(new Label { Text = $"{title}, over Wi-Fi", ForeColor = SystemColors.GrayText, AutoSize = true, MaximumSize = new Size(420, 0), Margin = new Padding(0, 0, 0, 12) });
         var row = new FlowLayoutPanel { FlowDirection = FlowDirection.LeftToRight, AutoSize = true, WrapContents = true, MaximumSize = new Size(460, 0) };
-        var choices = (devices.Count > 1 ? new List<string?> { null } : new List<string?>()).Concat(devices.Select(d => (string?)d));
+        var choices = (allowAll && devices.Count > 1 ? new List<string?> { null } : new List<string?>()).Concat(devices.Select(d => (string?)d));
         foreach (var c in choices)
         {
             var b = new DeviceButton(c);
