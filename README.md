@@ -10,10 +10,9 @@ Your **AirPods Pro 2** or **Galaxy Buds2 Pro** jump to whichever device starts p
 Copy on your phone, paste on your PC. Send a photo from your Mac to your Android in a tap.
 **Free, open source, no cloud, no account.**
 
-[![Download for Mac](https://img.shields.io/badge/Download-Mac-9466FF?style=for-the-badge&logo=apple&logoColor=white)](https://github.com/akbehera5000/earhop/releases/download/v1.5.19/EarHop-Mac-1.5.19.dmg)
+[![Download for Mac](https://img.shields.io/badge/Download-Mac-9466FF?style=for-the-badge&logo=apple&logoColor=white)](https://github.com/akbehera5000/earhop/releases/latest)
 [![Download for Windows](https://img.shields.io/badge/Download-Windows-4D9EFF?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/akbehera5000/earhop/releases/download/v1.4.5/EarHop-Setup-1.4.6.exe)
-[![Download for Android](https://img.shields.io/badge/Download-Android-30D158?style=for-the-badge&logo=android&logoColor=white)](https://github.com/akbehera5000/earhop/releases/download/v1.5.19/EarHop-Android-1.5.19.apk)
-[![Download for Android tablets](https://img.shields.io/badge/Download-Tablet-30D158?style=for-the-badge&logo=android&logoColor=white)](https://github.com/akbehera5000/earhop/releases/download/v1.5.19/EarHop-Tablet-1.5.19.apk)
+[![Download for Android phones and tablets](https://img.shields.io/badge/Download-Android-30D158?style=for-the-badge&logo=android&logoColor=white)](https://github.com/akbehera5000/earhop/releases/latest)
 
 [![Latest release](https://img.shields.io/github/v/release/akbehera5000/earhop?label=latest&color=9466FF)](https://github.com/akbehera5000/earhop/releases/latest)
 ![Platforms](https://img.shields.io/badge/macOS%20%7C%20Windows%20%7C%20Android-supported-4D9EFF)
