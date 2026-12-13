@@ -197,6 +197,8 @@ sealed class Flyout : Window
         // Galaxy Buds controls (through the Buds' own channel while they are connected here).
         noiseSeg = Kit.Segmented(new[] { "Off", "ANC", "Ambient" }, -1, i => app.Buds.SetNoise(BudsProtocol.NoiseModes[i]));
         airPodsModes = Kit.Segmented(AirPodsModeLabels, -1, i => _ = app.AirPods.SetMode((AirPodsMode)(i + 1)));
+        var modesGrid = (UniformGrid1)airPodsModes.Child;
+        modesGrid.Rows = modesGrid.Columns = 2;
         touch = Kit.Toggle(true, v => app.Buds.SetTouch(v));
         // Folded into one line by default, so the flyout stays small; a click opens noise control, equalizer and touch.
         var ch = new StackPanel();
