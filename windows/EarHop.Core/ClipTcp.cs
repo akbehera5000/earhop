@@ -16,7 +16,10 @@ public sealed class ClipTcp : IDisposable
     private int open;
     public Func<IPAddress, bool> Allowed = _ => false;
     public Action<byte[]>? OnFrame;
+    public Action<byte[], IPAddress>? OnLanFrame;
     public Func<ClipItem, string?>? AcceptFile;
+    public sealed record IncomingFile(string Path, CancellationToken Stop, Action<long> Progress);
+    public Func<ClipItem, IPAddress, long, IncomingFile?>? AcceptPortalFile;
     public Action<ClipItem, string?>? OnFile;
     public string Secret = "";
     public bool Listening { get; private set; }
@@ -41,16 +44,18 @@ public sealed class ClipTcp : IDisposable
             TcpClient c;
             try { c = await l.AcceptTcpClientAsync(); } catch { Listening = false; return; }
             var from = ((IPEndPoint)c.Client.RemoteEndPoint!).Address;
-            if (!Allowed(from) || Interlocked.Increment(ref open) > 4) { if (Allowed(from)) Interlocked.Decrement(ref open); c.Dispose(); continue; }
-            _ = Task.Run(async () => { try { await Serve(c); } catch { } finally { Interlocked.Decrement(ref open); c.Dispose(); } });
+            if (!Allowed(from)) { c.Dispose(); continue; }
+            if (Interlocked.Increment(ref open) > 4) { Interlocked.Decrement(ref open); c.Dispose(); continue; }
+            _ = Task.Run(async () => { try { await Serve(c, from); } catch { } finally { Interlocked.Decrement(ref open); c.Dispose(); } });
         }
     }
 
-    private static async Task<byte[]?> Exactly(Stream s, int n, TimeSpan timeout)
+    private static async Task<byte[]?> Exactly(Stream s, int n, TimeSpan timeout, CancellationToken stop = default)
     {
         var buf = new byte[n];
         int got = 0;
-        using var cts = new CancellationTokenSource(timeout);
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(stop);
+        cts.CancelAfter(timeout);
         while (got < n)
         {
             int r = await s.ReadAsync(buf.AsMemory(got, n - got), cts.Token);
@@ -60,19 +65,19 @@ public sealed class ClipTcp : IDisposable
         return buf;
     }
 
-    private async Task Serve(TcpClient c)
+    private async Task Serve(TcpClient c, IPAddress from)
     {
         var s = c.GetStream();
         var head = await Exactly(s, 4, TimeSpan.FromSeconds(10));
         if (head == null) return;
-        if (head.AsSpan().SequenceEqual(FileCrypt.Magic)) { await ServeFile(s); return; }
+        if (head.AsSpan().SequenceEqual(FileCrypt.Magic)) { await ServeFile(s, from); return; }
         int len = FileCrypt.Int(head);
         if (len <= 0 || len > MaxFrame) return;
         var frame = await Exactly(s, len, TimeSpan.FromSeconds(30));
-        if (frame != null) OnFrame?.Invoke(frame);
+        if (frame != null) { OnFrame?.Invoke(frame); OnLanFrame?.Invoke(frame, from); }
     }
 
-    private async Task ServeFile(NetworkStream s)
+    private async Task ServeFile(NetworkStream s, IPAddress from)
     {
         var idle = TimeSpan.FromSeconds(30); // nothing for 30 s ends the transfer; data may flow as long as it needs
         var l = await Exactly(s, 4, idle);
@@ -82,7 +87,12 @@ public sealed class ClipTcp : IDisposable
         var h = await Exactly(s, hl, idle);
         if (h == null || ClipCodec.Decode(h, Secret) is not ClipItem item || item.Kind is not ("file" or "clip-file") ||
             (item.Kind == "clip-file" && !Guid.TryParseExact(item.After, "D", out _)) ||
-            FileSize(item.Data) is not long expected || AcceptFile?.Invoke(item) is not string dest) return;
+            FileSize(item.Data) is not long expected) return;
+        bool portal = PortalProtocol.IsFile(item);
+        var incoming = portal ? AcceptPortalFile?.Invoke(item, from, expected) : null;
+        string? dest = portal ? incoming?.Path : AcceptFile?.Invoke(item);
+        if (dest == null) return;
+        var stop = incoming?.Stop ?? default;
         bool ok = false, created = false;
         long bytes = 0;
         var secret = Secret;
@@ -93,15 +103,16 @@ public sealed class ClipTcp : IDisposable
                 created = true;
                 for (uint index = 0; ; index++)
                 {
-                    var rl = await Exactly(s, 4, idle);
+                    var rl = await Exactly(s, 4, idle, stop);
                     if (rl == null) break;
                     int n = FileCrypt.Int(rl);
-                    if (n == 0) { ok = bytes == expected; break; }
+                    if (n == 0) { ok = bytes == expected && !stop.IsCancellationRequested; break; }
                     if (n < 0 || n > FileCrypt.Chunk + 64) break;
-                    var r = await Exactly(s, n, idle);
+                    var r = await Exactly(s, n, idle, stop);
                     if (r == null || FileCrypt.Open(r, secret, item.Id, index) is not byte[] plain || plain.Length > expected - bytes) break;
-                    await output.WriteAsync(plain);
+                    await output.WriteAsync(plain, stop);
                     bytes += plain.Length;
+                    incoming?.Progress(bytes);
                 }
             }
         }

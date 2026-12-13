@@ -119,7 +119,7 @@ static class Kit
     public static bool Quiet;
     public static void SetSegment(Border seg, int index)
     {
-        if (seg.Child is not System.Windows.Controls.Primitives.UniformGrid g || index >= g.Children.Count) return;
+        if (seg.Child is not System.Windows.Controls.Primitives.UniformGrid g || index < -1 || index >= g.Children.Count) return;
         if (index < 0)
         {
             Quiet = true;

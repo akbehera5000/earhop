@@ -21,7 +21,12 @@ sealed partial class ClipSync : IDisposable
     private readonly Dictionary<string, DateTime> ackedAt = new();
     private readonly object gate = new();
     private readonly SynchronizationContext ui;
+    private readonly ClipboardInbox inbox = new();
+    private (ClipItem Item, byte[] Frame, HashSet<string> Sent, DateTime NextTry)? pendingAutomatic;
+    private volatile string? latestAutomaticId;
+    private long lastCopyStamp;
     private uint ownWrite;
+    private uint clipboardSequence = Native.GetClipboardSequenceNumber();
     public DateTime PausedUntil = DateTime.MinValue;
     private bool Paused => PausedUntil > DateTime.UtcNow;
     public Func<string> Diagnostics = () => "";
@@ -40,6 +45,7 @@ sealed partial class ClipSync : IDisposable
         this.link = link;
         ui = SynchronizationContext.Current ?? new SynchronizationContext();
         LoadFileHistory();
+        LoadPortalReceipts();
     }
 
     public Config Cfg { set { cfg = value; tcp.Secret = value.Secret; } }
@@ -48,12 +54,13 @@ sealed partial class ClipSync : IDisposable
     {
         tcp.Secret = cfg.Secret;
         tcp.Allowed = link.Allowed;
-        tcp.OnFrame = f => Receive(f);
+        tcp.OnLanFrame = (f, address) => Receive(f, fromBluetooth: false, address);
         tcp.AcceptFile = AcceptFile;
+        tcp.AcceptPortalFile = AcceptPortalFile;
         tcp.OnFile = (item, path) => ui.Post(_ => FileDone(item, path), null);
         tcp.Start();
         Ble.SelfName = cfg.DeviceName;
-        Ble.OnFrame = f => Receive(f);
+        Ble.OnFrame = f => Receive(f, fromBluetooth: true);
         _ = Ble.Start();
     }
 
@@ -79,11 +86,12 @@ sealed partial class ClipSync : IDisposable
 
     /// <summary>Sends a frame by the routing rule (ClipRoute): text and small messages over Bluetooth with Wi-Fi as each
     /// device's fallback, images over Wi-Fi. Returns the devices it went to and the links used.</summary>
-    private (List<string> Devs, string Via) Deliver(byte[] frame, string kind, ICollection<string>? only)
+    private (List<string> Devs, string Via) Deliver(byte[] frame, string kind, ICollection<string>? only, Func<bool>? current = null)
     {
         bool deviceControl = ClipRoute.IsDeviceControl(kind);
         if (deviceControl && only == null) only = DeviceControlPeers();
-        var wifi = Targets(only);
+        bool bluetoothOnly = ClipRoute.IsHandoffControl(kind) && cfg.BluetoothOnlyHandoff;
+        var wifi = bluetoothOnly ? new List<(string Dev, IPAddress Host)>() : Targets(only);
         var ble = BleTargets(only);
         var now = DateTime.UtcNow;
         var names = wifi.Select(t => t.Dev).Concat(ble.Select(p => p.Dev)).ToHashSet();
@@ -93,9 +101,9 @@ sealed partial class ClipSync : IDisposable
         {
             // One address per device is enough when it works; try the next ones only after a failure.
             var hosts = wifi.Where(t => t.Dev == dev).Select(t => t.Host).ToList();
-            if (hosts.Count > 0) _ = Task.Run(async () => { foreach (var h in hosts) if (await tcp.Send(frame, h)) break; });
+            if (hosts.Count > 0) _ = Task.Run(async () => { foreach (var h in hosts) if (current?.Invoke() == false || await tcp.Send(frame, h)) break; });
         }
-        if (route.Ble.Count > 0) Ble.Send(frame, ble.Where(p => route.Ble.Contains(p.Dev)).GroupBy(p => p.Dev).Select(g => g.First()), kind is "text" or "link" or "buds-release", ViaWifi);
+        if (route.Ble.Count > 0) Ble.Send(frame, ble.Where(p => route.Ble.Contains(p.Dev)).GroupBy(p => p.Dev).Select(g => g.First()), kind is "text" or "link" or HandoffRelease.Buds, ViaWifi, current);
         foreach (var d in route.Wifi) ViaWifi(d);
         var devs = route.Ble.Concat(route.Wifi).Distinct().ToList();
         string via = route.Ble.Count > 0 && route.Wifi.Count > 0 ? "Bluetooth and Wi-Fi" : route.Ble.Count > 0 ? "Bluetooth" : "Wi-Fi";
@@ -113,11 +121,24 @@ sealed partial class ClipSync : IDisposable
     /// <summary>Called twice a second: quiet retries for devices that did not confirm, and give-ups after 60 s.</summary>
     public void Tick()
     {
+        TickPortal();
         var now = DateTime.UtcNow;
+        ClipboardChanged();
+        if (pendingAutomatic is { } pending && pending.NextTry <= now)
+        {
+            if (!cfg.ClipSync || !cfg.ClipAuto || Proto.NowMs() - pending.Item.Ts >= ClipCodec.MaxAgeMs) DiscardAutomatic();
+            else if (!Paused)
+            {
+                pendingAutomatic = (pending.Item, pending.Frame, pending.Sent, now.AddSeconds(1));
+                TrySendCopy(pending.Item, pending.Frame, pending.Sent);
+            }
+        }
         foreach (var (id, devs) in Receipts.Due(now))
         {
             if (!outbox.TryGetValue(id, out var o)) continue;
-            Deliver(o.Frame, o.Kind, devs);
+            bool automatic = id == latestAutomaticId;
+            if (automatic && (Paused || !cfg.ClipSync || !cfg.ClipAuto)) continue;
+            Deliver(o.Frame, o.Kind, devs, automatic ? () => id == latestAutomaticId : null);
             Log.Write($"clip: no receipt from {string.Join(", ", devs)} yet, sending again");
         }
         foreach (var (id, o) in outbox.ToList())
@@ -134,10 +155,30 @@ sealed partial class ClipSync : IDisposable
     /// <summary>The clipboard changed (WM_CLIPBOARDUPDATE). Sends it when automatic sending is on.</summary>
     public void ClipboardChanged()
     {
+        if (!ObserveLocalCopy()) return;
         if (!cfg.ClipSync || !cfg.ClipAuto || Paused) return;
-        if (Native.GetClipboardSequenceNumber() == ownWrite) return;
         SendCurrent(false);
     }
+
+    private void DiscardAutomatic()
+    {
+        if (latestAutomaticId is { } previous) { Receipts.Forget(previous); outbox.Remove(previous); }
+        latestAutomaticId = null;
+        pendingAutomatic = null;
+    }
+
+    private bool ObserveLocalCopy()
+    {
+        uint sequence = Native.GetClipboardSequenceNumber();
+        if (sequence == clipboardSequence) return false;
+        clipboardSequence = sequence;
+        if (sequence == ownWrite) return false;
+        inbox.LocalCopy(Proto.NowMs());
+        DiscardAutomatic();
+        return true;
+    }
+
+    private long NextCopyStamp() => lastCopyStamp = Math.Max(Proto.NowMs(), lastCopyStamp + 1);
 
     /// <summary>"Send clipboard now" from the tray menu, also when automatic sending is off.</summary>
     public void SendNow()
@@ -167,7 +208,7 @@ sealed partial class ClipSync : IDisposable
                 if (!manual && cfg.ClipSkipPasswords && PasswordLike.Looks(t)) { Log.Write("clip: skipped text that looks like a password (Skip password-like text is on)"); return; }
                 var d = Encoding.UTF8.GetBytes(t);
                 if (d.Length > MaxText) { Log.Write($"clip: text too large to send ({d.Length} bytes)"); return; }
-                Send("text", "text/plain", d);
+                Send("text", "text/plain", d, manual);
             }
             else if (cfg.ClipImages && Clipboard.ContainsImage() && Clipboard.GetImage() is Image img)
             {
@@ -175,30 +216,43 @@ sealed partial class ClipSync : IDisposable
                 img.Save(ms, ImageFormat.Png);
                 img.Dispose();
                 if (ms.Length > MaxImage) { Log.Write($"clip: image too large to send ({ms.Length / 1024} KB)"); return; }
-                Send("image", "image/png", ms.ToArray());
+                Send("image", "image/png", ms.ToArray(), manual);
             }
             else if (manual) OnEvent?.Invoke("Nothing to send");
         }
         catch (ExternalException e) { Log.Write($"clip: could not read the clipboard ({e.Message})"); }
     }
 
-    private void Send(string kind, string mime, byte[] data)
+    private void Send(string kind, string mime, byte[] data, bool manual)
     {
-        var item = new ClipItem(ClipCodec.NewId(), cfg.DeviceName, kind, mime, Proto.NowMs(), data);
+        var item = new ClipItem(ClipCodec.NewId(), cfg.DeviceName, kind, mime, NextCopyStamp(), data,
+            After: kind == "text" ? inbox.LastIncomingId : "");
         if (ClipCodec.Encode(item, cfg.Secret) is not byte[] frame) return;
-        Remember(item.Id);
-        string what = kind == "text" ? $"text ({data.Length} bytes)" : $"image ({data.Length / 1024} KB)";
-        var (targets, via) = Deliver(frame, kind, null);
-        if (targets.Count == 0)
+        inbox.LocalCopy(item.Ts, item.Id);
+        if (!manual)
         {
-            Log.Write($"clip: {what} not sent, no other device in reach");
-            OnEvent?.Invoke("Not sent, no device in reach");
+            DiscardAutomatic();
+            latestAutomaticId = item.Id;
+            var sent = new HashSet<string>(StringComparer.Ordinal);
+            pendingAutomatic = (item, frame, sent, DateTime.UtcNow.AddSeconds(1));
+            if (!TrySendCopy(item, frame, sent)) OnEvent?.Invoke("Waiting for a device to reconnect");
             return;
         }
-        Log.Write($"clip: sent {what} to {string.Join(", ", targets)} over {via}");
+        if (!TrySendCopy(item, frame)) OnEvent?.Invoke("Not sent, no device in reach");
+    }
+
+    private bool TrySendCopy(ClipItem item, byte[] frame, HashSet<string>? sent = null)
+    {
+        var only = sent == null ? null : Devices().Where(device => !sent.Contains(device)).ToArray();
+        if (only is { Length: 0 }) return false;
+        var (targets, via) = Deliver(frame, item.Kind, only, sent == null ? null : () => item.Id == latestAutomaticId);
+        if (targets.Count == 0) return false;
+        sent?.UnionWith(targets);
+        Log.Write($"clip: sent {item.Kind} ({item.Data.Length} bytes) to {string.Join(", ", targets)} over {via}");
         Receipts.Track(item.Id, targets, DateTime.UtcNow);
-        outbox[item.Id] = (frame, kind, DateTime.UtcNow);
-        OnEvent?.Invoke($"Sent {(kind == "text" ? "text" : "an image")}");
+        outbox[item.Id] = (frame, item.Kind, DateTime.UtcNow);
+        OnEvent?.Invoke($"Sending {(item.Kind == "text" ? "text" : "an image")}");
+        return true;
     }
 
     /// <summary>Opens a web link on another device ("continue on").</summary>
@@ -235,14 +289,27 @@ sealed partial class ClipSync : IDisposable
         }
     }
 
-    private void Receive(byte[] frame)
+    private void Receive(byte[] frame, bool fromBluetooth, IPAddress? address = null)
     {
         if (ClipCodec.Decode(frame, cfg.Secret) is not ClipItem item) return;
+        if (ClipRoute.IsHandoffControl(item.Kind) && cfg.BluetoothOnlyHandoff && !fromBluetooth) return;
         bool content = item.Kind is "text" or "image" or "link";
         if (content && !(cfg.ClipSync && cfg.ClipReceive && !Paused)) return;
         if (item.Dev == cfg.DeviceName || !ClockGuard.Shared.Fresh(item.Dev, item.Ts, Proto.NowMs(), ClipCodec.MaxAgeMs)) return;
         if (item.To.Length > 0 && item.To != cfg.DeviceName) return;
+        if (PortalProtocol.IsControl(item.Kind))
+        {
+            if (fromBluetooth || address == null || !link.IsPeerAddress(item.Dev, address) || item.To != cfg.DeviceName ||
+                item.Mime != "application/octet-stream") return;
+            ui.Post(_ => ReceivePortal(item), null);
+            return;
+        }
         NameBook.Shared.Add(item.Dev);
+        if (item.Kind is "text" or "image")
+        {
+            ui.Post(_ => Apply(item, fromBluetooth), null);
+            return;
+        }
         bool dup;
         lock (gate)
         {
@@ -256,12 +323,19 @@ sealed partial class ClipSync : IDisposable
         }
         ui.Post(_ =>
         {
+            if (ClipRoute.IsHandoffControl(item.Kind) && cfg.BluetoothOnlyHandoff && !fromBluetooth) return;
             switch (item.Kind)
             {
                 case "ack":
                     var id = Encoding.UTF8.GetString(item.Data);
-                    ConfirmFile(id, item.Dev);
-                    if (Receipts.Ack(id, item.Dev)) Log.Write($"clip: {DeviceNames.Pretty(item.Dev)} confirmed {(outbox.TryGetValue(id, out var o) ? o.Kind : "a file")}");
+                    ConfirmFile(id, item.Dev, !fromBluetooth && address != null && item.To == cfg.DeviceName && link.IsPeerAddress(item.Dev, address));
+                    if (Receipts.Ack(id, item.Dev))
+                    {
+                        var name = DeviceNames.Pretty(item.Dev);
+                        string kind = outbox.TryGetValue(id, out var o) ? o.Kind : "copy";
+                        Log.Write($"clip: {name} confirmed {kind}");
+                        if (kind is "text" or "image") OnEvent?.Invoke($"Ready to paste on {name}");
+                    }
                     break;
                 case "diag-req":
                     Log.Write($"diag: {item.Dev} asked for diagnostics");
@@ -270,9 +344,19 @@ sealed partial class ClipSync : IDisposable
                 case "link":
                     OpenLink(item);
                     break;
-                case "text":
-                case "image":
-                    Apply(item);
+                case "clip-stale":
+                    if (Receipts.Reject(Encoding.UTF8.GetString(item.Data), item.Dev))
+                    {
+                        var name = DeviceNames.Pretty(item.Dev);
+                        Log.Write($"clip: {name} kept its newer clipboard");
+                        OnEvent?.Invoke($"Newer clipboard on {name}");
+                    }
+                    break;
+                case "clip-ping":
+                    if (item.To != cfg.DeviceName || item.Data.Length is < 16 or > 36) break;
+                    var token = Encoding.ASCII.GetString(item.Data);
+                    if (token.All(c => char.IsAsciiHexDigit(c) || c == '-'))
+                        SendControl("clip-pong", Encoding.ASCII.GetBytes($"{token}|{(fromBluetooth ? "Bluetooth" : "Wi-Fi")}"), item.Dev);
                     break;
                 default:
                     OnControl?.Invoke(item);
@@ -281,8 +365,19 @@ sealed partial class ClipSync : IDisposable
         }, null);
     }
 
-    private void Apply(ClipItem item)
+    private void Apply(ClipItem item, bool fromBluetooth)
     {
+        if (!cfg.ClipSync || !cfg.ClipReceive || Paused || (item.Kind == "image" && !cfg.ClipImages)) return;
+        ClipboardChanged();
+        long now = Proto.NowMs();
+        if (!ClockGuard.Shared.Fresh(item.Dev, item.Ts, now, ClipCodec.MaxAgeMs)) return;
+        var offset = ClockGuard.Shared.Offset(item.Dev);
+        var decision = inbox.Check(item, offset, now);
+        if (decision != ClipboardInbox.Decision.Apply)
+        {
+            if (ReceiptDue(item.Id)) SendControl(decision == ClipboardInbox.Decision.Repeat ? "ack" : "clip-stale", Encoding.UTF8.GetBytes(item.Id), item.Dev);
+            return;
+        }
         try
         {
             if (item.Kind == "text") Clipboard.SetText(Encoding.UTF8.GetString(item.Data));
@@ -296,7 +391,11 @@ sealed partial class ClipSync : IDisposable
         }
         catch (Exception e) when (e is ExternalException or ArgumentException) { Log.Write($"clip: could not set the clipboard ({e.Message})"); return; }
         ownWrite = Native.GetClipboardSequenceNumber();
-        Log.Write($"clip: received {item.Kind} from {item.Dev} over Wi-Fi");
+        clipboardSequence = ownWrite;
+        inbox.DidApply(item, offset, now);
+        DiscardAutomatic();
+        Log.Write($"clip: received {item.Kind} from {item.Dev} over {(fromBluetooth ? "Bluetooth" : "Wi-Fi")}");
+        _ = ReceiptDue(item.Id);
         SendControl("ack", Encoding.UTF8.GetBytes(item.Id), item.Dev);
         OnEvent?.Invoke($"Received {(item.Kind == "text" ? "text" : "an image")} from {DeviceNames.Pretty(item.Dev)}");
         if (cfg.ClipNotify)
@@ -320,6 +419,7 @@ sealed partial class ClipSync : IDisposable
 
     public void Dispose()
     {
+        StopPortalTransfers();
         foreach (var transfer in fileTransfers.Where(t => t.Active).ToArray()) CancelFile(transfer);
         tcp.Dispose();
         Ble.Dispose();

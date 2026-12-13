@@ -37,6 +37,7 @@ sealed class Flyout : Window
     private readonly TextBlock pillText = Kit.Text("", 12, "Text1", FontWeights.SemiBold);
     private readonly BudsArt art = new();
     private readonly WpfButton take;
+    private readonly WpfButton pin;
     private readonly WpfButton release;
     private readonly TextBlock note = Kit.Text("", 12, "Text2", wrap: true);
     private readonly StackPanel notes = new() { Margin = new Thickness(2, 8, 2, 0) };
@@ -57,6 +58,8 @@ sealed class Flyout : Window
     private readonly StackPanel battery = new() { Orientation = WpfOrientation.Horizontal, HorizontalAlignment = WpfHA.Center, Margin = new Thickness(0, 2, 0, 4) };
     private readonly Border controls;
     private readonly Border noiseSeg;
+    private readonly Border airPodsModes;
+    private static readonly string[] AirPodsModeLabels = ["Off", "ANC", "Transparency", "Adaptive"];
     private readonly UniformGrid1 eqChips = new(3) { Rows = 2 };
     private readonly WpfCheckBox touch;
     private readonly StackPanel touchGestures = new();
@@ -182,6 +185,9 @@ sealed class Flyout : Window
         actions.Children.Add(release);
         actions.Children.Add(sleep);
         hero.Children.Add(actions);
+        pin = Kit.Button("Pin to this PC", app.TogglePin);
+        pin.Margin = new Thickness(0, 6, 0, 0);
+        hero.Children.Add(pin);
         notes.Children.Add(note);
         hero.Children.Add(notes);
         var heroCard = Kit.Card(hero, new Thickness(14, 8, 14, 12));
@@ -190,6 +196,7 @@ sealed class Flyout : Window
 
         // Galaxy Buds controls (through the Buds' own channel while they are connected here).
         noiseSeg = Kit.Segmented(new[] { "Off", "ANC", "Ambient" }, -1, i => app.Buds.SetNoise(BudsProtocol.NoiseModes[i]));
+        airPodsModes = Kit.Segmented(AirPodsModeLabels, -1, i => _ = app.AirPods.SetMode((AirPodsMode)(i + 1)));
         touch = Kit.Toggle(true, v => app.Buds.SetTouch(v));
         // Folded into one line by default, so the flyout stays small; a click opens noise control, equalizer and touch.
         var ch = new StackPanel();
@@ -288,6 +295,8 @@ sealed class Flyout : Window
         voiceControls.Children.Add(voiceDurationRow);
         controlsBody.Children.Add(voiceControls);
         controlsDetail.Children.Add(controlsBody);
+        airPodsModes.Margin = new Thickness(0, 10, 0, 0);
+        controlsDetail.Children.Add(airPodsModes);
         ch.Children.Add(controlsDetail);
         controls = Kit.Card(ch, new Thickness(14, 10, 14, 10));
         controls.Margin = new Thickness(0, 0, 0, 10);
@@ -474,7 +483,8 @@ sealed class Flyout : Window
 
         // Battery: from this PC's Buds channel, or what the device that holds them reported.
         var bs = app.Buds.State;
-        string bk = $"{cfg.IsBuds}{app.LiveBudsBattery}{bs.CaseLive}|{app.LastBattery}";
+        var airPodsBattery = app.DirectAirPodsBattery;
+        string bk = $"{cfg.IsBuds}{app.LiveBudsBattery}{bs.CaseLive}|{airPodsBattery?.Encode()}|{app.LastBattery}";
         if (bk != batteryKey)
         {
         batteryKey = bk;
@@ -485,6 +495,14 @@ sealed class Flyout : Window
             if (app.BudsCaseLevel >= 0) battery.Children.Add(BattPill(bs.CaseLive ? "Case" : "Case · last reported", app.BudsCaseLevel, bs.CaseLive && bs.ChargeCase));
             if (bs.BattR >= 0) battery.Children.Add(BattPill("R", bs.BattR, bs.ChargeR));
         }
+        else if (airPodsBattery is { } exact)
+        {
+            if (exact.Left is { } left) battery.Children.Add(BattPill("L", left.Level, left.Charging));
+            if (exact.Case is { } @case) battery.Children.Add(BattPill("Case", @case.Level, @case.Charging));
+            else if (app.AirPodsCaseFallback is { } previous)
+                battery.Children.Add(BattPill(previous.Exact ? "Case last" : "Case ~", previous.Level, false));
+            if (exact.Right is { } right) battery.Children.Add(BattPill("R", right.Level, right.Charging));
+        }
         else if (app.LastBattery is string lb)
         {
             var t = Kit.Text(lb, 12, "Text2", wrap: true);
@@ -492,52 +510,68 @@ sealed class Flyout : Window
         }
         }
 
-        // Buds controls: live only while the Buds' channel is open on this PC.
-        controls.Visibility = cfg.IsBuds ? Visibility.Visible : Visibility.Collapsed;
-        bool budsLive = app.Owner && app.Buds.Open;
-        var settingMessage = app.Buds.SettingMessage;
-        controlsBody.IsEnabled = budsLive && !app.Buds.SettingPending && !app.Buds.FitActive;
-        controlsBody.Opacity = budsLive ? 1 : 0.45;
-        controlsSummary.Text = !budsLive ? "Not connected here"
-            : app.Buds.SettingPending ? "Awaiting confirmation"
-            : settingMessage != null ? "Change unconfirmed"
-            : bs.Noise == "anc" ? "ANC" : bs.Noise == "ambient" ? "Ambient" : bs.Noise == "off" ? "Noise off" : "Reading controls";
-        controlsHint.Text = settingMessage ?? (budsLive ? (bs.Wearing == 2 ? "In both ears." : bs.Wearing == 1 ? "In one ear." : "Out of your ears.")
-                          : app.Owner ? "Connecting to the Buds’ controls…" : "Available while the Buds are connected to this PC.");
-        noiseSeg.IsEnabled = bs.Noise != "unknown";
-        eqChips.IsEnabled = bs.Eq != "unknown";
-        touch.IsEnabled = bs.TouchOn != null;
-        Kit.SetSegment(noiseSeg, Array.IndexOf(BudsProtocol.NoiseModes, bs.Noise));
-        ambientLevel.Visibility = budsLive && bs.Noise == "ambient" && bs.AmbientLevel.HasValue ? Visibility.Visible : Visibility.Collapsed;
-        if (bs.AmbientLevel is int level) ambientLevel.Content = $"Ambient Sound level: {BudsProtocol.AmbientLevels[level]}";
-        oneEarNoiseRow.Visibility = budsLive && bs.OneEarNoise.HasValue ? Visibility.Visible : Visibility.Collapsed;
-        bool gestures = budsLive && bs.HoldActions.HasValue;
-        touchGestures.Visibility = gestures ? Visibility.Visible : Visibility.Collapsed;
-        holdGestureRow.Visibility = bs.TouchOn == true ? Visibility.Visible : Visibility.Collapsed;
-        edgeVolumeRow.Visibility = bs.EdgeVolume.HasValue ? Visibility.Visible : Visibility.Collapsed;
-        leftHold.Visibility = rightHold.Visibility = bs.TouchOn == true && bs.Hold ? Visibility.Visible : Visibility.Collapsed;
-        if (bs.HoldActions is int pair)
+        // Each pair uses its own channel and shows the mode last reported by the earbuds.
+        controlsBody.Visibility = cfg.IsBuds ? Visibility.Visible : Visibility.Collapsed;
+        airPodsModes.Visibility = cfg.IsBuds ? Visibility.Collapsed : Visibility.Visible;
+        if (!cfg.IsBuds)
         {
-            string Name(int value) => BudsProtocol.HoldActions.ElementAtOrDefault(value) ?? "Other action";
-            leftHold.Content = $"Left touch and hold: {Name(pair >> 4)}";
-            rightHold.Content = $"Right touch and hold: {Name(pair & 15)}";
+            fitPanel.Visibility = Visibility.Collapsed;
+            var mode = app.AirPods.Mode;
+            airPodsModes.IsEnabled = app.Owner && app.AirPods.Ready;
+            Kit.SetSegment(airPodsModes, mode is AirPodsMode m ? (int)m - 1 : -1);
+            controlsSummary.Text = mode is AirPodsMode current ? AirPodsModeLabels[(int)current - 1] : "Listening mode";
+            controlsHint.Text = !app.Owner ? "Available while AirPods are connected to this PC."
+                : !app.AirPods.Ready ? "Direct controls need the WPods service. Quit the WPods desktop app if it is open."
+                : mode == null ? "Waiting for AirPods to report the current mode." : "";
         }
-        fitPanel.Visibility = gestures ? Visibility.Visible : Visibility.Collapsed;
-        fitStatus.Text = app.Buds.FitMessage.Length == 0 ? "Wear both Buds and pause media to check the seal in each ear." : app.Buds.FitMessage;
-        fitButton.Content = app.Buds.FitActive ? "Cancel test" : "Start fit test";
-        fitButton.IsEnabled = app.Buds.FitActive || !app.Buds.SettingPending && !app.InCall;
-        voiceControls.Visibility = budsLive && bs.VoiceDetect.HasValue ? Visibility.Visible : Visibility.Collapsed;
-        voiceDurationRow.Visibility = bs.VoiceDetect == true && bs.VoiceDuration.HasValue ? Visibility.Visible : Visibility.Collapsed;
-        Kit.SetSegment(voiceDuration, Array.IndexOf(BudsProtocol.VoiceSeconds, bs.VoiceDuration ?? 0));
-        Kit.Quiet = true;
-        holdGesture.IsChecked = bs.Hold;
-        edgeVolume.IsChecked = bs.EdgeVolume == true;
-        oneEarNoise.IsChecked = bs.OneEarNoise == true;
-        voiceDetect.IsChecked = bs.VoiceDetect == true;
-        foreach (System.Windows.Controls.RadioButton chip in eqChips.Children)
-            chip.IsChecked = (string)chip.Tag == bs.Eq;
-        touch.IsChecked = bs.TouchOn == true;
-        Kit.Quiet = false;
+        else
+        {
+            bool budsLive = app.Owner && app.Buds.Open;
+            var settingMessage = app.Buds.SettingMessage;
+            controlsBody.IsEnabled = budsLive && !app.Buds.SettingPending && !app.Buds.FitActive;
+            controlsBody.Opacity = budsLive ? 1 : 0.45;
+            controlsSummary.Text = !budsLive ? "Not connected here"
+                : app.Buds.SettingPending ? "Awaiting confirmation"
+                : settingMessage != null ? "Change unconfirmed"
+                : bs.Noise == "anc" ? "ANC" : bs.Noise == "ambient" ? "Ambient" : bs.Noise == "off" ? "Noise off" : "Reading controls";
+            controlsHint.Text = settingMessage ?? (budsLive ? (bs.Wearing == 2 ? "In both ears." : bs.Wearing == 1 ? "In one ear." : "Out of your ears.")
+                              : app.Owner ? "Connecting to the Buds’ controls…" : "Available while the Buds are connected to this PC.");
+            noiseSeg.IsEnabled = bs.Noise != "unknown";
+            eqChips.IsEnabled = bs.Eq != "unknown";
+            touch.IsEnabled = bs.TouchOn != null;
+            Kit.SetSegment(noiseSeg, Array.IndexOf(BudsProtocol.NoiseModes, bs.Noise));
+            ambientLevel.Visibility = budsLive && bs.Noise == "ambient" && bs.AmbientLevel.HasValue ? Visibility.Visible : Visibility.Collapsed;
+            if (bs.AmbientLevel is int level) ambientLevel.Content = $"Ambient Sound level: {BudsProtocol.AmbientLevels[level]}";
+            oneEarNoiseRow.Visibility = budsLive && bs.OneEarNoise.HasValue ? Visibility.Visible : Visibility.Collapsed;
+            bool gestures = budsLive && bs.HoldActions.HasValue;
+            touchGestures.Visibility = gestures ? Visibility.Visible : Visibility.Collapsed;
+            holdGestureRow.Visibility = bs.TouchOn == true ? Visibility.Visible : Visibility.Collapsed;
+            edgeVolumeRow.Visibility = bs.EdgeVolume.HasValue ? Visibility.Visible : Visibility.Collapsed;
+            leftHold.Visibility = rightHold.Visibility = bs.TouchOn == true && bs.Hold ? Visibility.Visible : Visibility.Collapsed;
+            if (bs.HoldActions is int pair)
+            {
+                string Name(int value) => BudsProtocol.HoldActions.ElementAtOrDefault(value) ?? "Other action";
+                leftHold.Content = $"Left touch and hold: {Name(pair >> 4)}";
+                rightHold.Content = $"Right touch and hold: {Name(pair & 15)}";
+            }
+            fitPanel.Visibility = gestures ? Visibility.Visible : Visibility.Collapsed;
+            fitStatus.Text = app.Buds.FitMessage.Length == 0 ? "Wear both Buds and pause media to check the seal in each ear." : app.Buds.FitMessage;
+            fitButton.Content = app.Buds.FitActive ? "Cancel test" : "Start fit test";
+            fitButton.IsEnabled = app.Buds.FitActive || !app.Buds.SettingPending && !app.InCall;
+            voiceControls.Visibility = budsLive && bs.VoiceDetect.HasValue ? Visibility.Visible : Visibility.Collapsed;
+            voiceDurationRow.Visibility = bs.VoiceDetect == true && bs.VoiceDuration.HasValue ? Visibility.Visible : Visibility.Collapsed;
+            Kit.SetSegment(voiceDuration, Array.IndexOf(BudsProtocol.VoiceSeconds, bs.VoiceDuration ?? 0));
+            Kit.Quiet = true;
+            holdGesture.IsChecked = bs.Hold;
+            edgeVolume.IsChecked = bs.EdgeVolume == true;
+            oneEarNoise.IsChecked = bs.OneEarNoise == true;
+            voiceDetect.IsChecked = bs.VoiceDetect == true;
+            foreach (System.Windows.Controls.RadioButton chip in eqChips.Children)
+                chip.IsChecked = (string)chip.Tag == bs.Eq;
+            touch.IsChecked = bs.TouchOn == true;
+            Kit.Quiet = false;
+        }
+        controlsHint.Visibility = controlsHint.Text.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
         var ctl = app.Controller;
         bool here = app.Owner;
         string name = cfg.IsBuds ? "Galaxy Buds2 Pro" : "AirPods Pro";
@@ -553,8 +587,10 @@ sealed class Flyout : Window
         take.IsEnabled = !here && ctl.Stage == null;
         ((TextBlock)((StackPanel)take.Content).Children[1]).Text = here ? "Here" : "Take";
         release.IsEnabled = here && ctl.Stage == null;
+        pin.Visibility = app.CanPin || app.IsPinned ? Visibility.Visible : Visibility.Collapsed;
+        ((TextBlock)pin.Content).Text = app.IsPinned ? "Unpin from this PC" : "Pin to this PC";
 
-        string nk = $"{ctl.Stage}|{(here ? "" : ctl.HoldReason)}|{ctl.LastFailure}|{ctl.Core.SafeMode}|{cfg.AutoSwitch}|{here}";
+        string nk = $"{ctl.Stage}|{(here ? "" : ctl.HoldReason)}|{ctl.LastFailure}|{ctl.Core.SafeMode}|{cfg.AutoSwitch}|{here}|{app.IsPinned}";
         bool rebuildNotes = nk != notesKey;
         notesKey = nk;
         if (rebuildNotes) notes.Children.Clear();
@@ -571,7 +607,8 @@ sealed class Flyout : Window
             notes.Children.Add(b);
         }
         if (rebuildNotes && notes.Children.Count == 0)
-            Note(!cfg.AutoSwitch ? "Automatic switching is off. Take and Release still work."
+            Note(app.IsPinned ? $"EarHop is keeping the {cfg.EarbudsShort} on this PC until you unpin or release them."
+                 : !cfg.AutoSwitch ? "Automatic switching is off. Take and Release still work."
                  : here ? "Playing anywhere else moves the earbuds there."
                  : "Play something on this PC and the earbuds come here.", "Text2");
 

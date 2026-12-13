@@ -133,6 +133,11 @@ Mac with Buds: if the channel is not open, ear is assumed `both`. The channel cl
 
 ## 7. History of significant bugs and fixes (so you do not redo them)
 
+### 2026-12-14 · Windows Portal integration
+
+Windows 1.4.19 merges the Portal 1.4.13 tag with Windows 1.4.18. Keep the addressed release from HandoffAction.Release.To through ConfirmedRelease, including Buds call retries. Use the single authenticated HandoffRelease decoder. Check both the selected output and the Buds microphone session before accepting a stereo route. The fit test is a sibling of the Buds controls and must hide when switching to AirPods.
+
+
 ### 2026-12-13 · Portal discovery with multiple peers
 
 Single-peer checks previously hid both Mac targets and only the Mac sent discovery offers. Android now probes from signed Wi-Fi status even in Bluetooth-only switching mode. Both platforms answer targeted offers and keep only eligible Wi-Fi peers heard in the last 12 seconds. Freeze the sorted target list when a drag starts and recheck the named destination on release. Verify zero, one and two peers. Samsung My Files supports global drags while DocumentsUI can hide overlays.

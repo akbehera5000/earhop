@@ -23,6 +23,21 @@ public sealed class Config
     [JsonIgnore] public string EarbudsChoice => SharedEarbuds?.Choice ?? (EarbudsMode == "auto" ? "auto" : Earbuds);
     public bool OnePlayerAtATime { get; set; }
     public bool PauseWhenOneOut { get; set; } = true;
+    public int ConversationMediaPercent { get; set; } = 40;
+    public bool KeepAirPodsAudioAwake { get; set; }
+    public bool UseAirPodsStereoMic { get; set; }
+    public bool KeepAirPodsMicAwake { get; set; }
+    public string AirPodsMicMode { get; set; } = "Standard";
+    public string AirPodsMicEnhancement { get; set; } = "Off";
+    public List<string> AirPodsMicModes { get; set; } = new() { "Standard", "Voice Isolation", "Wide Spectrum" };
+    public Dictionary<string, string> AirPodsMicProcessing { get; set; } = new()
+    {
+        ["Standard"] = "Raw", ["Voice Isolation"] = "RNNoise", ["Wide Spectrum"] = "Low-cut filter"
+    };
+    public bool AudioMixerEnabled { get; set; }
+    public bool MixerShowDisconnected { get; set; }
+    public bool MixerShowDisabled { get; set; }
+    public Dictionary<string, int> AudioMixerSources { get; set; } = new();
     public double ResumeWithinSeconds { get; set; } = 120;
     public bool LiveMode { get; set; } = true;
     public List<string> Priority { get; set; } = new() { "mac", "tab", "phone" };
@@ -34,6 +49,7 @@ public sealed class Config
     public bool ClipSync { get; set; } = true;
     /// <summary>Which link carries clips: "both" (Bluetooth for text, Wi-Fi as fallback and for images), "ble", "wifi".</summary>
     public string ClipTransport { get; set; } = "both";
+    public bool BluetoothOnlyHandoff { get; set; }
     public bool ClipAuto { get; set; } = true;
     public bool ClipReceive { get; set; } = true;
     public bool ClipFiles { get; set; } = true;
@@ -44,7 +60,9 @@ public sealed class Config
     public bool ClipSkipPasswords { get; set; } = false;
     public List<string> ClipExclude { get; set; } = new();
     public List<string> KnownDevices { get; set; } = new();
+    public bool EdgeSharing { get; set; }
     public bool StartAtLogin { get; set; } = true;
+    public bool KeepEarbudsDisconnectedAtLogin { get; set; } = true;
     /// <summary>Where received files go; empty means the Downloads folder.</summary>
     public string DownloadFolder { get; set; } = "";
 
@@ -91,9 +109,7 @@ public sealed class Config
         DeviceName = DeviceName, Priority = new(Priority), Live = LiveMode, Cooldown = CooldownSeconds, MinPlay = MinPlaySeconds,
         Quiet = QuietSeconds, ReleaseAfterOut = ReleaseAfterOutSeconds, SafeModeAfter = SafeModeAfterFailures,
         PauseWhenOneOut = PauseWhenOneOut, ResumeWithin = ResumeWithinSeconds,
-        // The Buds channel gives a real ear reading while it is open; without one an unknown ear counts as in, like
-        // Android without a working ear source.
-        RequireEar = false,
+        RequireEar = true, ConfirmHandoffWear = true,
     };
 
     /// <summary>The secret as a pairing code the other apps accept (they show it as text and a QR code).</summary>

@@ -1,5 +1,9 @@
 # Changelog
 
+## 2026-12-14 · Windows 1.4.19
+
+- Windows Portal now ships alongside the Buds controls, fit test, battery reporting and stereo checks from 1.4.18. The tray keeps separate controls for AirPods and Buds.
+
 ## 2026-12-13 · Multiple portal destinations (Mac, Android and tablet 1.5.19)
 
 - Phone and tablet discover each other directly. Choose a named destination on either edge when several devices are available.

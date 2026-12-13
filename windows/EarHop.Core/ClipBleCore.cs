@@ -62,7 +62,8 @@ public static class ClipRoute
 {
     public const int MaxBle = 64 * 1024;
     private static readonly HashSet<string> Large = new() { "image", "diag" };
-    public static bool IsDeviceControl(string kind) => kind is "airpods-case" or "buds-release" or EarbudSelection.Kind;
+    public static bool IsHandoffControl(string kind) => kind is "earbuds-pin" or HandoffRelease.AirPods or HandoffRelease.Buds;
+    public static bool IsDeviceControl(string kind) => IsHandoffControl(kind) || kind is "airpods-case" or EarbudSelection.Kind;
 
     public static (HashSet<string> Ble, HashSet<string> Wifi) Plan(string kind, int size, string mode, IEnumerable<string> wanted,
                                                                     IEnumerable<string> ble, IEnumerable<string> wifi, int maxBle = MaxBle)
