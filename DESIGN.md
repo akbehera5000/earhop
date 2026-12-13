@@ -57,3 +57,11 @@ Show the temporary Pin earbuds here switch in the Buds controls of both apps whi
 - Reuse `windows/EarHop/UI/Kit.cs` for rows, cards, buttons, inputs and toggles. `Fluent.cs` owns Segoe UI Variable, Segoe Fluent Icons, system/light/dark colors and high-contrast resources. Use Mica for the Settings base and transient Acrylic for the flyout on supported Windows 11 versions. Windows 10 uses solid surfaces. Honor the Windows animation preference.
 - On Transfers, distinguish a queued file, bytes being sent, confirmation, and the final outcome. Put recovery actions on the affected row. Clipboard file copies use a private cache and the Windows file-drop clipboard. Explicit shares use the received-files folder.
 - Verify layouts on Windows in both themes and with a narrow window. Use `EarHop.exe --preview --settings=Transfers` for UI inspection with a temporary, read-only app configuration. Use `windows/build.sh` for the release package and protocol self-tests.
+
+## Edge sharing
+
+Show the filename, peer, percentage and determinate progress bar for longer portal transfers at the sending edge and opposite receiving edge. Place transfer speed and estimated time left below the bar. Offer Cancel for the current file on both cards. Transition to Open without playing the portal twice. Quick transfers go straight to the existing arrival card.
+
+The local Edge sharing switch lives in Transfers. Show no targets without eligible Wi-Fi partners. During global file or text drags, follow the drag with a single partner or show stable named destinations down both edges for multiple partners. Never redirect a drop to another device. Map the release to the opposite edge at its proportional height. Use the native Mac glass helpers and the Vivo cross-window blur card. Reduce Motion skips the portal animation. Keep Open or Copy available for three seconds. Never copy text until the user chooses Copy.
+
+Completed rows with local file access are clickable and keep their labeled Open action. Load image previews off the UI thread. Missing sources, cancelled transfers and failed rows keep the existing recovery behavior.

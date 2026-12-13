@@ -279,7 +279,7 @@ final class ClipTcp {
 
     /// File streams: the secret, where to write an accepted file (nil refuses), and what to do when it is complete.
     var secret = ""
-    var acceptFile: ((ClipItem, String, Int64) -> FileDestination?)?
+    var acceptFile: ((ClipItem, String, Int64, NWConnection) -> FileDestination?)?
     var onFileProgress: ((ClipItem, Int64) -> Void)?
     var onFile: ((ClipItem, String, FileDestination, Bool) -> Void)?
 
@@ -311,7 +311,7 @@ final class ClipTcp {
             // A file stream (FileTransfer.swift) instead of one clip frame.
             if head == FileStream.magic, let self, let accept = self.acceptFile, let done = self.onFile {
                 headGot.isFile = true
-                self.serveFile(c, secret: self.secret, accept: accept, progress: self.onFileProgress ?? { _, _ in }, done: done)
+                self.serveFile(c, secret: self.secret, accept: { accept($0, $1, $2, c) }, progress: self.onFileProgress ?? { _, _ in }, done: done)
                 return
             }
             let b = [UInt8](head)
@@ -720,6 +720,7 @@ final class ClipSync {
 
     let files: FileQueue
     private let fileInbox = FileInbox()
+    private var portalReads: [String: NWConnection] = [:]
     private var pastedFiles: (batch: String, change: Int, urls: [URL])?
     private let clipboardFilesDir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
         .appendingPathComponent("EarHop/ClipboardFiles", isDirectory: true)
@@ -749,11 +750,20 @@ final class ClipSync {
             }
         }
         tcp.secret = cfg.secret
-        tcp.acceptFile = { [weak self] item, name, size in
-            DispatchQueue.main.sync { self?.acceptFile(item, name: name, size: size) }
+        arrival.cancel = { [weak self] id in self?.cancelPortal(id) }
+        tcp.acceptFile = { [weak self] item, name, size, connection in
+            DispatchQueue.main.sync { self?.acceptFile(item, name: name, size: size, connection: connection) }
         }
         tcp.onFileProgress = { [weak self] item, bytes in
-            DispatchQueue.main.async { self?.files.update("in:\(item.dev):\(item.id)", bytes: bytes) }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                let key = "in:\(item.dev):\(item.id)"
+                self.files.update(key, bytes: bytes)
+                if self.edgeEnabled, item.kind != "clip-file", let route = EdgeRoute(item.after),
+                   let row = self.files.rows.first(where: { $0.id == key }), row.hasPortalProgress {
+                    self.arrival.progress(route, peer: DeviceName.pretty(item.dev), id: key, queue: self.files)
+                }
+            }
         }
         tcp.onFile = { [weak self] item, name, destination, ok in
             DispatchQueue.main.async { self?.fileDone(item, name: name, destination: destination, valid: ok) }
@@ -764,7 +774,61 @@ final class ClipSync {
     }
 
     /// Called about twice a second from the main loop.
+    private let arrival = EdgeArrival()
+    private var edgePeers: [String:Date] = [:]
+    private var nextEdgeProbe = Date.distantPast
+    private var edgeTargets: DropEdges?
+    private var edgeEnabled: Bool {
+        !Config.readOnly && UserDefaults.standard.bool(forKey:"edgeSharing") && cfg.clipSync && cfg.clipReceive && !paused
+    }
+    private func destinations() -> [String] {
+        let now = Date()
+        let live = Set(wifiPeers().map(\.dev)).subtracting(cfg.clipExclude)
+        edgePeers = edgePeers.filter { live.contains($0.key) && now.timeIntervalSince($0.value) < 12 }
+        return edgeEnabled ? edgePeers.keys.sorted() : []
+    }
+
+    private func pollEdges() {
+        guard edgeEnabled else {
+            edgeTargets?.peers = []
+            arrival.hide()
+            edgePeers.removeAll()
+            return
+        }
+        if edgeTargets == nil {
+            arrival.copy = { [weak self] text in
+                let pb = NSPasteboard.general
+                pb.clearContents()
+                if pb.setString(text,forType:.string) { self?.ownWrite = pb.changeCount }
+                else { self?.onEvent?("Could not copy text") }
+            }
+            edgeTargets = DropEdges { [weak self] items,dev,right,height in
+                guard let self, self.destinations().contains(dev) else { return false }
+                let route = "edge:" + (right ? "R" : "L") + ":" + String(height)
+                var urls: [URL] = []
+                for item in items {
+                    switch item {
+                    case .file(let url): urls.append(url)
+                    case .text(let text):
+                        guard text.utf8.count <= 65536 else { self.onEvent?("Select up to 64 KB of text"); return false }
+                        self.sendControl(kind:"edge-text",data:Data((route+"\n"+text).utf8),to:dev,wifiOnly:true)
+                    }
+                }
+                if !urls.isEmpty { self.sendFiles(urls,to:[dev],edgeRoute:route) }
+                return true
+            }
+        }
+        if Date() >= nextEdgeProbe {
+            nextEdgeProbe = Date().addingTimeInterval(4)
+            for peer in Set(wifiPeers().map(\.dev)).subtracting(cfg.clipExclude) where peer != cfg.deviceName {
+                sendControl(kind:"edge-offer",data:Data([1]),to:peer,wifiOnly:true)
+            }
+        }
+        edgeTargets?.peers = destinations()
+    }
+
     func poll() {
+        pollEdges()
         observeLocalCopy()
         retryUnconfirmed()
         flushCopy()
@@ -915,7 +979,7 @@ final class ClipSync {
     // MARK: files and links
 
     /// Queues one delivery per file and destination, with fresh addresses and headers on each attempt.
-    func sendFiles(_ urls: [URL], to only: Set<String>?, clipboard: Bool = false) {
+    func sendFiles(_ urls: [URL], to only: Set<String>?, clipboard: Bool = false, edgeRoute: String? = nil) {
         let batch = clipboard ? UUID().uuidString : ""
         let copiedAt = batch.isEmpty ? 0 : max(Proto.nowMs(), lastOutgoingText + 1)
         let copyRevision = clipboard ? NSPasteboard.general.changeCount : nil
@@ -962,6 +1026,8 @@ final class ClipSync {
                             row.state = .failed
                             self.files.incoming(row)
                         } else {
+                            row.location = url
+                            row.edgeRoute = edgeRoute
                             row.staged = staged
                             self.files.add(row, releaseSource: { [weak owner = self] in owner?.releaseStaged(staged) },
                                            attempt: self.fileAttempt(staged, row: row))
@@ -1010,7 +1076,7 @@ final class ClipSync {
               let meta = try? JSONSerialization.data(withJSONObject: ["name": row.name, "size": row.size]) else { done(false); return nil }
         let secret = cfg.secret
         let item = ClipItem(id: row.id, dev: cfg.deviceName, kind: batch.isEmpty ? "file" : "clip-file", mime: "application/octet-stream",
-                            ts: batch.isEmpty ? Proto.nowMs() : copiedAt, data: meta, to: row.peer, after: batch)
+                            ts: batch.isEmpty ? Proto.nowMs() : copiedAt, data: meta, to: row.peer, after: row.edgeRoute ?? batch)
         guard let header = ClipCodec.encode(item, secret: secret) else { done(false); return nil }
         let receipt = FileReceipt(peer: row.peer)
         fileReceipts[row.id] = receipt
@@ -1025,6 +1091,7 @@ final class ClipSync {
                     if self?.fileReceipts[row.id] === receipt { self?.fileReceipts[row.id] = nil }
                 }
             }
+            arrival.endProgress(row.id)
             let result = ok ? "confirmed" : failure
             Log.write("file: \(batch.isEmpty ? "send" : "clipboard") to \(row.peer), attempt \(number + 1), \(result) (\(row.size) bytes)")
             if ok, !batch.isEmpty { recordFileDelivery(row, url: url) }
@@ -1032,8 +1099,15 @@ final class ClipSync {
         }
         var writing = true
         var cancelled = false
+        let route = row.edgeRoute.flatMap(EdgeRoute.init)?.sendingSide()
         let stop = tcp.sendFile(url, header: header, id: row.id, secret: secret, to: hosts[number % hosts.count].host,
-                     progress: { bytes in DispatchQueue.main.async { progress(bytes) } }) { ok in
+                     progress: { bytes in DispatchQueue.main.async {
+                         progress(bytes)
+                         if let route, self.edgeEnabled,
+                            self.files.rows.contains(where: { $0.id == row.id && $0.hasPortalProgress }) {
+                             self.arrival.progress(route, peer: DeviceName.pretty(row.peer), id: row.id, queue: self.files)
+                         }
+                     } }) { ok in
             DispatchQueue.main.async {
                 writing = false
                 guard ok, !cancelled else {
@@ -1065,13 +1139,31 @@ final class ClipSync {
                              dev: peer, kind: "file", text: row.name, fileURL: url))
     }
 
-    private func acceptFile(_ item: ClipItem, name: String, size: Int64) -> FileDestination? {
+    private func cancelPortal(_ id: String, from peer: String? = nil) {
+        guard let row = files.rows.first(where: { $0.id == id }), row.edgeRoute != nil,
+              !row.clipboard, peer == nil || peer == row.peer else { return }
+        if row.incoming {
+            guard row.state == .receiving || (peer != nil && row.state == .failed) else { return }
+            files.update(id, state: .cancelled)
+            portalReads[id]?.cancel()
+        } else {
+            guard row.state.canCancel else { return }
+            files.cancel(id)
+        }
+        arrival.endProgress(id)
+        if peer == nil {
+            sendControl(kind: "edge-cancel", data: Data(id.utf8), to: row.peer, wifiOnly: true)
+        }
+    }
+
+    private func acceptFile(_ item: ClipItem, name: String, size: Int64, connection: NWConnection) -> FileDestination? {
         guard cfg.clipSync, cfg.clipReceive, !paused, DeviceNames.valid(item.dev), !item.id.isEmpty,
               item.dev != cfg.deviceName, item.to.isEmpty || item.to == cfg.deviceName,
               ClockGuard.shared.fresh(dev: item.dev, senderMs: item.ts, nowMs: Proto.nowMs(), maxAgeMs: ClipCodec.maxAgeMs) else { return nil }
         let clipboard = item.kind == "clip-file"
         guard !clipboard || cfg.clipSyncFiles && UUID(uuidString: item.after) != nil else { return nil }
         let key = "in:\(item.dev):\(item.id)"
+        if files.rows.contains(where: { $0.id == key && $0.state == .cancelled }) { return nil }
         switch fileInbox.begin(key) {
         case .busy: return nil
         case .completed: return .discard
@@ -1085,7 +1177,9 @@ final class ClipSync {
                 dir = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first ?? Config.dir
             }
             let part = dir.appendingPathComponent(".earhop-\(UUID().uuidString).part")
-            files.incoming(FileDelivery(id: key, name: name, peer: item.dev, size: size, incoming: true, state: .receiving, clipboard: clipboard))
+            let route = !clipboard && EdgeRoute(item.after) != nil ? item.after : nil
+            if route != nil { portalReads[key] = connection }
+            files.incoming(FileDelivery(id: key, name: name, peer: item.dev, size: size, incoming: true, state: .receiving, edgeRoute: route, clipboard: clipboard))
             return .save(part)
         }
     }
@@ -1102,7 +1196,10 @@ final class ClipSync {
             try? FileManager.default.removeItem(at: part)
             if clipboard && !saved { try? FileManager.default.removeItem(at: part.deletingLastPathComponent()) }
             fileInbox.finish(key, saved: saved)
+            portalReads[key] = nil
+            if !saved { arrival.endProgress(key) }
         }
+        guard files.rows.contains(where: { $0.id == key && $0.state == .receiving }) else { return }
         guard valid else { files.update(key, state: .failed); Log.write("file: incoming stream incomplete"); return }
         let dest = FileStream.freePath(part.deletingLastPathComponent(), name)
         do { try FileManager.default.moveItem(at: part, to: dest) }
@@ -1119,6 +1216,8 @@ final class ClipSync {
         if clipboard {
             onRecord?(ClipRecent(clipId: item.id, sent: false, dev: DeviceName.pretty(item.dev), kind: "file", text: dest.lastPathComponent, fileURL: dest))
             onEvent?("File ready to paste")
+        } else if edgeEnabled, let route = EdgeRoute(item.after) {
+            arrival.show(route,peer:DeviceName.pretty(item.dev),url:dest,id:key)
         } else if cfg.fileNotify {
             Notifier.post("\(dest.lastPathComponent) from \(DeviceName.pretty(item.dev))", "Saved in Downloads. Click to open.", file: dest)
         }
@@ -1342,6 +1441,29 @@ final class ClipSync {
             case "clip-pong":
                 guard item.to == self.cfg.deviceName, let payload = String(data: item.data, encoding: .ascii) else { return }
                 if self.clipboardProbe?.receive(payload, from: item.dev, via: via) == true { self.pollProbe() }
+            case "edge-cancel":
+                guard item.to == self.cfg.deviceName, item.data.count <= 64,
+                      let remote = String(data: item.data, encoding: .utf8) else { return }
+                let prefix = "in:\(self.cfg.deviceName):"
+                let incoming = !remote.hasPrefix(prefix)
+                let id = incoming ? remote : String(remote.dropFirst(prefix.count))
+                guard UUID(uuidString: id) != nil else { return }
+                self.cancelPortal(incoming ? "in:\(item.dev):\(id)" : id, from: item.dev)
+            case "edge-offer", "edge-ready":
+                if self.edgeEnabled, item.to == self.cfg.deviceName, DeviceNames.valid(item.dev) {
+                    guard !self.cfg.clipExclude.contains(item.dev), self.wifiPeers().contains(where: { $0.dev == item.dev }) else { return }
+                    self.edgePeers[item.dev] = Date()
+                    if item.kind == "edge-offer" {
+                        self.sendControl(kind:"edge-ready", data:Data([1]), to:item.dev, wifiOnly:true)
+                    }
+                }
+            case "edge-text":
+                guard self.destinations().contains(item.dev), item.to == self.cfg.deviceName,
+                      let split = item.data.firstIndex(of:10),
+                      let route = EdgeRoute(String(decoding:item.data[..<split],as:UTF8.self)),
+                      let text = String(data:item.data.dropFirst(split+1),encoding:.utf8),
+                      (1...65536).contains(text.utf8.count) else { return }
+                self.arrival.show(route,peer:DeviceName.pretty(item.dev),value:text)
             case "diag-req":
                 Log.write("diag: \(item.dev) asked for diagnostics")
                 self.sendControl(kind: "diag", data: Data(self.diagnostics().utf8), to: item.dev)

@@ -20,14 +20,47 @@ struct FileDelivery: Equatable, Identifiable, Codable {
     var bytes: Int64 = 0
     var location: URL?
     var staged: URL?
+    var edgeRoute: String?
     var clipboard = false
+    var inHistory: Bool {
+        !state.canCancel && state != .receiving && (incoming || state != .failed)
+    }
+    var hasPortalProgress: Bool { (incoming ? state == .receiving : state == .sending && edgeRoute != nil) && !clipboard && bytes > 0 && bytes < size }
     var fraction: Double? {
         if state == .confirming { return 1 }
         return size > 0 ? min(1, Double(bytes) / Double(size)) : nil
     }
 }
 
+struct TransferRate {
+    private var time: TimeInterval
+    private var bytes: Int64 = 0
+    private var rate = 0.0
+
+    init(now: TimeInterval = ProcessInfo.processInfo.systemUptime) { time = now }
+
+    mutating func sample(_ total: Int64, now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        guard now > time, total > bytes else { return }
+        let recent = Double(total - bytes) / (now - time)
+        rate = rate == 0 ? recent : 0.7 * rate + 0.3 * recent
+        time = now
+        bytes = total
+    }
+
+    func label(size: Int64) -> String {
+        guard bytes < size else { return "Finishing…" }
+        guard rate > 0 else { return "Estimating…" }
+        let speed = rate >= 1_000_000 ? String(format: "%.1f MB/s", rate / 1_000_000)
+            : rate >= 1000 ? String(format: "%.0f KB/s", rate / 1000) : String(format: "%.0f B/s", rate)
+        let seconds = Int(min(86400, ceil(Double(size - bytes) / rate)))
+        let eta = seconds >= 86400 ? "1d+" : seconds >= 3600 ? "\(seconds/3600)h \(seconds/60%60)m"
+            : seconds >= 60 ? "\(seconds/60)m \(seconds%60)s" : "\(seconds)s"
+        return "\(speed) · \(eta) left"
+    }
+}
+
 final class FileQueue: ObservableObject {
+    private(set) var rates: [String: TransferRate] = [:]
     typealias Attempt = (@escaping (Int64) -> Void, @escaping () -> Void, @escaping (Bool) -> Void) -> (() -> Void)?
     @Published private(set) var rows: [FileDelivery] = []
     private var attempts: [String: Attempt] = [:]
@@ -79,6 +112,7 @@ final class FileQueue: ObservableObject {
     }
 
     func incoming(_ row: FileDelivery) {
+        if row.edgeRoute != nil && row.state == .receiving { rates[row.id] = TransferRate() }
         if let i = rows.firstIndex(where: { $0.id == row.id }) { rows[i] = row }
         else { rows.append(row) }
         if !row.clipboard { persist() }
@@ -91,6 +125,10 @@ final class FileQueue: ObservableObject {
         if let bytes { row.bytes = bytes }
         if let location { row.location = location }
         if let name { row.name = name }
+        if row.edgeRoute != nil {
+            if let state { rates[id] = state == .sending ? TransferRate() : nil }
+            if let bytes { rates[id]?.sample(bytes) }
+        }
         if row != rows[i] {
             rows[i] = row
             if !row.clipboard && state != nil { persist() }
@@ -101,6 +139,11 @@ final class FileQueue: ObservableObject {
         guard attempts[id] != nil, let row = rows.first(where: { $0.id == id && $0.state == .failed }) else { return }
         update(id, state: .waiting, bytes: 0)
         pump(row.peer)
+    }
+
+    func clearHistory() {
+        rows.removeAll(where: \.inHistory)
+        persist()
     }
 
     func discard(_ id: String) {

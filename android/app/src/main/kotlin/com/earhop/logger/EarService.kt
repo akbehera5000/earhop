@@ -112,7 +112,7 @@ class EarService : Service() {
         EhLog.w("service start dev=$name selftest=${Proto.selfTest()}")
 
         try {
-            link = UdpLink(this, 47474, secret, name) { s -> NameBook.add(s.dev); onPeer(s, "wifi") }
+            link = UdpLink(this, 47474, secret, name) { s -> NameBook.add(s.dev); onPeer(s, "wifi"); EdgeSharing.heard(this,s.dev) }
             link?.start()
         } catch (e: Exception) {
             EhLog.w("wifi link failed: ${e.message}")
@@ -231,6 +231,7 @@ class EarService : Service() {
 
         running = true
         EhState.running = true
+        EdgeSharing.refresh(this)
         thread = Thread({
             var seq = 0
             var lastKey = ""
@@ -803,6 +804,7 @@ class EarService : Service() {
         }
         running = false
         EhState.running = false
+        EdgeSharing.refresh(this)
         EhState.airPodsHandoffUntil = 0
         EhState.peers.clear()
         thread?.interrupt()

@@ -10,9 +10,10 @@ Your **AirPods Pro 2** or **Galaxy Buds2 Pro** jump to whichever device starts p
 Copy on your phone, paste on your PC. Send a photo from your Mac to your Android in a tap.
 **Free, open source, no cloud, no account.**
 
-[![Download for Mac](https://img.shields.io/badge/Download-Mac-9466FF?style=for-the-badge&logo=apple&logoColor=white)](https://github.com/akbehera5000/earhop/releases/latest/download/EarHop-Mac-1.4.2.dmg)
-[![Download for Windows](https://img.shields.io/badge/Download-Windows-4D9EFF?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/akbehera5000/earhop/releases/latest/download/EarHop-Setup-1.4.6.exe)
-[![Download for Android](https://img.shields.io/badge/Download-Android-30D158?style=for-the-badge&logo=android&logoColor=white)](https://github.com/akbehera5000/earhop/releases/latest/download/EarHop-Android-1.4.3.apk)
+[![Download for Mac](https://img.shields.io/badge/Download-Mac-9466FF?style=for-the-badge&logo=apple&logoColor=white)](https://github.com/akbehera5000/earhop/releases/download/v1.5.19/EarHop-Mac-1.5.19.dmg)
+[![Download for Windows](https://img.shields.io/badge/Download-Windows-4D9EFF?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/akbehera5000/earhop/releases/download/v1.4.5/EarHop-Setup-1.4.6.exe)
+[![Download for Android](https://img.shields.io/badge/Download-Android-30D158?style=for-the-badge&logo=android&logoColor=white)](https://github.com/akbehera5000/earhop/releases/download/v1.5.19/EarHop-Android-1.5.19.apk)
+[![Download for Android tablets](https://img.shields.io/badge/Download-Tablet-30D158?style=for-the-badge&logo=android&logoColor=white)](https://github.com/akbehera5000/earhop/releases/download/v1.5.19/EarHop-Tablet-1.5.19.apk)
 
 [![Latest release](https://img.shields.io/github/v/release/akbehera5000/earhop?label=latest&color=9466FF)](https://github.com/akbehera5000/earhop/releases/latest)
 ![Platforms](https://img.shields.io/badge/macOS%20%7C%20Windows%20%7C%20Android-supported-4D9EFF)
@@ -154,8 +155,7 @@ export JAVA_HOME=/opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home
 ./gradlew assembleRelease testDebugUnitTest
 ```
 
-Install `android/app/build/outputs/apk/release/app-release.apk` (also copied to `dist/earhop new.apk`) on the phone and
-the tablet. The release build is signed with the key in `~/.earhop/earhop-release.jks`, configured in
+Use the standard APK for phones and most tablets. For the dedicated ARM64 tablet build with optional Vector support, run `./gradlew -PearhopTablet=true assembleRelease testDebugUnitTest`. Both builds write to `android/app/build/outputs/apk/release/app-release.apk` and share an application ID. Save the first APK before building the second. The release build is signed with the key in `~/.earhop/earhop-release.jks`, configured in
 `~/.earhop/android-signing.properties` (storeFile, storePassword, keyAlias, keyPassword). Neither is in the repository;
 back them up, because updates must be signed with the same key. Without that file the release APK is unsigned;
 `./gradlew assembleDebug` still makes a debug build for development.
@@ -188,7 +188,7 @@ clipboard when **Include copied files** is enabled. In **Earbuds → Playback**,
 pause the prior app when you start or resume another app that exposes Windows media controls.
 
 
-**EarHop-Setup-1.4.6.exe** from the [latest release](https://github.com/akbehera5000/earhop/releases/latest)
+[**EarHop-Setup-1.4.6.exe**](https://github.com/akbehera5000/earhop/releases/download/v1.4.5/EarHop-Setup-1.4.6.exe)
 installs EarHop for your Windows account (no administrator rights, no .NET needed) in
 `%LOCALAPPDATA%\Programs\EarHop`, with a Start menu entry, an entry in Settings, Apps, Installed apps (Uninstall) and
 start at sign-in. Running a newer setup updates it and keeps your settings.
@@ -318,3 +318,9 @@ tests/run.sh          runs every automated test
 HANDOFF.md            engineering notes, history, open problems
 CHANGELOG.md          what changed and what informed it
 ```
+
+### Edge sharing between Mac and Android
+
+Enable **Edge sharing** in Mac Settings → Transfers and Android Transfers. Allow display over other apps on Android. Keep EarHop running and clipboard sync and receiving enabled on both devices, with neither paused. Both devices must be paired, available on Wi-Fi and included for sharing. No portals appear until a paired device is available. With one partner, drag to either edge. With multiple partners, aim for the desired device name on either edge. Allow up to 12 seconds for a disconnected device to disappear. Phone and tablet can share directly without a Mac. On Samsung, drag from My Files if another app blocks overlays. Drag a file or selected text from an app that supports dragging and release over the named edge target. Text is limited to 64 KiB. Tap Copy within three seconds to copy a selection. Files use the regular transfer queue. For longer transfers both devices show progress, speed and estimated time remaining. Each device measures its own speed so the estimates can differ slightly. Select Cancel on either device to stop the current file. The receiving popup offers Open for three seconds after saving. Cancelling cannot remove a file already saved.
+
+Click an available sent or received file in Transfers to open it. The Mac uses the original path for sent files. On Android, sent items depend on the local cache, which may be evicted or cleared with history. Older sent entries without a saved location do not have Open.

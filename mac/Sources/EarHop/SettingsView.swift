@@ -960,11 +960,15 @@ struct ClipboardPage: View {
 // MARK: Transfers
 
 private struct TransfersPage: View {
+    @AppStorage("edgeSharing") private var edgeSharing = false
     @ObservedObject var feed: SettingsFeed
     private var state: AppState { feed.state }
 
     var body: some View {
         SettingsPageView {
+            SGroup("Edge sharing", note: "Enable on each device. Drag files or selected text to a device name on either edge. Only available Wi-Fi devices appear.") {
+                Toggle("Show portals while dragging", isOn:$edgeSharing)
+            }
             SGroup("Receiving files", note: "Files sent to this Mac are saved in Downloads.") {
                 SRow(icon: ("folder.fill", .blue), title: "Downloads") {
                     Button("Open in Finder") {

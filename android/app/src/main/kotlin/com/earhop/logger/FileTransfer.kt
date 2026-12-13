@@ -162,7 +162,7 @@ object FileShare {
                         row.getLong("size"), row.optBoolean("incoming"), FileState.valueOf(row.getString("state")),
                         row.optLong("bytes"), row.optBoolean("canRetry"),
                         row.optString("location").takeIf { it.isNotEmpty() },
-                        row.optString("staged").takeIf { it.isNotEmpty() }, hidden = row.optBoolean("hidden"))
+                        row.optString("staged").takeIf { it.isNotEmpty() }, hidden = row.optBoolean("hidden"), edgeRoute = row.optString("edgeRoute").ifEmpty { null })
                 }.getOrNull()
             }
         }.getOrDefault(emptyList())
@@ -172,7 +172,7 @@ object FileShare {
                 val data = JSONArray(rows.map { row ->
                     JSONObject().put("id", row.id).put("name", row.name).put("peer", row.peer).put("size", row.size)
                         .put("incoming", row.incoming).put("state", row.state.name).put("bytes", row.bytes)
-                        .put("canRetry", row.canRetry).put("location", row.location).put("staged", row.staged).put("hidden", row.hidden)
+                        .put("canRetry", row.canRetry).put("location", row.location).put("staged", row.staged).put("hidden", row.hidden).put("edgeRoute",row.edgeRoute)
                 })
                 out = journal.startWrite()
                 out.write(data.toString().toByteArray())
@@ -207,12 +207,75 @@ object FileShare {
     }
 
     fun deliveries() = queue.snapshot()
-    fun clearHistory() = queue.clearHistory()
+    fun clearHistory(ctx: Context) {
+        val ids = queue.snapshot().filter { it.state == FileState.SENT }.map { it.id }
+        queue.clearHistory()
+        workers.execute {
+            for (id in ids) if (runCatching { UUID.fromString(id) }.isSuccess)
+                File(ctx.cacheDir,"sent-history/$id").deleteRecursively()
+        }
+    }
+
+    // Drag and share grants expire. Keep the already staged bytes in evictable private cache.
+    private fun retainSent(ctx: Context, source: File, row: FileDelivery) {
+        val dir = File(ctx.cacheDir,"sent-history/${row.id}")
+        val file = File(dir,FileStream.safeName(row.name))
+        if (!dir.mkdirs()) return
+        try {
+            android.system.Os.link(source.absolutePath,file.absolutePath)
+            val uri = FileProvider.getUriForFile(ctx,"${ctx.packageName}.received-files",file)
+            queue.update(row.id,location = uri.toString())
+        } catch (_: Exception) { dir.deleteRecursively() }
+    }
+
+    private val thumbnails = Executors.newFixedThreadPool(2)
+    fun thumbnail(view: android.widget.ImageView, location: String, name: String) {
+        val cr = view.context.applicationContext.contentResolver
+        view.tag = location
+        thumbnails.execute {
+            val uri = Uri.parse(location)
+            val bitmap = runCatching {
+                val type = android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(name.substringAfterLast('.', "").lowercase())
+                if (!(type ?: cr.getType(uri)).orEmpty().startsWith("image/")) return@execute
+                val options = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                cr.openInputStream(uri)?.use { android.graphics.BitmapFactory.decodeStream(it,null,options) }
+                if (options.outWidth <= 0 || options.outHeight <= 0) return@execute
+                options.inJustDecodeBounds = false
+                while (maxOf(options.outWidth,options.outHeight) / options.inSampleSize.coerceAtLeast(1) > 320)
+                    options.inSampleSize = options.inSampleSize.coerceAtLeast(1) * 2
+                cr.openInputStream(uri)?.use { android.graphics.BitmapFactory.decodeStream(it,null,options) }
+            }.getOrNull() ?: return@execute
+            view.post {
+                if (view.tag == location) {
+                    view.setImageBitmap(bitmap)
+                    view.visibility = android.view.View.VISIBLE
+                }
+            }
+        }
+    }
     fun retry(ctx: Context, id: String) {
         queue.retry(id)
         watchProgress(ctx.applicationContext)
     }
     fun cancel(id: String) = queue.cancel(id)
+
+    private val portalReads = ConcurrentHashMap<String, DataInputStream>()
+
+    fun cancelPortal(ctx: Context, id: String, from: String? = null) {
+        val row = queue.delivery(id) ?: return
+        if (row.edgeRoute == null || row.clipboard || (from != null && from != row.peer)) return
+        if (row.incoming) {
+            val input = portalReads.remove(id)
+            if (input == null && !(from != null && row.state == FileState.FAILED)) return
+            queue.update(id, FileState.CANCELLED)
+            if (input != null) workers.execute { runCatching { input.close() } }
+        } else {
+            if (!row.state.canCancel) return
+            queue.cancel(id)
+        }
+        EdgeSharing.endProgress(id)
+        if (from == null) ClipSync.sendControl(ctx,"edge-cancel",id.toByteArray(),row.peer,true)
+    }
     fun discard(id: String) = queue.discard(id)
 
     fun openReceived(ctx: Context, id: String) {
@@ -237,7 +300,7 @@ object FileShare {
             } catch (_: SecurityException) {
                 android.widget.Toast.makeText(ctx, "Could not open this file", android.widget.Toast.LENGTH_SHORT).show()
             }
-        } else android.widget.Toast.makeText(ctx, "File moved or deleted", android.widget.Toast.LENGTH_SHORT).show()
+        } else android.widget.Toast.makeText(ctx, "File moved, deleted or no longer available", android.widget.Toast.LENGTH_SHORT).show()
         if (ctx is ReceivedFileActivity) ctx.startActivity(Intent(ctx, MainActivity::class.java)
             .setAction(SHOW_TRANSFERS).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP))
     }
@@ -259,6 +322,7 @@ object FileShare {
         val size = meta.optLong("size", -1)
         if (size < 0) return null
         val key = "in:${item.dev}:${item.id}"
+        if (queue.delivery(key)?.state == FileState.CANCELLED) return null
         when (inbox.begin(key)) {
             FileInbox.Admission.BUSY -> return null
             FileInbox.Admission.COMPLETED -> {
@@ -269,16 +333,34 @@ object FileShare {
         }
         var committed = false
         try {
-            val row = FileDelivery(key, name, item.dev, size, incoming = true, state = FileState.RECEIVING, clipboard = item.kind == "clip-file")
+            val route = item.after.takeIf { item.kind == "file" && it.startsWith("edge:") }
+            if (route != null) portalReads[key] = inp
+            val row = FileDelivery(key, name, item.dev, size, incoming = true, state = FileState.RECEIVING,
+                clipboard = item.kind == "clip-file", edgeRoute = route)
             queue.add(row)
             watchProgress(ctx)
-            val progress = progressEveryHalfSecond { bytes -> queue.update(row.id, bytes = bytes) }
-            val write = { out: OutputStream -> FileStream.read(inp, out, secret, item.id, size, progress) }
+            val started = android.os.SystemClock.elapsedRealtime()
+            val rate = TransferRate(started)
+            val progress = progressEveryHalfSecond { bytes ->
+                queue.update(row.id, bytes = bytes)
+                if (!row.clipboard && item.after.startsWith("edge:") && android.os.SystemClock.elapsedRealtime() - started >= 500) {
+                    queue.delivery(key)?.portalPercent?.let { percent ->
+                        EdgeSharing.arrive(ctx,item.dev,item.after,name,null,key,percent,
+                            rate.sample(bytes,size,android.os.SystemClock.elapsedRealtime()))
+                    }
+                }
+            }
+            val write = { out: OutputStream ->
+                // Claim the stream before publishing. Cancel wins if it removed the input first.
+                FileStream.read(inp, out, secret, item.id, size, progress) &&
+                    (route == null || portalReads.remove(key, inp))
+            }
             val saved = try {
                 if (row.clipboard) stageClipboardCopy(ctx, item, name, write)?.let { SavedFile(it, null) }
                 else save(ctx, name, write)
             } catch (e: Exception) { null }
             if (saved == null) {
+                if (queue.delivery(key)?.state == FileState.CANCELLED) return null
                 EhLog.w("file: incoming stream incomplete or could not be saved")
                 queue.update(row.id, FileState.FAILED)
                 return null
@@ -286,11 +368,14 @@ object FileShare {
             committed = true
             queue.update(row.id, FileState.RECEIVED, size, location = saved.uri?.toString(), name = saved.name)
             ClipSync.confirmFile(ctx, item)
-            if (!row.clipboard) runCatching { notifyReceived(ctx, row, saved) }
+            if (!row.clipboard && !EdgeSharing.arrive(ctx,item.dev,item.after,saved.name,saved.uri,key))
+                runCatching { notifyReceived(ctx, row, saved) }
             EhLog.w(if (row.clipboard) "file: incoming stream on clipboard" else "file: incoming stream saved")
             return saved.name
         } finally {
+            portalReads.remove(key)
             inbox.finish(key, committed)
+            if (!committed && item.after.startsWith("edge:")) EdgeSharing.endProgress(key)
         }
     }
 
@@ -391,11 +476,11 @@ object FileShare {
 
     /** Reads the shared URIs before the originating activity ends and releases its grants. */
     fun enqueue(ctx: Context, uris: List<Uri>, targets: List<String>, clipboard: Boolean = false,
-                canSend: () -> Boolean = { true }, prepared: (Int) -> Unit, finished: (Int) -> Unit) {
+                canSend: () -> Boolean = { true }, edgeRoute: String? = null, prepared: (Int) -> Unit, finished: (Int) -> Unit) {
         enqueueSources(ctx, uris.map { uri -> ({ fileName(ctx, uri) }) to {
             require(uri.scheme == "content")
             ctx.contentResolver.openInputStream(uri) ?: throw java.io.IOException("Missing share stream")
-        } }, targets, prepared, finished, if (clipboard) UUID.randomUUID().toString() else "", canSend)
+        } }, targets, prepared, finished, if (clipboard) UUID.randomUUID().toString() else "", canSend, edgeRoute, uris)
     }
 
     internal fun fileName(ctx: Context, uri: Uri): String = runCatching {
@@ -419,7 +504,7 @@ object FileShare {
 
     private fun enqueueSources(ctx: Context, sources: List<Pair<() -> String, () -> java.io.InputStream>>,
                                targets: List<String>, prepared: (Int) -> Unit, finished: (Int) -> Unit, batch: String,
-                               canSend: () -> Boolean) {
+                               canSend: () -> Boolean, edgeRoute: String? = null, uris: List<Uri> = emptyList()) {
         initialize(ctx)
         val clipboard = batch.isNotEmpty()
         val copyStamp = if (clipboard) ClipSync.nextCopyStamp() else null
@@ -448,7 +533,8 @@ object FileShare {
                 val remaining = java.util.concurrent.atomic.AtomicInteger(targets.size)
                 for (dev in targets) {
                     val row = FileDelivery(UUID.randomUUID().toString(), name, dev, source.length(), canRetry = true,
-                        staged = source.name, clipboard = clipboard)
+                        staged = source.name, clipboard = clipboard, edgeRoute = edgeRoute,
+                        location = if (clipboard) null else uris.getOrNull(index)?.toString())
                     queue.add(row, releaseSource = { if (remaining.decrementAndGet() == 0) source.delete() },
                         attempt = sendAttempt(ctx, source, row, batch, copyStamp, canSend))
                 }
@@ -462,8 +548,21 @@ object FileShare {
     private fun sendAttempt(ctx: Context, source: File, row: FileDelivery, batch: String = "", copyStamp: Long? = null,
                             canSend: () -> Boolean = { true }): FileAttempt = { attempt, control, progress, written, done ->
         workers.execute {
-            val ok = canSend() && send(ctx, source, row, attempt, control, progressEveryHalfSecond(progress), written, batch, copyStamp)
+            val started = android.os.SystemClock.elapsedRealtime()
+            val rate = TransferRate(started)
+            val report = progressEveryHalfSecond { bytes ->
+                progress(bytes)
+                if (row.edgeRoute != null && android.os.SystemClock.elapsedRealtime() - started >= 500) {
+                    queue.delivery(row.id)?.portalPercent?.let { percent ->
+                        EdgeSharing.arrive(ctx,row.peer,row.edgeRoute,row.name,null,row.id,percent,
+                            rate.sample(bytes,row.size,android.os.SystemClock.elapsedRealtime()),outgoing=true)
+                    }
+                }
+            }
+            val ok = canSend() && send(ctx, source, row, attempt, control, report, written, batch, copyStamp)
+            if (row.edgeRoute != null) EdgeSharing.endProgress(row.id)
             if (ok && batch.isNotEmpty()) ClipSync.recordSentFile(ctx, row, source)
+            if (ok && batch.isEmpty()) retainSent(ctx,source,row)
             done(ok)
         }
     }
@@ -490,7 +589,7 @@ object FileShare {
             val meta = org.json.JSONObject().put("name", row.name).put("size", row.size).toString()
             val kind = if (batch.isEmpty()) "file" else "clip-file"
             val header = ClipCodec.encode(ClipItem(row.id, self, kind, "application/octet-stream",
-                copyStamp ?: System.currentTimeMillis(), meta.toByteArray(), row.peer, after = batch), secret) ?: return false
+                copyStamp ?: System.currentTimeMillis(), meta.toByteArray(), row.peer, after = row.edgeRoute ?: batch), secret) ?: return false
             Socket().use { socket ->
                 control.onCancel {
                     runCatching { socket.close() }

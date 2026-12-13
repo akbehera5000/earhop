@@ -1349,6 +1349,14 @@ object ClipSync {
             return
         }
         when (item.kind) {
+            "edge-cancel" -> if (item.to == self && item.data.size <= 64 && DeviceNames.valid(item.dev)) {
+                val remote = item.data.decodeToString()
+                val prefix = "in:$self:"
+                val id = remote.removePrefix(prefix)
+                if (id.length == 36 && runCatching { java.util.UUID.fromString(id) }.isSuccess)
+                    FileShare.cancelPortal(ctx, if (remote == id) "in:${item.dev}:$id" else id, item.dev)
+            }
+            "edge-offer", "edge-ready", "edge-text" -> if (item.to == self) main.post { EdgeSharing.control(ctx,item) }
             "ack", "clip-stale" -> {
                 val id = String(item.data, Charsets.UTF_8)
                 val applied = item.kind == "ack"

@@ -142,13 +142,21 @@ struct SGroup<Content: View>: View {
     let title: String?
     let note: String?
     let content: Content
-    init(_ title: String? = nil, note: String? = nil, @ViewBuilder _ content: () -> Content) {
+    let headerButton: Button<Text>?
+    init(_ title: String? = nil, note: String? = nil, headerButton: Button<Text>? = nil, @ViewBuilder _ content: () -> Content) {
+        self.headerButton = headerButton
         self.title = title; self.note = note; self.content = content()
     }
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             if let title {
-                Text(title).font(.system(size: 13, weight: .semibold)).foregroundStyle(.secondary).padding(.leading, 4)
+                HStack {
+                    Text(title).font(.system(size: 13, weight: .semibold)).foregroundStyle(.secondary).padding(.leading, 4)
+                    if let headerButton {
+                        Spacer()
+                        headerButton.controlSize(.small)
+                    }
+                }
             }
             VStack(alignment: .leading, spacing: 0) {
                 _VariadicView.Tree(RowLayout()) { content }

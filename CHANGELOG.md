@@ -1,5 +1,38 @@
 # Changelog
 
+## 2026-12-13 · Multiple portal destinations (Mac, Android and tablet 1.5.19)
+
+- Phone and tablet discover each other directly. Choose a named destination on either edge when several devices are available.
+
+## 2026-12-13 · Portal transfer estimates (Mac and Android phone 1.5.18)
+
+- Both devices show transfer speed and estimated time remaining below the progress bar.
+
+## 2026-12-13 · Portal controls (Mac and Android phone 1.5.17)
+
+- See progress on the sending device and cancel the current portal file from either device.
+
+## 2026-12-13 · Portal progress (Mac and Android phone 1.5.16)
+
+- Watch incoming portal files transfer in the receiving popup. Open becomes available for three seconds once the file is saved.
+
+## 2026-12-13 · Clear transfer history (Mac 1.5.15)
+
+- Clear the History list from Transfers in Settings or the menu bar. Files, active transfers and failed sends stay available.
+
+## 2026-12-13 · Hidden Mac launch (1.5.14)
+
+- Show edge targets and incoming transfers when EarHop starts hidden at login.
+
+## 2026-12-13 · Finder edge compatibility (Mac 1.5.13)
+
+- Accept ordinary Finder file drags when the source offers only the generic operation. Keep originals in place.
+
+## 2026-12-13 · Edge sharing and file previews (Mac and Android 1.5.12)
+
+- Enable Edge sharing in Transfers on both devices to send files and selected text over paired Wi-Fi. Drop at either edge to see an arrival with Open or Copy.
+- Open accessible files from transfer history. Images have small previews. Android caches sent files locally, and clearing history releases those copies. Mac uses the original file location.
+
 ## 2026-12-13 · Buds2 Pro media route confirmation (EarHop Tablet 1.5.11)
 
 - Wait for the selected Buds2 Pro media output before reporting a Tab S7+ handoff as successful.

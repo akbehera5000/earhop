@@ -65,6 +65,9 @@
             tools:replace="android:screenOrientation" />
 
         <activity
+            android:name=".EdgePortal$Grant" android:exported="false" android:excludeFromRecents="true"
+            android:taskAffinity="com.earhop.logger.edge" android:theme="@android:style/Theme.Translucent.NoTitleBar"/>
+        <activity
             android:name=".MainActivity"
             android:exported="true">
             <intent-filter>

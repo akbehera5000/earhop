@@ -1649,9 +1649,40 @@ if CommandLine.arguments.contains("--selftest") {
               next.rows.count == 2 && next.rows.last?.state == .failed && next.rows.last?.staged != nil)
         var released = false
         next.attach("out", releaseSource: { released = true }) { _, _, _ in nil }
+        try? Data("test".utf8).write(to: received)
+        next.incoming(.init(id: "active", name: "video", peer: "phone", size: 8, incoming: true, state: .receiving))
+        next.incoming(.init(id: "done", name: "photo", peer: "phone", size: 4, state: .sent))
+        next.clearHistory()
+        let restored = FileQueue()
+        restored.restore(from: journal)
+        check("clear history persists and keeps files, active transfers and failed sends",
+              next.rows.map(\.id) == ["out", "active"] && next.rows.last?.state == .receiving &&
+              restored.rows.map(\.id) == ["out", "active"] && !released && next.canRetry("out") &&
+              (try? Data(contentsOf: received)) == Data("test".utf8))
         next.discard("out")
-        check("discard removes a failed send and releases staging", released && next.rows.map(\.id) == ["in:phone:report"])
+        check("discard removes a failed send and releases staging", released && next.rows.map(\.id) == ["active"])
     }
+    check("edge drops accept Finder generic and prefer copy without moving originals",
+          DropEdges.operation(.generic) == .generic && DropEdges.operation([.generic,.copy]) == .copy &&
+          DropEdges.operation([.move,.delete]).isEmpty)
+    var rate = TransferRate(now: 0)
+    rate.sample(2_000_000, now: 1)
+    check("portal rate and ETA", rate.label(size: 126_000_000).hasSuffix("MB/s · 1m 2s left"))
+    rate.sample(3_000_000, now: 2)
+    check("portal speed smooths short dips", rate.label(size: 20_000_000).hasSuffix("10s left"))
+    check("portal final bytes", rate.label(size: 3_000_000) == "Finishing…")
+    var receiving = FileDelivery(id: "r", name: "test", peer: "phone", size: 80, incoming: true, state: .receiving, bytes: 20)
+    check("portal progress uses received bytes", receiving.hasPortalProgress && receiving.fraction == 0.25)
+    var sending = FileDelivery(id: "s", name: "test", peer: "phone", size: 80, state: .sending, bytes: 20)
+    check("ordinary sends have no portal popup", !sending.hasPortalProgress)
+    sending.edgeRoute = "edge:L:0.5"
+    check("outgoing progress uses the departure edge", sending.hasPortalProgress &&
+          EdgeRoute("edge:L:0.5")?.sendingSide().entersFromLeft == true)
+    receiving.bytes = 80
+    check("complete file skips progress", !receiving.hasPortalProgress)
+    check("portal direction and bounds", EdgeRoute("edge:R:0.3")?.entersFromLeft == true &&
+          EdgeRoute("edge:L:1")?.entersFromLeft == false && EdgeRoute("edge:L:nan") == nil &&
+          EdgeRoute("edge:R:1.01") == nil && EdgeRoute("edge:X:0") == nil)
     var scheduledFileRetries: [(Double, () -> Void)] = []
     let transferQueue = FileQueue { scheduledFileRetries.append(($0, $1)) }
     var fileStarts: [String] = []

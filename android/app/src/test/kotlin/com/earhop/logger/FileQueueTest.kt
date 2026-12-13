@@ -11,6 +11,47 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class FileQueueTest {
+    @Test fun portalTargetsExpireAndRespectAvailability() {
+        val seen = mapOf("tab" to 5000L, "mac" to 7000L)
+        assertEquals(listOf("mac","tab"),portalPeers(seen,8000L) { true })
+        assertEquals(listOf("tab"),portalPeers(seen,8000L) { it != "mac" })
+        assertEquals(listOf("mac"),portalPeers(seen,17000L) { true })
+        assertTrue(portalPeers(seen,19000L) { true }.isEmpty())
+        assertTrue(portalPeers(seen,8000L) { false }.isEmpty())
+    }
+
+    @Test fun transferSpeedAndTimeRemaining() {
+        val rate = TransferRate(0)
+        assertEquals("Estimating…",rate.sample(0,80,0))
+        assertTrue(rate.sample(2_000_000,126_000_000,1000).endsWith("MB/s · 1m 2s left"))
+        assertTrue(rate.sample(3_000_000,20_000_000,2000).endsWith("10s left"))
+        assertEquals("Finishing…",rate.sample(4,4,3000))
+        assertTrue(TransferRate(0).sample(5000,6000,1000).endsWith("KB/s · 1s left"))
+    }
+
+    @Test fun portalShowsOnlyActiveEdgeSends() {
+        val row = FileDelivery("id","sample","mac",80,state=FileState.SENDING,bytes=20)
+        assertNull(row.portalPercent)
+        val edge = row.copy(edgeRoute="edge:R:0.5")
+        assertEquals(25,edge.portalPercent)
+        assertNull(edge.copy(state=FileState.CANCELLED).portalPercent)
+    }
+
+    @Test fun portalShowsOnlyPartialIncomingFiles() {
+        val row = FileDelivery("id","sample","mac",80,incoming=true,state=FileState.RECEIVING,bytes=20)
+        assertEquals(25,row.portalPercent)
+        assertNull(row.copy(bytes=80).portalPercent)
+        assertNull(row.copy(clipboard=true).portalPercent)
+        assertNull(row.copy(state=FileState.FAILED).portalPercent)
+    }
+
+    @Test fun completedFilesWithLocationsOpen() {
+        val row = FileDelivery("id","photo.png","mac",123,location="content://example/photo")
+        for (state in FileState.values())
+            assertEquals(state == FileState.SENT || state == FileState.RECEIVED,row.copy(state=state).canOpen)
+        assertFalse(row.copy(state=FileState.SENT,location=null).canOpen)
+        assertFalse(row.copy(state=FileState.RECEIVED,clipboard=true).canOpen)
+    }
     @Test fun fifoRetriesAndManualRetry() {
         val timers = mutableListOf<Pair<Long, () -> Unit>>()
         val queue = FileQueue { seconds, run -> timers.add(seconds to run) }

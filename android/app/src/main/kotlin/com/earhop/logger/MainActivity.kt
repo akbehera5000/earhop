@@ -126,7 +126,7 @@ class MainActivity : Activity() {
     private lateinit var transferHistory: LinearLayout
     private lateinit var transferEmpty: LinearLayout
     private val transferViews = HashMap<String, TransferRow>()
-    private data class TransferRow(val body: LinearLayout, val title: TextView, val details: TextView, val action: Button, val discard: Button, val meter: LinearLayout,
+    private data class TransferRow(val body: LinearLayout, val image: ImageView, val title: TextView, val details: TextView, val action: Button, val discard: Button, val meter: LinearLayout,
                                    val bar: android.widget.ProgressBar, val percent: TextView)
     private var shownTransfers: List<FileDelivery>? = null
     private lateinit var recentBox: LinearLayout
@@ -1650,6 +1650,15 @@ class MainActivity : Activity() {
         }
         send.addView(button("Choose files to send", true) { chooseTransferFiles() })
         send.addView(transferCount.also { it.textSize = 14f; it.setTextColor(subC) }, lp(9))
+        val edges = card("Edge sharing")
+        switchRow(edges,"Show portals while dragging","Enable on each device. Drag files or selected text to a device name on either edge. Only available Wi-Fi devices appear.",
+            { prefs.getBoolean("edgeSharing",false) }) { on ->
+            prefs.edit().putBoolean("edgeSharing",on).apply()
+            if (on && !Settings.canDrawOverlays(this)) {
+                startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,Uri.parse("package:$packageName")))
+            }
+            EdgeSharing.refresh(this)
+        }
         transferEmpty = card("No transfers yet", "From another app, use Share → Send with EarHop.")
         activeTransfers = card("Queue")
         transferHistory = card(null)
@@ -1665,7 +1674,7 @@ class MainActivity : Activity() {
                     setMessage("Removes sent, received, and cancelled entries. Your files and current queue stay as they are.")
                     setNegativeButton("Keep history", null)
                     setPositiveButton("Clear history") { _, _ ->
-                        FileShare.clearHistory()
+                        FileShare.clearHistory(applicationContext)
                         refreshTransfers()
                     }
                 }
@@ -2557,7 +2566,9 @@ class MainActivity : Activity() {
                 val peer = "${if (file.incoming) "From" else "To"} ${pretty(file.peer)}"
                 row.details.text = "$status · $peer · $size"
                 val resend = file.state == FileState.FAILED && file.canRetry
-                val open = file.state == FileState.RECEIVED && file.location != null
+                val open = file.canOpen
+                if (open && row.image.tag != file.location) FileShare.thumbnail(row.image,file.location!!,file.name)
+                if (open) row.body.setOnClickListener { FileShare.openReceived(this,file.id) }
                 row.action.visibility = if (open || !file.incoming && (file.state.canCancel || resend)) View.VISIBLE else View.GONE
                 row.action.text = when {
                     open -> "Open"
@@ -2599,7 +2610,7 @@ class MainActivity : Activity() {
         val action = button("", false) {
             val current = FileShare.deliveries().firstOrNull { it.id == file.id }
             when (current?.state) {
-                FileState.RECEIVED -> FileShare.openReceived(this, file.id)
+                FileState.RECEIVED, FileState.SENT -> FileShare.openReceived(this, file.id)
                 FileState.FAILED -> FileShare.retry(this, file.id)
                 else -> FileShare.cancel(file.id)
             }
@@ -2632,7 +2643,14 @@ class MainActivity : Activity() {
         meter.addView(percent, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
             .apply { marginStart = dp(9) })
         body.addView(meter, lp(6))
-        return TransferRow(body, title, details, action, discard, meter, bar, percent)
+        val image = ImageView(this).apply {
+            visibility = View.GONE
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            background = round(chipC,10)
+            clipToOutline = true
+        }
+        header.addView(image,0,LinearLayout.LayoutParams(dp(46),dp(46)).apply { marginEnd = dp(10) })
+        return TransferRow(body, image, title, details, action, discard, meter, bar, percent)
     }
 
     private val clipMethods = listOf("ble" to "Bluetooth", "both" to "Both", "wifi" to "Wi-Fi")
@@ -4176,6 +4194,8 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        EdgePortal.owner = java.lang.ref.WeakReference(this)
+        EdgeSharing.refresh(this)
         if (currentPage == "Compatibility" && RootShell.state == "available") {
             compatibilityWork("Checking setup…") { AirPodsCompatibility.status() }
         }

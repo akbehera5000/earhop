@@ -133,6 +133,32 @@ Mac with Buds: if the channel is not open, ear is assumed `both`. The channel cl
 
 ## 7. History of significant bugs and fixes (so you do not redo them)
 
+### 2026-12-13 · Portal discovery with multiple peers
+
+Single-peer checks previously hid both Mac targets and only the Mac sent discovery offers. Android now probes from signed Wi-Fi status even in Bluetooth-only switching mode. Both platforms answer targeted offers and keep only eligible Wi-Fi peers heard in the last 12 seconds. Freeze the sorted target list when a drag starts and recheck the named destination on release. Verify zero, one and two peers. Samsung My Files supports global drags while DocumentsUI can hide overlays.
+
+### 2026-12-13 · Portal speed and remaining time
+
+Each endpoint measures its own bytes using monotonic elapsed time. Start with the first valid sample, then blend 30% of each new reading into the previous rate. Reset on each attempt. These values stay out of the transfer journal and wire format.
+
+### 2026-12-13 · Two-way portal cancellation
+
+Send edge-cancel as a targeted encrypted control with the local row ID. Outgoing rows use the file UUID and receiving rows use in:<sender>:<UUID>. Validate the target and peer before cancelling a portal row. Abort the local stream and leave cleanup to the existing staging path. A receiver cancellation must stop sender retries as well. Test both buttons in both directions.
+
+### 2026-12-13 · Portal progress
+
+Use the existing half-second receiver callbacks and a validated edge route. Key progress to the incoming transfer. Skip quick copies, clipboard files and ordinary sends. Start the three-second action timer only after saving. Verify with a large file in both directions and compare checksums.
+
+### 2026-12-13 · Clear Mac transfer history
+
+FileDelivery.inHistory scopes the list and the confirmed removal together, including collapsed rows. Keep pending retries in Needs Attention. Clear only the journal rows, never the files or the live duplicate tracker.
+
+### 2026-12-13 · Edge sharing
+
+Launch with `open -gj /Applications/EarHop.app` after quitting, wait for peer discovery and drag selected text to either edge without opening the menu. Both drop panels and the incoming panel need `canHide = false`. Setting only `hidesOnDeactivate = false` leaves them hidden at launch. Keep the app itself inactive. Drag a file back twice and check that the whole Open button fits after the animation. Size the window before attaching the new hosting view so the 480 × 300 animation does not determine the 330 × 100 card layout.
+
+Finder can advertise only NSDragOperation.generic for file URLs. Accept it for both files and text, prefer copy and reject move-only or delete-only drags. Edge offers and replies are targeted Wi-Fi control frames. File drops use the normal queue with an optional edge position in the encrypted after field. Reserve clipboard batches for clip-file. Edge text is separate from automatic clipboard sync. Never install a competing global drop target alongside the test app. On Vivo the glass window must have full alpha to prevent unblurred text leaking through. Use screen coordinates for the settled card and attach content before requesting blur. Android share grants expire after staging, so sent history uses an evictable private cache link. Mac history stores the original URL independently of staging. Legacy sends without source references cannot be reconstructed safely.
+
 **2026-12-13, three-device explicit file sharing audit.** Mac 1.5.11, Vivo 1.5.10 and Tab 1.5.11-tablet each sent a unique PNG to the other two devices through the normal Send picker. All six sends were confirmed and saved bytes matched their sources by SHA-256. Both Android-to-Mac notifications opened the exact file in the Mac's registered image viewer. Vivo and Tab notification taps reached their native image choosers, and the owner confirmed the image rendered on both after selection. The full automated suite passed. Large-file throughput and live cancellation or restart during transfer were outside this run. The consolidated Windows implementation brief is in `docs/WINDOWS_CODEX_HANDOFF_FINAL.md`.
 
 **2026-12-13, Buds2 Pro route confirmation on the Tab S7+ (1.5.11-tablet).** Both earbud profiles now use the tablet's selected media output check before completing a media handoff. The Mac-to-Tab live Buds2 Pro claim reached A2DP first, then confirmed the media route about 650 ms later. EarHop reported success only after confirmation, 6.261 seconds from claim on the first attempt. The signed tablet APK installed in place and the repository suite passed.

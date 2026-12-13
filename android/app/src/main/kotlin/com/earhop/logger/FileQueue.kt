@@ -14,12 +14,44 @@ enum class FileState(val label: String) {
 data class FileDelivery(
     val id: String, val name: String, val peer: String, val size: Long, val incoming: Boolean = false,
     val state: FileState = FileState.WAITING, val bytes: Long = 0, val canRetry: Boolean = false,
-    val location: String? = null, val staged: String? = null, val clipboard: Boolean = false, val hidden: Boolean = false
+    val location: String? = null, val staged: String? = null, val clipboard: Boolean = false, val hidden: Boolean = false, val edgeRoute: String? = null
 ) {
+    val canOpen get() = location != null && !clipboard && (state == FileState.RECEIVED || state == FileState.SENT)
+    val portalPercent: Int? get() = if (!clipboard && bytes > 0 && bytes < size &&
+        (if (incoming) state == FileState.RECEIVING else state == FileState.SENDING && edgeRoute != null)) percent else null
     val percent: Int? get() = when {
         state == FileState.CONFIRMING -> 100
         size > 0 -> (100.0 * bytes / size).toInt().coerceIn(0, 100)
         else -> null
+    }
+}
+
+internal class TransferRate(private var time: Long) {
+    private var bytes = 0L
+    private var rate = 0.0
+
+    fun sample(total: Long, size: Long, now: Long): String {
+        if (now > time && total > bytes) {
+            val recent = (total - bytes) * 1000.0 / (now - time)
+            rate = if (rate == 0.0) recent else 0.7 * rate + 0.3 * recent
+            bytes = total
+            time = now
+        }
+        if (total >= size) return "Finishing…"
+        if (rate <= 0) return "Estimating…"
+        val speed = when {
+            rate >= 1_000_000 -> "%.1f MB/s".format(rate / 1_000_000)
+            rate >= 1000 -> "%.0f KB/s".format(rate / 1000)
+            else -> "%.0f B/s".format(rate)
+        }
+        val seconds = kotlin.math.ceil((size - total) / rate).toLong()
+        val eta = when {
+            seconds >= 86400 -> "1d+"
+            seconds >= 3600 -> "${seconds/3600}h ${seconds/60%60}m"
+            seconds >= 60 -> "${seconds/60}m ${seconds%60}s"
+            else -> "${seconds}s"
+        }
+        return "$speed · $eta left"
     }
 }
 
