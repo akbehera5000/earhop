@@ -11,7 +11,7 @@ Copy on your phone, paste on your PC. Send a photo from your Mac to your Android
 **Free, open source, no cloud, no account.**
 
 [![Download for Mac](https://img.shields.io/badge/Download-Mac-9466FF?style=for-the-badge&logo=apple&logoColor=white)](https://github.com/akbehera5000/earhop/releases/latest)
-[![Download for Windows](https://img.shields.io/badge/Download-Windows-4D9EFF?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/akbehera5000/earhop/releases/download/v1.4.5/EarHop-Setup-1.4.6.exe)
+[![Download for Windows](https://img.shields.io/badge/Download-Windows-4D9EFF?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/akbehera5000/earhop/releases/download/windows-portal-v1.4.13/EarHop-Setup-1.4.13.exe)
 [![Download for Android phones and tablets](https://img.shields.io/badge/Download-Android-30D158?style=for-the-badge&logo=android&logoColor=white)](https://github.com/akbehera5000/earhop/releases/latest)
 
 [![Latest release](https://img.shields.io/github/v/release/akbehera5000/earhop?label=latest&color=9466FF)](https://github.com/akbehera5000/earhop/releases/latest)
@@ -181,13 +181,13 @@ All tests at once: `bash tests/run.sh`.
 
 ## Windows
 
-On Windows 1.4.6, open **Transfers** to send files, track progress or resend a failed transfer. Files sent through
+On Windows 1.4.13, enable **Edge sharing** in **Transfers** to use Portal over paired Wi-Fi. Open **Transfers** to send files, track progress or resend a failed transfer. Files sent through
 Transfers are saved in your received-files folder. Files you copy through File Explorer go to the receiving device's
 clipboard when **Include copied files** is enabled. In **Earbuds → Playback**, enable **One player at a time** to
 pause the prior app when you start or resume another app that exposes Windows media controls.
 
 
-[**EarHop-Setup-1.4.6.exe**](https://github.com/akbehera5000/earhop/releases/download/v1.4.5/EarHop-Setup-1.4.6.exe)
+[**EarHop-Setup-1.4.13.exe**](https://github.com/akbehera5000/earhop/releases/download/windows-portal-v1.4.13/EarHop-Setup-1.4.13.exe)
 installs EarHop for your Windows account (no administrator rights, no .NET needed) in
 `%LOCALAPPDATA%\Programs\EarHop`, with a Start menu entry, an entry in Settings, Apps, Installed apps (Uninstall) and
 start at sign-in. Running a newer setup updates it and keeps your settings.
