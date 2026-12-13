@@ -1,0 +1,55 @@
+name: Windows Portal 1.4.13 release build
+on:
+  push:
+    branches: [release-build/windows-portal-1.4.13]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: aa872379741bd6048073ddc665bd7f407e8daa6d
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+      - name: Test and publish
+        shell: pwsh
+        run: |
+          $version = (dotnet --list-sdks | Where-Object { $_ -like '8.0.*' } | Select-Object -Last 1).Split(' ')[0]
+          dotnet new globaljson --sdk-version $version
+          dotnet run --project windows/EarHop.Tests -c Release
+          if ($LASTEXITCODE) { exit 1 }
+          dotnet publish windows/EarHop -c Release -o output -p:IncludeSourceRevisionInInformationalVersion=false
+          if ($LASTEXITCODE) { exit 1 }
+          $exe = Get-Item output/EarHop.exe
+          if ($exe.VersionInfo.ProductVersion -ne '1.4.13' -or $exe.Length -lt 50000000) { throw 'Unexpected installer' }
+          Move-Item -LiteralPath $exe.FullName -Destination EarHop-Setup-1.4.13.exe
+          Get-FileHash EarHop-Setup-1.4.13.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: portal-installer
+          path: EarHop-Setup-1.4.13.exe
+          retention-days: 1
+  attach:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: portal-installer
+      - name: Attach installer to the existing draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          test "$(gh api repos/akbehera5000/earhop/releases/480684442 --jq '.draft and (.tag_name=="windows-portal-v1.4.13") and (.assets|length==0)')" = true
+          sha256sum EarHop-Setup-1.4.13.exe
+          gh api --method POST -H 'Content-Type: application/octet-stream' --input EarHop-Setup-1.4.13.exe 'https://uploads.github.com/repos/akbehera5000/earhop/releases/480684442/assets?name=EarHop-Setup-1.4.13.exe' --jq '.digest'
+
