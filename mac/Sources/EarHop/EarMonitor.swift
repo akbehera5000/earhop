@@ -12,8 +12,9 @@ final class EarMonitor: NSObject, CBCentralManagerDelegate {
     private let knownModels: Set<UInt16>
     private var lastRejectLog = Date.distantPast
     /// One entry per broadcasting address: in-ear count, smoothed signal strength, battery.
-    private struct Source { var count: Int; var rssi: Double; var at: Date; var wornSide: Beacon.Side?; var inCase: Set<Beacon.Side> = []; var leftBattery: Int?; var rightBattery: Int?; var cas: Int?; var casAt: Date? }
+    private struct Source { var count: Int; var rssi: Double; var at: Date; var wearAt: Date = .distantPast; var wornSide: Beacon.Side?; var inCase: Set<Beacon.Side> = []; var leftBattery: Int?; var rightBattery: Int?; var cas: Int?; var casAt: Date? }
     private var sources: [UUID: Source] = [:]
+    var onPicture: ((Beacon) -> Void)?
     var onServiceUUIDs: (([CBUUID], UUID) -> Void)?
     private var lastRawLog = Date.distantPast
     private var lastKey = ""
@@ -34,7 +35,7 @@ final class EarMonitor: NSObject, CBCentralManagerDelegate {
     private(set) var wornSide: Beacon.Side?
 
     var ear: Ear {
-        let fresh = sources.values.filter { Date().timeIntervalSince($0.at) < (gentle ? 6 : 2.5) }
+        let fresh = sources.values.filter { Date().timeIntervalSince($0.wearAt) < (gentle ? 6 : 2.5) }
         let raw = Beacon.pick(fresh.map { ($0.count, $0.rssi) }).map { n -> Ear in n == 2 ? .both : (n == 1 ? .one : .none) }
         let shown = smoother.update(raw, now: Date())
         wornSide = shown == .one && raw == .one ? Beacon.pickWornSide(fresh.map { ($0.wornSide, $0.rssi) }) : nil
@@ -135,14 +136,16 @@ final class EarMonitor: NSObject, CBCentralManagerDelegate {
         let count = ear == .both ? 2 : (ear == .one ? 1 : 0)
         guard ear != .unknown || sources[p.identifier] != nil else { return }
         var s = sources[p.identifier] ?? Source(count: count, rssi: Double(rssi), at: Date())
-        if ear != .unknown { s.count = count }
+        s.at = Date()
+        if ear != .unknown { s.count = count; s.wearAt = s.at }
         s.wornSide = beacon.wornSide
         s.rssi = s.rssi * 0.7 + Double(rssi) * 0.3
-        s.at = Date()
         s.leftBattery = beacon.leftBattery; s.rightBattery = beacon.rightBattery
         s.inCase = beacon.inCase
         if let c = beacon.caseLevel { s.cas = c; s.casAt = Date() }
         sources[p.identifier] = s
+        // Only artwork can respond before the wear smoother confirms a change.
+        if ear != .unknown, s.rssi >= (strongest?.rssi ?? s.rssi) - 8 { onPicture?(beacon) }
         sources = sources.filter { Date().timeIntervalSince($0.value.at) < 30 }
     }
 }

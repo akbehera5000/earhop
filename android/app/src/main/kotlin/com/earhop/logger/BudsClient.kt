@@ -118,6 +118,7 @@ class BudsClient(private val ctx: Context, private val filter: () -> String, pri
         return true
     }
 
+    var onWearChanged: (() -> Unit)? = null
     @Volatile var onEqualizerChoice: ((String) -> Unit)? = null
     @Volatile var ownEqualizer: () -> String? = { null }
 
@@ -449,6 +450,7 @@ class BudsClient(private val ctx: Context, private val filter: () -> String, pri
                         val sn = snapshot()
                         EhLog.w("buds: wear $lastEar -> $ear (L=${sn.placeL} R=${sn.placeR})")
                         lastEar = ear
+                        if (m.verified) onWearChanged?.invoke()
                     }
                 }
                 if (ended && m.verified) synchronized(this) {

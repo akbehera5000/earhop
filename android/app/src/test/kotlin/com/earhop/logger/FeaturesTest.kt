@@ -9,10 +9,47 @@ import org.junit.Test
 
 /** Stage 3 features: file streams, battery alerts, shared settings. */
 class FeaturesTest {
+    @Test fun homeArtworkFollowsWearAndPlaybackForBothPairs() {
+        for (stem in listOf(false, true)) {
+            val worn = BudsView.Bud(86, "wearing")
+            val charging = BudsView.Bud(72, "case", true)
+            val pair = BudsView.Model(worn, worn, stem = stem, playing = true)
+            assertTrue(pair.showWaveMotion)
+            assertFalse(pair.copy(playing = false).showWaveMotion)
+            assertFalse(pair.copy(left = charging).caseOpen)
+            assertTrue(pair.copy(left = charging, lidOpen = true).caseOpen)
+            assertFalse(pair.copy(lidOpen = true).caseOpen)
+            assertTrue(pair.showsSound(worn))
+            assertFalse(pair.showsSound(charging))
+            assertFalse(pair.copy(stowed = true).showsSound(worn))
+            assertTrue(pair.copy(right = charging, lidOpen = true).caseOpen)
+            assertFalse(pair.copy(left = charging, right = charging).showWaveMotion)
+            assertFalse(pair.copy(stowed = true).caseOpen)
+            assertEquals("case", pair.copy(stowed = true).place(worn))
+        }
+    }
+
+    @Test fun phoneLidReportsAreIndependentOfWear() {
+        val report = hex("071901242073aa9a33")
+        assertTrue(BudsPresentation.openLid(0x2024, report))
+        assertFalse(BudsPresentation.openLid(0x2024, report.copyOf(8)))
+        assertFalse(BudsPresentation.openLid(0x2014, report))
+        report[8] = 0x3b
+        assertFalse(BudsPresentation.openLid(0x2024, report))
+        val state = BudsProtocol.State()
+        for (code in listOf(0x13,0x14,0x31,0x41)) {
+            BudsProtocol.apply(BudsProtocol.Msg(BudsProtocol.ID_STATUS, byteArrayOf(0,80,81,0,0,code.toByte(),72)), state)
+            assertEquals(1, state.wearing)
+            assertEquals(code == 0x13 || code == 0x31, state.copy().lidOpen)
+        }
+    }
+
     private fun hex(s: String) = ByteArray(s.length / 2) { s.substring(it * 2, it * 2 + 2).toInt(16).toByte() }
 
     @Test fun remoteIllustrationFollowsTheOwnersPlacementAndPlayback() {
         val shared = BudsPresentation("wearing", "case", true)
+        assertFalse(shared.copy(playing = false).forPeer("one", true).playing)
+        assertFalse(shared.forPeer("one", false).playing)
         assertEquals("airpods" to shared, BudsPresentation.decode(shared.encode("airpods")))
         assertEquals(shared, shared.forPeer("one", true))
         assertFalse(shared.forPeer("one", false).playing)
@@ -42,8 +79,11 @@ class FeaturesTest {
     @Test fun airPodsReleaseSettlesSoonerWhenThePeerConfirms() {
         val now = 20_000L
         val peer = PeerState("mac", false, "both", false, false, "ble", now - 100, prof = "airpods")
-        assertEquals(750L, airPodsReleaseDelay(peer.copy(via = "handoff"), now))
-        assertEquals(1250L, airPodsReleaseDelay(peer, now))
+        val confirmed = peer.copy(verifiedReleaseAt = now - 250)
+        assertEquals(750L, airPodsReleaseDelay(confirmed, now))
+        assertEquals(1000L, airPodsReleaseDelay(confirmed.copy(verifiedReleaseAt = now - 5000), now))
+        assertEquals(2250L, airPodsReleaseDelay(confirmed.copy(owner = true), now))
+        assertEquals(1000L, airPodsReleaseDelay(peer, now))
         assertEquals(2250L, airPodsReleaseDelay(peer.copy(owner = true), now))
         assertEquals(2250L, airPodsReleaseDelay(peer.copy(prof = "buds"), now))
         assertEquals(2250L, airPodsReleaseDelay(peer.copy(seenAt = now - 5000), now))
@@ -151,7 +191,7 @@ class FeaturesTest {
         assertFalse(auto.newerThan(auto))
         assertTrue(buds.newerThan(EarbudSelection("airpods", 1000)))
         val peers = setOf("mac")
-        assertEquals(peers to peers, ClipRoute.plan(EarbudSelection.KIND, 180, "both", peers, peers, peers, 65536))
+        assertEquals(emptySet<String>() to peers, ClipRoute.plan(EarbudSelection.KIND, 180, "both", peers, peers, peers, 65536))
     }
 
     @Test fun supersededClaimCanStartAgainWithoutAFailure() {
@@ -170,6 +210,15 @@ class FeaturesTest {
         assertEquals(peers to peers, ClipRoute.plan("buds-release", 320, "both", peers, reachable, reachable, 65536))
         assertFalse(PeerOrder.accept(41, 40, true, 2000, 2400).first)
         assertTrue(PeerOrder.accept(41, 42, true, 2000, 2400).first)
+    }
+
+    @Test fun portalChoiceRejectsOldAndInvalidUpdates() {
+        fun merge(style: String, stamp: Long) = SettingsSync.merge(mapOf("portalAnimation" to 3L),
+            mapOf("portalAnimation" to Pair(style, stamp)), 0L)
+        assertTrue(merge("invalid", 7).isEmpty())
+        assertTrue(merge("orbit", 2).isEmpty())
+        assertEquals("aurora", merge("aurora", 7)["portalAnimation"]?.first)
+        assertEquals("ripple", merge("ripple", 7)["portalAnimation"]?.first)
     }
 
     @Test fun sharedSettingsNewestWins() {

@@ -29,6 +29,9 @@ struct BudsPresentation: Equatable {
         let count = [left, right].filter { $0 == "wearing" }.count
         let expected = ear == .both ? 2 : ear == .one ? 1 : ear == .none ? 0 : -1
         let live = playing && self.playing
+        if ear == .unknown && left == "case" && right == "case" {
+            return .init(left: left, right: right, playing: false)
+        }
         if count != expected || ear == .none && [left, right].contains("unknown") {
             return Self.fallback(ear, playing: live)
         }

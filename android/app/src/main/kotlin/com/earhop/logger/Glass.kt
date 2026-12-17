@@ -3,14 +3,7 @@ package com.earhop.logger
 import android.content.Context
 import android.content.res.ColorStateList
 import android.content.res.Configuration
-import android.graphics.Bitmap
-import android.graphics.BitmapShader
-import android.graphics.Canvas
 import android.graphics.Color
-import android.graphics.ColorFilter
-import android.graphics.Paint
-import android.graphics.PixelFormat
-import android.graphics.Shader
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.LayerDrawable
@@ -46,7 +39,7 @@ class Glass(private val ctx: Context, val night: Boolean, val accent: Int) {
     val off = 0xFFA07878.toInt()
     /** Text on a primary button and on the selected segment. */
     val onPrimary = if (night) 0xFF000000.toInt() else 0xFFFFFFFF.toInt()
-    val primary = if (night) 0xFFFFFFFF.toInt() else 0xFF111114.toInt()
+    val primary = if (night) 0xFFB0A9FF.toInt() else if (night) 0xFFFFFFFF.toInt() else 0xFF111114.toInt()
 
     /** Colours for the noise selector and stop sliders. The glow is the accent (decoration only). */
     fun controls(glowColor: Int) = ControlColors(text, sub, if (night) 0xFF2A2A2E.toInt() else 0xFFE4E4EA.toInt(),
@@ -73,11 +66,12 @@ class Glass(private val ctx: Context, val night: Boolean, val accent: Int) {
     }
 
     /** The page: black (or light grey) with a faint dot grid, drawn from one small repeated tile. */
-    fun page(): Drawable = DotGrid(bg, if (night) 0x12FFFFFF else 0x10000000, dp(18), dpf(0.8f))
+    fun page(): Drawable = android.graphics.drawable.ColorDrawable(bg)
 
     /** A neutral card: graphite fading darker towards the bottom, with a thin rim. */
     fun surface(r: Int, strong: Boolean = false, tint: Int = 0): Drawable {
         val base = if (tint != 0) GradientDrawable().apply { setColor(tint) }
+            else if (night) GradientDrawable(GradientDrawable.Orientation.TL_BR, if (strong) intArrayOf(0xFF302F40.toInt(),0xFF191924.toInt()) else intArrayOf(0xFF232333.toInt(),0xFF101016.toInt()))
             else if (night) GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
                 if (strong) intArrayOf(0xFF26262B.toInt(), 0xFF101012.toInt()) else intArrayOf(0xFF1B1B1F.toInt(), 0xFF0C0C0E.toInt()))
             else GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, intArrayOf(0xFFFFFFFF.toInt(), 0xFFF9F9FB.toInt()))
@@ -114,7 +108,7 @@ class Glass(private val ctx: Context, val night: Boolean, val accent: Int) {
     /** A small switch picture (not a control): track with a state outline and the knob at the right when on. */
     fun knob(isOn: Boolean, light: Boolean): Drawable {
         val track = GradientDrawable().apply {
-            setColor(if (light) 0x33FFFFFF else fill); cornerRadius = dpf(100f); setStroke(dp(1) + 1, if (isOn) on else off)
+            setColor(if (isOn) accent else if (light) 0x33FFFFFF else fill); cornerRadius = dpf(100f); setStroke(dp(1) + 1, hairline)
         }
         val thumb = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(if (light || night) 0xFFFFFFFF.toInt() else 0xFF111114.toInt()) }
         return LayerDrawable(arrayOf(track, thumb)).apply {
@@ -169,8 +163,8 @@ class Glass(private val ctx: Context, val night: Boolean, val accent: Int) {
     /** Switch track: neutral fill, green outline when on, red-grey outline when off. */
     fun switchTrack(): Drawable = StateListDrawable().apply {
         fun t(isOn: Boolean) = GradientDrawable().apply {
-            setColor(if (isOn) (if (night) 0x33FFFFFF else 0x1F000000) else fill)
-            cornerRadius = dpf(100f); setStroke(dp(1) + 1, if (isOn) on else off); setSize(dp(48), dp(28))
+            setColor(if (isOn) accent else fill)
+            cornerRadius = dpf(100f); setStroke(dp(1) + 1, hairline); setSize(dp(48), dp(28))
         }
         addState(intArrayOf(android.R.attr.state_checked), t(true))
         addState(intArrayOf(), t(false))
@@ -181,21 +175,6 @@ class Glass(private val ctx: Context, val night: Boolean, val accent: Int) {
         setColor(if (night) 0xFFFFFFFF.toInt() else 0xFF111114.toInt())
         setStroke(dp(4), 0) // transparent ring: keeps the thumb inside the track
         setSize(dp(28), dp(28))
-    }
-
-    /** The page background: a colour plus a grid of small dots, drawn with a repeated tile so it costs one draw call. */
-    private class DotGrid(private val color: Int, dotColor: Int, step: Int, radius: Float) : Drawable() {
-        private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
-        init {
-            val tile = Bitmap.createBitmap(step, step, Bitmap.Config.ARGB_8888)
-            Canvas(tile).drawCircle(step / 2f, step / 2f, radius, Paint(Paint.ANTI_ALIAS_FLAG).apply { this.color = dotColor })
-            paint.shader = BitmapShader(tile, Shader.TileMode.REPEAT, Shader.TileMode.REPEAT)
-        }
-        override fun draw(c: Canvas) { c.drawColor(color); c.drawRect(bounds, paint) }
-        override fun setAlpha(a: Int) { paint.alpha = a }
-        override fun setColorFilter(cf: ColorFilter?) { paint.colorFilter = cf }
-        @Deprecated("Deprecated in Java")
-        override fun getOpacity() = PixelFormat.OPAQUE
     }
 
 }

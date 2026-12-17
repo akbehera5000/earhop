@@ -63,7 +63,10 @@ object ClipHelper {
                 if (d.timestamp == lastStamp) return // nothing new
                 lastStamp = d.timestamp
                 if (d.label?.toString()?.startsWith("EarHop") == true) return // a clip EarHop put here from another device
-                if (d.extras?.getBoolean("android.content.extra.IS_SENSITIVE") == true) return // passwords are never read
+                if (d.extras?.getBoolean("android.content.extra.IS_SENSITIVE") == true) {
+                    deliver(TYPE_TEXT, true, ByteArray(0))
+                    return
+                }
             }
             println("read: clip from ${d?.timestamp ?: "?"}") // each read can show Android's toast once
             val (text, sensitive) = read() ?: run { println("change: nothing readable"); return }
@@ -148,12 +151,12 @@ object ClipHelper {
     /**
      * Tells the app through its provider (ClipHelperProvider), using Android's own content command. SELinux does not
      * let the shell user connect to an app's socket, but a provider call works, and the app sees the caller's uid.
-     * Sensitive clips (passwords) are never passed on. Text too long for one command line makes the app read the
+     * Sensitive copies send only a signal so the app can check consent and read with focus. Text too long for one command line makes the app read the
      * clipboard itself with its invisible send screen.
      */
     private fun deliver(type: Int, sensitive: Boolean, data: ByteArray) {
-        if (sensitive) return
         val (method, arg) = when {
+            sensitive -> Pair("sensitive", null)
             type == TYPE_HELLO -> Pair("hello", null)
             data.size <= MAX_ARG -> Pair("text", String(data, Charsets.UTF_8))
             else -> Pair("big", null)
@@ -221,7 +224,7 @@ class ClipKeyboardProvider : android.content.ContentProvider() {
                     return null
                 }
                 val text = if (extras?.containsKey("textFd") == true) descriptor?.let(::readText) else arg
-                ClipSync.onKeyboard(app, method, text, extras?.getString("label"), sensitive)
+                ClipSync.onKeyboard(app, method, text, extras?.getString("label"), sensitive, extras?.getLong("copiedAt") ?: 0L)
             }
             "state" -> if (ClipSync.autoMethod(ctx) == "keyboard") "keyboard" else "other"
             "status" -> ClipSync.keyboardDeliveryStatus(app)

@@ -27,9 +27,10 @@ struct EarbudSelection: Codable, Equatable {
 /// settings stay local. Every shared setting carries when it was last changed; the newest change wins on every device
 /// (stamps are corrected for each device's clock offset). Same rule and names as SettingsSync.kt.
 enum SettingsSync {
+    static let portalStyles = ["orbit", "vortex", "ripple", "aurora"]
     /// The shared settings, by their names on the wire.
     static let keys = ["autoSwitch", "speakerFallback", "followAttention", "lowBatteryAlerts", "volumeHandover", "pauseWhenOneOut",
-                       "transport", "clipSync", "clipImages", "clipReceive", "clipTransport", "clipSkipPasswords", "clipSyncSensitive", "clipSyncFiles", "sleepMinutes"]
+                       "transport", "clipSync", "clipImages", "clipReceive", "clipTransport", "clipSkipPasswords", "clipSyncSensitive", "clipSyncFiles", "sleepMinutes", "portalAnimation"]
 
     /// The changes to apply from a remote set: keys whose remote stamp (converted to this clock) is newer than ours and
     /// whose value differs from ours. An equal value is never taken: every device sends the whole set every 5 minutes,
@@ -39,6 +40,7 @@ enum SettingsSync {
                       localValues: [String: Any] = [:], nowMs: Int64 = .max / 2) -> [String: (value: Any, stamp: Int64)] {
         var out: [String: (Any, Int64)] = [:]
         for (k, r) in remote where keys.contains(k) {
+            if k == "portalAnimation" && !portalStyles.contains(r.value as? String ?? "") { continue }
             if let v = localValues[k], same(v, r.value) { continue }
             let mine = r.stamp - offsetMs
             // A stamp more than a minute in the future (a clock that jumped ahead) is refused: kept, it would beat
@@ -61,11 +63,12 @@ enum SettingsSync {
          "lowBatteryAlerts": c.lowBatteryAlerts, "volumeHandover": c.volumeHandover, "pauseWhenOneOut": c.pauseWhenOneOut,
          "transport": c.transport, "clipSync": c.clipSync, "clipImages": c.clipImages, "clipReceive": c.clipReceive,
          "clipTransport": c.clipTransport, "clipSkipPasswords": c.clipSkipPasswords,
-         "clipSyncSensitive": c.clipSyncSensitive, "clipSyncFiles": c.clipSyncFiles, "sleepMinutes": c.sleepMinutes]
+         "clipSyncSensitive": c.clipSyncSensitive, "clipSyncFiles": c.clipSyncFiles, "sleepMinutes": c.sleepMinutes, "portalAnimation": c.portalAnimation]
     }
 
     static func apply(_ k: String, _ v: Any, to c: inout Config) {
         switch k {
+        case "portalAnimation": if let style = v as? String, portalStyles.contains(style) { c.portalAnimation = style }
         case "autoSwitch": if let b = v as? Bool { c.autoSwitch = b }
         case "speakerFallback": if let b = v as? Bool { c.speakerFallback = b }
         case "followAttention": if let b = v as? Bool { c.followAttention = b }

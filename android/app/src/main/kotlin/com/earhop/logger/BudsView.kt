@@ -21,9 +21,12 @@ class BudsView(ctx: Context, private val density: Float) : View(ctx) {
     data class Model(
         val left: Bud = Bud(), val right: Bud = Bud(), val case: Int = -1, val caseCharging: Boolean = false,
         val playing: Boolean = false, val here: Boolean = false, val stem: Boolean = false,
-        val stowed: Boolean = false,
+        val stowed: Boolean = false, val lidOpen: Boolean = false,
     ) {
-        fun place(bud: Bud) = if (stowed) "case" else bud.place
+        val caseOpen get() = !stowed && lidOpen && (place(left) == "case" || place(right) == "case")
+        fun showsSound(bud: Bud) = playing && place(bud) == "wearing"
+        val showWaveMotion get() = showsSound(left) || showsSound(right)
+        fun place(bud: Bud) = if (stowed || (bud.charging && bud.place == "unknown")) "case" else bud.place
     }
 
     var model = Model(stowed = true)
@@ -66,6 +69,123 @@ class BudsView(ctx: Context, private val density: Float) : View(ctx) {
         setMeasuredDimension(MeasureSpec.getSize(w), dp(heightDp).toInt())
     }
 
+    private val sheet by lazy { android.graphics.BitmapFactory.decodeResource(resources, R.drawable.earhop_pairs) }
+    private val sprite = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+    private val source = android.graphics.Rect()
+    private val night = ctx.earHopNight()
+    private val ribbon by lazy {
+        android.graphics.LinearGradient(0f, 0f, 1f, 0f, intArrayOf(0xFF68A9FF.toInt(),
+            0xFFD39AFF.toInt(), 0xFF9B97FF.toInt(), 0xFFB9CEFF.toInt()), null, android.graphics.Shader.TileMode.CLAMP)
+    }
+    private var opened = Float.NaN
+    private var docked = Float.NaN
+    private fun soundWaves(c: Canvas, x: Float, y: Float, size: Float, side: Float, t: Float, animate: Boolean) {
+        stroke.color = if (night) 0xFFB6AFFF.toInt() else 0xFF5746C0.toInt()
+        stroke.strokeWidth = dp(2f)
+        for (i in 0..2) {
+            val phase = if (animate) (t / 1.15f + i / 3f) % 1f else i / 3f
+            val radius = size * (.58f + phase * .36f)
+            stroke.alpha = if (animate) (255 * kotlin.math.sin(phase * Math.PI)).toInt().coerceIn(0,255) else 255 - i*60
+            oval.set(x-radius,y-radius,x+radius,y+radius)
+            c.drawArc(oval, if (side < 0) 160f else -20f, 40f, false, stroke)
+        }
+    }
+
+
+    private fun product(c: Canvas, slot: Int, x: Float, y: Float, size: Float, alpha: Float) {
+        if (alpha < 0.005f) return
+        val col = slot % 4
+        val top = if (slot < 4) 0 else 444
+        source.set(col * 443, top, (col + 1) * 443, top + 443)
+        oval.set(x - size/2, y - size/2, x + size/2, y + size/2)
+        sprite.alpha = (255 * alpha).toInt().coerceIn(0, 255)
+        c.drawBitmap(sheet, source, oval, sprite)
+    }
+
+    private fun battery(c: Canvas, x: Float, name: String, level: Int, charging: Boolean) {
+        if (level !in 0..100) return
+        val half = width * .112f
+        val y = height - dp(7f)
+        label.textSize = dp(13f) * resources.configuration.fontScale.coerceAtMost(1.5f)
+        label.color = if (night) android.graphics.Color.WHITE else android.graphics.Color.BLACK
+        val title = "$name $level%"
+        c.drawText(title, x, y - dp(13f), label)
+        if (charging) bolt(c, x + label.measureText(title)/2 + dp(8f), y - dp(18f))
+        stroke.strokeWidth = dp(6f)
+        stroke.color = if (night) 0xFF30303E.toInt() else 0xFFDADAE4.toInt()
+        c.drawLine(x-half, y, x+half, y, stroke)
+        stroke.color = when {
+            charging -> 0xFF42CB99.toInt()
+            level <= 15 -> low
+            night -> 0xFFB6AFFF.toInt()
+            else -> 0xFF5746C0.toInt()
+        }
+        if (level > 0) c.drawLine(x-half, y, x-half + 2*half*level/100, y, stroke)
+    }
+
+    private fun drawPhone(c: Canvas, t: Float, k: Float, animate: Boolean) {
+        val m = model
+        val w = width.toFloat()
+        val h = height - dp(42f)
+        val live = animate && m.showWaveMotion
+        val open = if (m.caseOpen) 1f else 0f
+        if (opened.isNaN()) opened = open
+        opened += (open - opened) * k
+        val inside = if (m.place(m.left) == "case" && m.place(m.right) == "case") 1f else 0f
+        if (docked.isNaN()) docked = inside
+        docked += (inside - docked) * k
+        var moving = kotlin.math.abs(opened - open) > .004f || kotlin.math.abs(docked - inside) > .004f
+        val phase = if (live) kotlin.math.sin(t * 1.6f) * .16f else 0f
+        c.save()
+        c.scale(w,h)
+        stroke.shader = ribbon
+        for (i in 0..40) {
+            val u = i / 40f
+            path.rewind()
+            path.moveTo(0f,.20f + .55f*u)
+            path.cubicTo(.20f,1.12f - u*.75f + phase, .33f,.25f + u*.50f, .5f,.48f)
+            path.cubicTo(.66f,.70f-u*1.06f-phase, .78f,.26f+u*.64f, 1f,.04f+u*.47f)
+            stroke.strokeWidth = if (i%8 == 0) .024f else .0035f
+            stroke.alpha = (if (i%8 == 0) 46 else 204) / (if (m.showWaveMotion) 1 else 2)
+            c.drawPath(path,stroke)
+        }
+        stroke.shader = null
+        c.restore()
+        val base = if (m.stem) 0 else 4
+        val caseSize = h * (.71f + docked * .22f)
+        val caseY = h * (.67f - docked * .17f)
+        product(c,base+3,w*.5f,caseY,caseSize,1-opened)
+        product(c,base+2,w*.5f,caseY,caseSize,opened)
+        for (i in 0..1) {
+            val bud = if (i == 0) m.left else m.right
+            val side = if (i == 0) -1f else 1f
+            val place = m.place(bud)
+            when (place) {
+                "case" -> set(target,w*.5f+side*caseSize*.18f,caseY+caseSize*(if (m.stem) -.05f else .10f),
+                    (caseSize/h)*(if (m.stem) .32f else .34f),open)
+                "idle" -> set(target,w*(.5f+side*.33f),h*.55f,.45f,.72f)
+                "wearing" -> set(target,w*(.5f+side*.235f),h*.27f,.52f,1f)
+                else -> set(target,w*(.5f+side*.28f),h*.31f,.48f,.65f)
+            }
+            val p = pos[i]
+            if (p[0].isNaN()) target.copyInto(p)
+            for (j in p.indices) {
+                p[j] += (target[j] - p[j])*k
+                val tolerance = if (j < 2) .4f else .002f
+                if (kotlin.math.abs(p[j]-target[j]) > tolerance) moving = true else p[j] = target[j]
+            }
+            val y = p[1] + if (live && place == "wearing") dp(2.5f)*kotlin.math.sin(t*2+i) else 0f
+            product(c,base+i,p[0],y,p[2]*h,p[3])
+            if (m.showsSound(bud)) soundWaves(c,p[0],y - (if (m.stem) .09f*p[2]*h else 0f),p[2]*h,side,t,live)
+        }
+        if (!m.stowed) {
+            battery(c,w/6,"L",m.left.battery,m.left.charging)
+            battery(c,w/2,"Case",m.case,m.caseCharging)
+            battery(c,w*5/6,"R",m.right.battery,m.right.charging)
+        }
+        if ((moving || live) && isShown && hasWindowFocus() && getLocalVisibleRect(source)) postInvalidateOnAnimation()
+    }
+
     override fun onDraw(c: Canvas) {
         val w = width.toFloat(); val h = height.toFloat()
         val t = (android.os.SystemClock.uptimeMillis() - start) / 1000f
@@ -73,7 +193,9 @@ class BudsView(ctx: Context, private val density: Float) : View(ctx) {
         val dt = if (lastT.isNaN()) 1f / 30 else (t - lastT).coerceIn(0f, 0.1f)
         lastT = t
         val animate = android.animation.ValueAnimator.areAnimatorsEnabled()
-        val k = if (animate) 1f - Math.exp(-16.0 * dt).toFloat() else 1f
+        val phone = heightDp >= 190f
+        val k = if (animate) 1f - Math.exp((if (phone) -22.0 else -16.0) * dt.coerceAtMost(if (phone) .033f else .1f)).toFloat() else 1f
+        if (phone) return drawPhone(c,t,k,animate && !power.isPowerSaveMode)
         var moving = false
         val m = model
         val cx = w / 2
@@ -219,7 +341,12 @@ class BudsView(ctx: Context, private val density: Float) : View(ctx) {
         path.reset()
         path.moveTo(x + 1 * u, y - 6 * u); path.lineTo(x - 3 * u, y + 1 * u); path.lineTo(x, y + 1 * u)
         path.lineTo(x - 1 * u, y + 6 * u); path.lineTo(x + 3 * u, y - 1 * u); path.lineTo(x, y - 1 * u); path.close()
-        fill.color = 0xFFFFFFFF.toInt(); c.drawPath(path, fill)
+        fill.color = if (night) 0xFFFFFFFF.toInt() else 0xFF175634.toInt(); c.drawPath(path, fill)
+    }
+
+    override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
+        super.onWindowFocusChanged(hasWindowFocus)
+        if (hasWindowFocus && model.playing) invalidate()
     }
 
     override fun onVisibilityChanged(changedView: View, visibility: Int) {
@@ -230,7 +357,8 @@ class BudsView(ctx: Context, private val density: Float) : View(ctx) {
     private fun describe(m: Model): String {
         fun one(n: String, b: Bud) = "$n " + when (m.place(b)) { "wearing" -> "in ear"; "case" -> "in case"; "idle" -> "out"; else -> "" } +
             (if (b.battery >= 0) " ${b.battery}%" else "") + (if (b.charging) " charging" else "")
-        val label = if (m.stowed) "Closed case" else "Case"
+        if (m.stowed) return "Closed case"
+        val label = (if (m.caseOpen) "Open case" else "Case") + if (m.caseCharging) " charging" else ""
         return listOf(one("Left", m.left), one("Right", m.right), label + (if (m.case >= 0) " ${m.case}%" else "")).joinToString(", ")
     }
 }

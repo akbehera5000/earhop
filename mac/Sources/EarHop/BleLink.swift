@@ -14,6 +14,11 @@ final class BleLink: NSObject, CBPeripheralManagerDelegate {
     private(set) var lastPeerAt = Date.distantPast
     private var activatedAt = Date.distantPast
     private var advertisedOwnerProfile: String?
+    private var wasRequesting = false
+
+    static func startsRequest(playing: Bool, owner: Bool, wasRequesting: Bool) -> Bool {
+        playing && !owner && !wasRequesting
+    }
     private var ownershipBurstUntil = Date.distantPast
     private var lastAdvertAt = Date.distantPast
     private(set) var active = false
@@ -44,6 +49,7 @@ final class BleLink: NSObject, CBPeripheralManagerDelegate {
         if !on {
             manager.stopAdvertising()
             lastFlagsKey = []
+            wasRequesting = false
             advertisedOwnerProfile = nil
             ownershipBurstUntil = .distantPast
         }
@@ -64,10 +70,12 @@ final class BleLink: NSObject, CBPeripheralManagerDelegate {
         if quiet != lowPower { lowPower = quiet; Log.write("ble: \(quiet ? "no device heard for a minute, low power" : "device heard, normal rate")") }
         let now = Date()
         let ownerProfile = s.owner && !s.prof.isEmpty ? s.prof : nil
-        if (!s.owner && advertisedOwnerProfile == s.prof) ||
+        if Self.startsRequest(playing: s.playing, owner: s.owner, wasRequesting: wasRequesting) ||
+            (!s.owner && advertisedOwnerProfile == s.prof) ||
             (announceOwnership && s.owner && ownerProfile != advertisedOwnerProfile) {
             ownershipBurstUntil = now.addingTimeInterval(3)
         }
+        wasRequesting = s.playing && !s.owner
         advertisedOwnerProfile = ownerProfile
         // Refresh the edge briefly if the receiver missed the first advertisement during the change.
         let refresh: TimeInterval = now < ownershipBurstUntil ? 1 : (lowPower ? 30 : 5)

@@ -104,7 +104,7 @@ final class Link {
                     if due { self.rejectedAt[r.dev] = Date() }
                     self.learnedLock.unlock()
                     if due {
-                        Log.write("link: packets from \(r.dev) refused: \(r.reason == "clock" ? "its clock differs by more than 30 s" : "it uses a different secret, pair it again")")
+                        Log.write("link: packets from \(r.dev) refused: \(r.reason == "clock" ? "its clock differs by more than 30 s" : "could not verify status, check the app version and pairing")")
                         self.onRejected?(r.dev, r.reason)
                     }
                 }

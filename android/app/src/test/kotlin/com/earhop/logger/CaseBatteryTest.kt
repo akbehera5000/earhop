@@ -54,7 +54,7 @@ class CaseBatteryTest {
 
     @Test fun handoffKeepsTheLastValidReading() {
         val peer = setOf("mac")
-        assertEquals(peer to peer, ClipRoute.plan("airpods-case", 180, "both", peer, peer, peer, 65536))
+        assertEquals(emptySet<String>() to peer, ClipRoute.plan("airpods-case", 180, "both", peer, peer, peer, 65536))
         val exact = CaseBattery(84, 1000, true)
         assertEquals("84,1000,1", exact.encode())
         assertEquals(exact, CaseBattery.decode(exact.encode(), 2000))

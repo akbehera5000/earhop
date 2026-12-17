@@ -102,6 +102,38 @@ class ClipRulesTest {
         assertFalse(ClipRoute.replaceable("airpods-release"))
         assertTrue(ClipRoute.urgentHandoff("airpods-release"))
         assertFalse(ClipRoute.urgentHandoff("settings"))
+        assertEquals(350L, ClipRoute.retryDelayMs("airpods-release"))
+        assertEquals(350L, ClipRoute.retryDelayMs("buds-release"))
+        for (kind in listOf("text", "ack", "clip-stale")) {
+            assertTrue(ClipRoute.textTraffic(kind))
+            assertEquals(350L, ClipRoute.retryDelayMs(kind))
+        }
+        assertFalse(ClipRoute.textTraffic("image"))
+        assertEquals(1500L, ClipRoute.retryDelayMs("batt"))
+        assertEquals(1500L, ClipRoute.retryDelayMs("airpods-case"))
+    }
+
+    @Test fun onlyQuickFailuresGetAnExtraTry() {
+        val discovery = "finding the clipboard service"
+        for (kind in listOf("text", "ack", "clip-stale")) {
+            assertTrue(ClipRoute.retryWrite(kind, "writing", 1, 100))
+            for (stage in listOf("connecting", "setting up", discovery))
+                assertTrue(ClipRoute.retryWrite(kind, stage, 2, 2600))
+            assertFalse(ClipRoute.retryWrite(kind, discovery, 3, 2600))
+            assertFalse(ClipRoute.retryWrite(kind, discovery, 2, 3000))
+            assertTrue(ClipRoute.retryWrite(kind, "writing", 2, 400))
+            assertFalse(ClipRoute.retryWrite(kind, "writing", 2, 1000))
+        }
+        assertFalse(ClipRoute.retryWrite("batt", discovery, 2, 100))
+    }
+
+    @Test fun snapshotsUseOneInitialLinkPerPeer() {
+        val all = setOf("mac", "tab")
+        for (kind in listOf("airpods-route", "airpods-case", "settings", "batt", "vol", "hello", EarbudSelection.KIND)) {
+            assertEquals(setOf("tab") to setOf("mac"), ClipRoute.plan(kind, 200, "both", all, all, setOf("mac"), 1024))
+            assertEquals(all to emptySet<String>(), ClipRoute.plan(kind, 200, "ble", all, all, all, 1024))
+            assertEquals(emptySet<String>() to all, ClipRoute.plan(kind, 200, "wifi", all, all, all, 1024))
+        }
     }
 
     @Test fun routeTextOverBluetoothImagesOverWifi() {
@@ -140,6 +172,20 @@ class ClipRulesTest {
         assertNotNull(h.report("tab", true, false, t)); assertTrue(h.usable("tab", t))
     }
 
+    @Test fun textUsesBluetoothDespiteStaleWifiAndFailedStatusMessages() {
+        val health = BleHealth()
+        val now = 100_000L
+        repeat(2) { health.report("mac", false, false, now) }
+        assertFalse(health.usable("mac", now))
+        val peers = setOf("mac")
+        for (kind in listOf("text", "ack", "clip-stale")) {
+            val ble = peers.filter { health.usable(it, now, kind = kind) }.toSet()
+            assertEquals(peers to emptySet<String>(), ClipRoute.plan(kind, 200, "both", peers, ble, peers, 65536))
+        }
+        health.report("mac", false, true, now)
+        assertFalse(health.usable("mac", now, true, "text"))
+    }
+
     @Test fun earlyWriteFailureDoesNotPutUnpairedPeerInPairingBackoff() {
         val health = BleHealth()
         val now = 1_000_000L
@@ -148,6 +194,14 @@ class ClipRulesTest {
         assertTrue(health.usable("mac", now + 4_000, offlineText = true))
         assertTrue(ClipRules.waitingForPairing(bonded = false, writing = true, timedOut = true))
         assertFalse(ClipRules.waitingForPairing(bonded = true, writing = true, timedOut = true))
+    }
+
+    @Test fun delayedKeyboardCopiesCannotReplaceANewerLocalOrRemoteCopy() {
+        assertTrue(ClipRules.currentKeyboardCopy(0, 500, 300, 510))
+        assertTrue(ClipRules.currentKeyboardCopy(500, 500, 300, 510))
+        assertFalse(ClipRules.currentKeyboardCopy(499, 500, 300, 510))
+        assertFalse(ClipRules.currentKeyboardCopy(499, 300, 500, 510))
+        assertFalse(ClipRules.currentKeyboardCopy(500, 300, 0, 500 + ClipCodec.MAX_AGE_MS))
     }
 
     @Test fun androidHourlyClearIsNotACopy() {

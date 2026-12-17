@@ -60,20 +60,21 @@ object Motion {
 /** Colours a control draws with, from the app's palette. */
 class ControlColors(val text: Int, val sub: Int, val fill: Int, val line: Int, val selected: Int, val onSelected: Int, val glow: Int)
 
-/**
- * Noise control as three round buttons on a line: Active Noise Canceling, Off, Ambient Sound. The white highlight
- * slides to the chosen one with a spring, glows under the finger and wobbles when it lands.
- */
 class NoiseSelector(ctx: Context, private val density: Float, private val c: ControlColors,
                     /** Galaxy Buds by default; AirPods pass ["off", "anc", "transparency", "adaptive"]. */
                     val modes: List<String> = listOf("anc", "off", "ambient"),
+                    glass: Glass,
                     private val confirmedOnly: Boolean = false,
-                    private val onPick: (String) -> Unit) : View(ctx) {
-    private val labels = modes.map {
+                    private val onPick: (String) -> Unit) : android.widget.FrameLayout(ctx) {
+    private val lens = NavGlass(ctx, glass)
+    private val slop = android.view.ViewConfiguration.get(ctx).scaledTouchSlop
+    private var downX = 0f
+    private var downY = 0f
+    private var dragging = false
+    private val shortLabels = modes.map {
         when (it) {
-            "anc" -> if (modes.size > 3) listOf("Noise", "Cancellation") else listOf("Active Noise", "Canceling")
-            "ambient" -> listOf("Ambient", "Sound"); "transparency" -> listOf("Transpa-", "rency"); "adaptive" -> listOf("Adaptive")
-            else -> listOf("Off")
+            "anc" -> "ANC"
+            else -> it.replaceFirstChar { ch -> ch.uppercase() }
         }
     }
     private val words = modes.map {
@@ -87,16 +88,20 @@ class NoiseSelector(ctx: Context, private val density: Float, private val c: Con
     var mode = ""
         private set
     private var pos = -1f
-    private var wobble = 0f
-    private var wobbleAnim: ValueAnimator? = null
     private var pressed = -1
-    private var press = 0f
     private var anim: ValueAnimator? = null
     var enabledChoice = true
+        set(value) {
+            if (field == value) return
+            field = value
+            if (!value && pressed >= 0) endDrag()
+            invalidate()
+        }
     var unavailableMode: String? = null
         set(value) { if (field != value) { field = value; invalidate() } }
 
     init {
+        addView(lens)
         isFocusable = true
         importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_YES
     }
@@ -107,48 +112,66 @@ class NoiseSelector(ctx: Context, private val density: Float, private val c: Con
         if (m == mode) return
         mode = m
         contentDescription = "Noise control: ${words.getOrElse(i) { "unknown" }}"
-        if (i < 0) { anim?.cancel(); pos = -1f; invalidate(); return }
-        if (pos < 0 || !animate || !isShown) { pos = i.toFloat(); invalidate(); return }
-        anim?.cancel()
-        anim = Motion.spring(pos, i.toFloat()) { pos = it; invalidate() }
-        // One wobble at a time: a new one used to start beside the old one and the two fought (looked glitchy).
-        wobbleAnim?.cancel()
-        wobbleAnim = ValueAnimator.ofFloat(0f, 1f).apply { duration = 560; addUpdateListener { wobble = it.animatedValue as Float; invalidate() }; start() }
+        if (!dragging) settle(animate)
     }
 
-    override fun onMeasure(w: Int, h: Int) = setMeasuredDimension(MeasureSpec.getSize(w), dp(132f).toInt())
-
-    private fun cx(i: Float) = width * (0.18f + 0.64f * i / (modes.size - 1))
-    private val cy get() = dp(36f)
-
-    override fun onDraw(cv: Canvas) {
-        // The line joining the three.
-        paint.style = Paint.Style.STROKE; paint.strokeWidth = dp(2f); paint.color = c.line
-        cv.drawLine(cx(0f), cy, cx((modes.size - 1).toFloat()), cy, paint)
-        for (i in modes.indices) {
-            paint.style = Paint.Style.FILL; paint.color = c.fill
-            val s = if (i == pressed) 1f - 0.08f * press else 1f
-            cv.drawCircle(cx(i.toFloat()), cy, r * s, paint)
+    private fun moveLens(position: Float) {
+        pos = position
+        lens.apply {
+            highlightLeft = position * width / modes.size
+            highlightWidth = if (position < 0) 0 else width / modes.size
+            invalidate()
         }
-        // The highlight, with a glow while touched and a wobble when it lands.
-        if (pos >= 0) {
-            val x = cx(pos)
-            val k = (Math.sin(wobble * Math.PI * 3) * (1 - wobble) * 0.14).toFloat()
-            val g = r * (1.75f + 0.25f * press)
-            paint.shader = RadialGradient(x, cy, g, c.glow, Color.TRANSPARENT, Shader.TileMode.CLAMP)
-            cv.drawCircle(x, cy, g, paint)
-            paint.shader = null
-            paint.color = c.selected
-            cv.save(); cv.scale(1 + k, 1 - k, x, cy)
-            cv.drawCircle(x, cy, r * (if (pressed == Math.round(pos)) 1f - 0.08f * press else 1f), paint)
-            cv.restore()
+        invalidate()
+    }
+
+    private fun settle(animate: Boolean, waitForReply: Boolean = false) {
+        anim?.cancel()
+        val target = modes.indexOf(mode).toFloat()
+        if (!animate || !isShown || pos < 0 || target < 0 || pos == target) return moveLens(target)
+        anim = ValueAnimator.ofFloat(pos, target).apply {
+            // Give a quick confirmation time to land before sliding back.
+            if (waitForReply) startDelay = 180
+            duration = 180
+            interpolator = DecelerateInterpolator()
+            addUpdateListener { moveLens(it.animatedValue as Float) }
+            start()
         }
+    }
+
+    override fun onMeasure(w: Int, h: Int) {
+        super.onMeasure(MeasureSpec.makeMeasureSpec(MeasureSpec.getSize(w), MeasureSpec.EXACTLY),
+            MeasureSpec.makeMeasureSpec(dp(62f).toInt(), MeasureSpec.EXACTLY))
+    }
+
+    override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
+        super.onLayout(changed, l, t, r, b)
+        if (changed) {
+            lens.sampleCard()
+            moveLens(pos)
+        }
+    }
+
+    private fun cx(i: Float) = width * (i + .5f) / modes.size
+
+    override fun dispatchDraw(cv: Canvas) {
+        super.dispatchDraw(cv)
+        val cell = width.toFloat() / modes.size
         for (i in modes.indices) {
-            val near = pos >= 0 && Math.abs(pos - i) < 0.5f
-            val available = enabledChoice && modes[i] != unavailableMode
-            icon(cv, i, cx(i.toFloat()), cy, if (near) c.onSelected else if (available) c.text else c.sub)
-            label.color = if (available) c.text else c.sub
-            labels[i].forEachIndexed { n, line -> cv.drawText(line, cx(i.toFloat()), cy + r + dp(22f) + n * dp(17f), label) }
+            val x = cx(i.toFloat())
+            val active = pos >= 0 && kotlin.math.abs(pos-i)<.5f
+            label.isFakeBoldText = active
+            label.color = c.text
+            label.alpha = when {
+                active -> 255
+                enabledChoice && modes[i] != unavailableMode -> 220
+                else -> 135
+            }
+            icon(cv,i,x,dp(21f),label.color)
+            label.textSize = dp(12f) * resources.configuration.fontScale
+            val word = shortLabels[i]
+            if (label.measureText(word) > cell-dp(6f)) label.textSize *= (cell-dp(6f))/label.measureText(word)
+            cv.drawText(word,x,dp(51f),label)
         }
     }
 
@@ -163,7 +186,14 @@ class NoiseSelector(ctx: Context, private val density: Float, private val c: Con
                     cv.drawCircle(x + (Math.cos(a) * r * 0.24).toFloat(), y + (Math.sin(a) * r * 0.24).toFloat(), dp(1.3f), paint)
                 }
             }
-            "anc" -> { paint.style = Paint.Style.STROKE; cv.drawCircle(x, y, r * 0.42f, paint); paint.style = Paint.Style.FILL; cv.drawCircle(x, y, r * 0.17f, paint) }
+            "anc" -> {
+                paint.style = Paint.Style.STROKE
+                paint.strokeCap = Paint.Cap.ROUND
+                for (n in -2..2) {
+                    val bar = dp(10f - 3f * kotlin.math.abs(n))
+                    cv.drawLine(x + n*dp(5f), y-bar, x + n*dp(5f), y+bar, paint)
+                }
+            }
             // Off: an empty ring crossed by a slash, so it never looks like noise cancelling (ring and dot).
             "off" -> {
                 paint.style = Paint.Style.STROKE; cv.drawCircle(x, y, r * 0.36f, paint)
@@ -180,37 +210,54 @@ class NoiseSelector(ctx: Context, private val density: Float, private val c: Con
         }
     }
 
-    private fun pressAnim(to: Float) {
-        ValueAnimator.ofFloat(press, to).apply {
-            duration = if (to > 0) 110 else 380
-            interpolator = if (to > 0) DecelerateInterpolator() else OvershootInterpolator(3f)
-            addUpdateListener { press = it.animatedValue as Float; invalidate() }
-            start()
+    private fun endDrag(waitForReply: Boolean = false) {
+        pressed = -1
+        dragging = false
+        lens.touchX = null
+        parent?.requestDisallowInterceptTouchEvent(false)
+        settle(true, waitForReply)
+    }
+
+    private fun slide(e: MotionEvent): Boolean {
+        val at = (e.x * modes.size / width).coerceIn(0f, modes.size.toFloat())
+        val index = at.toInt().coerceAtMost(modes.lastIndex)
+        when (e.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                downX = e.x
+                downY = e.y
+                pressed = index
+            }
+            MotionEvent.ACTION_MOVE -> {
+                if (pressed < 0) return false
+                if (!dragging) {
+                    if (kotlin.math.abs(e.y - downY) > slop) { endDrag(); return false }
+                    if (kotlin.math.abs(e.x - downX) <= slop) return true
+                    parent?.requestDisallowInterceptTouchEvent(true)
+                    anim?.cancel()
+                    dragging = true
+                }
+                if (pressed != index && modes[index] != unavailableMode)
+                    performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK)
+                pressed = index
+                lens.touchX = e.x
+                moveLens((at - .5f).coerceIn(0f, modes.lastIndex.toFloat()))
+            }
+            MotionEvent.ACTION_UP -> {
+                val pick = pressed >= 0 && e.y in 0f..height.toFloat() && modes[index] != mode && modes[index] != unavailableMode
+                if (pick && !dragging) performHapticFeedback(android.view.HapticFeedbackConstants.VIRTUAL_KEY)
+                endDrag(pick && dragging)
+                if (pick) chooseMode(modes[index])
+                performClick()
+            }
+            MotionEvent.ACTION_CANCEL -> endDrag()
         }
+        return true
     }
 
     @SuppressLint("ClickableViewAccessibility")
     override fun onTouchEvent(e: MotionEvent): Boolean {
         if (!enabledChoice) return false
-        when (e.actionMasked) {
-            MotionEvent.ACTION_DOWN -> {
-                pressed = modes.indices.minByOrNull { Math.abs(e.x - cx(it.toFloat())) }!!
-                if (modes[pressed] == unavailableMode || Math.abs(e.x - cx(pressed.toFloat())) > r * 1.6f) { pressed = -1; return false }
-                parent?.requestDisallowInterceptTouchEvent(true)
-                pressAnim(1f)
-            }
-            MotionEvent.ACTION_UP -> {
-                val i = pressed
-                pressAnim(0f)
-                if (i >= 0 && modes[i] != mode && modes[i] != unavailableMode) {
-                    performHapticFeedback(android.view.HapticFeedbackConstants.VIRTUAL_KEY)
-                    chooseMode(modes[i])
-                }
-                performClick()
-            }
-            MotionEvent.ACTION_CANCEL -> { pressAnim(0f); pressed = -1 }
-        }
-        return true
+        return slide(e)
     }
 
     override fun performClick(): Boolean { super.performClick(); return true }

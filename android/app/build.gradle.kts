@@ -35,8 +35,8 @@ android {
         applicationId = "com.earhop.logger"
         minSdk = 26
         targetSdk = 34
-        versionCode = 71
-        versionName = if (tabletBuild) "1.5.19-tablet" else "1.5.19"
+        versionCode = if (tabletBuild) 87 else 85
+        versionName = if (tabletBuild) "1.5.37-tablet" else "1.5.36"
         buildConfigField("boolean", "TABLET_BUILD", tabletBuild.toString())
         resValue("string", "earhop_app_name", if (tabletBuild) "EarHop Tablet" else "EarHop")
         if (tabletBuild) ndk.abiFilters += "arm64-v8a"

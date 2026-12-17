@@ -14,6 +14,7 @@ APP="$OUT/EarHop.app"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN" "$APP/Contents/MacOS/EarHop"
+cp Resources/EarHopPairs.png "$APP/Contents/Resources/"
 cp Resources/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
 cp Resources/EarHop.sdef "$APP/Contents/Resources/EarHop.sdef"
 

@@ -64,7 +64,7 @@ struct BlueUtil {
 
     /// True when CoreAudio lists a Bluetooth audio device for this address (present exactly while its audio is connected).
     static func audioConnected(_ address: String, stereoOutput: Bool = false, selectedOutput: Bool = false,
-                               checkAirPodsInput: Bool = true) -> Bool {
+                               checkAirPodsInput: Bool = true, requireOutput: Bool = false) -> Bool {
         let want = address.lowercased().filter { $0.isHexDigit }
         guard want.count == 12 else { return false }
         var a = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDevices, mScope: kAudioObjectPropertyScopeGlobal,
@@ -94,7 +94,11 @@ struct BlueUtil {
                                                 mElement: kAudioObjectPropertyElementMain)
             var alive: UInt32 = 1
             var az = UInt32(MemoryLayout<UInt32>.size)
-            if AudioObjectGetPropertyData(id, &al, 0, nil, &az, &alive) == noErr, alive == 0 { continue }
+            let live = AudioObjectGetPropertyData(id, &al, 0, nil, &az, &alive) == noErr
+            if live && alive == 0 { continue }
+            if requireOutput || selectedOutput || stereoOutput {
+                guard live, OutputRoute.hasOutput(id) else { continue }
+            }
             if stereoOutput {
                 var fs = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyStreamFormat,
                                                     mScope: kAudioDevicePropertyScopeOutput,

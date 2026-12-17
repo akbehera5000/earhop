@@ -46,9 +46,12 @@ class ClipboardTextTest {
             ClipItem(id, "mac", "text", "text/plain", stamp, byteArrayOf(1), after = after)
         val applied = clip("first", 30)
         inbox.didApply(applied, offset = 0, now = 35)
-        inbox.localCopy(100, "new-local")
-        assertEquals(TextInbox.Decision.REPEAT, inbox.check(applied, offset = 0, now = 110))
-        assertEquals(TextInbox.Decision.STALE, inbox.check(clip("old", 99), offset = 0, now = 110))
+        assertEquals(TextInbox.Decision.REPEAT, inbox.check(applied, offset = 0, now = 110) {
+            error("A receipt retry must not trigger a clipboard read")
+        })
+        assertEquals(TextInbox.Decision.STALE, inbox.check(clip("old", 99), offset = 0, now = 110) {
+            inbox.localCopy(100, "new-local")
+        })
         val reply = clip("reply", 80, "new-local")
         assertEquals(TextInbox.Decision.APPLY, inbox.check(reply, offset = 0, now = 111))
         inbox.didApply(reply, offset = 0, now = 111)

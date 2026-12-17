@@ -1,206 +1,163 @@
 import SwiftUI
+import ImageIO
 
-/// The main card's picture, the same as on the phone: both earbuds and the case, drawn live. A bud in an ear floats
-/// above the case, bobbing gently with sound waves while audio plays here; a bud in the case sits in its slot; a bud
-/// that is out but not worn rests beside the case, dimmed. Each bud has a battery ring with its level under it, the case
-/// shows its own level, and charging shows a bolt. Buds glide between places. With Reduce Motion they still move to the
-/// right place, but without bobbing or waves.
 struct BudsPicture: View {
     struct Bud: Equatable { var battery = -1; var place = "unknown"; var charging = false }
     struct Model: Equatable {
         var left = Bud(), right = Bud(), caseLevel = -1, caseCharging = false
         var playing = false, here = false, stem = false, stowed = false
 
-        func place(of bud: Bud) -> String { stowed ? "case" : bud.place }
+        var lidOpen = false
+        var showOpenCase: Bool { !stowed && lidOpen && (place(of: left) == "case" || place(of: right) == "case") }
+
+        func place(of bud: Bud) -> String {
+            if stowed || (bud.charging && bud.place != "wearing") { return "case" }
+            return bud.place
+        }
+
+        func showsSound(_ bud: Bud) -> Bool { playing && place(of: bud) == "wearing" }
+
+        var bothDocked: Bool { place(of: left) == "case" && place(of: right) == "case" }
     }
 
     let model: Model
     var tint: Color = .accentColor
-    /// 156 in Settings; the popover uses a lower one.
-    var height: CGFloat = 156
-    /// False while nobody can see the picture: the animation stops. The popover stays loaded when closed, and a
-    /// 30 fps animation there cost about 30 % CPU all day with the earbuds in (2026-11-30).
-    var active = true
+    var height: CGFloat = 154
+    var active = true, showLevels = true
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @StateObject private var motion = Motion()
 
-    /// Eased positions (x, y, scale, opacity) of the left and right bud, carried from frame to frame.
-    final class Motion: ObservableObject {
-        var pos: [[CGFloat]] = [[.nan, 0, 1, 1], [.nan, 0, 1, 1]]
-        @Published var moving = true
-        let start = Date()
-        /// Time of the last frame, so the easing depends on time, not on how many frames the display shows.
-        var lastT: Double = .nan
-        /// The lid opens while a bud goes into or comes out of the case, then closes: the app cannot see the real lid.
-        var lidAngle: CGFloat = 0
-        var lidUntil: Double = -1
-        var places: [String] = []
-    }
+    // Rows are AirPods and Buds2 Pro. Keep decoded crops out of the animation loop.
+    private static let pictures: [Image] = {
+        let bundle = Bundle.main
+        let url = bundle.bundleURL.pathExtension == "app"
+            ? bundle.url(forResource: "EarHopPairs", withExtension: "png")
+            : URL(fileURLWithPath: "Resources/EarHopPairs.png")
+        guard let url, let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let sheet = CGImageSourceCreateImageAtIndex(source, 0, nil) else { return [] }
+        let side = sheet.width / 4
+        return (0..<8).compactMap { index in
+            let rect = CGRect(x: index % 4 * side, y: index < 4 ? 0 : sheet.height - side, width: side, height: side)
+            return sheet.cropping(to: rect).map { Image(decorative: $0, scale: 1) }
+        }
+    }()
 
-    private var alive: Bool {
-        // A worn, quiet pair is still, even when its owner is another device.
-        motion.moving || (!reduceMotion && !model.stowed && model.playing &&
-            [model.left, model.right].contains { model.place(of: $0) == "wearing" })
+    private func art(_ slot: Int) -> Image {
+        guard Self.pictures.count == 8 else { return Image(systemName: slot < 2 ? "earbuds" : "case.fill") }
+        return Self.pictures[(model.stem ? 0 : 4) + slot]
     }
 
     var body: some View {
-        // Follows the display: up to 120 Hz on ProMotion, lower when the system adapts. 30 Hz in Low Power Mode.
-        TimelineView(.animation(minimumInterval: ProcessInfo.processInfo.isLowPowerModeEnabled ? 1.0 / 30 : nil,
-                                paused: !alive || !active)) { tl in
-            Canvas { ctx, size in draw(&ctx, size, t: tl.date.timeIntervalSince(motion.start)) }
+        let docked = model.bothDocked
+        let motion: Animation? = reduceMotion || !active ? nil : .spring(response: 0.25, dampingFraction: 1)
+        let moving = active && !reduceMotion && (model.showsSound(model.left) || model.showsSound(model.right))
+        VStack(spacing: 4) {
+            TimelineView(.animation(minimumInterval: ProcessInfo.processInfo.isLowPowerModeEnabled ? 1.0 / 30 : nil, paused: !moving)) { frame in
+                let time = moving ? frame.date.timeIntervalSinceReferenceDate : 0
+                GeometryReader { geo in
+                    let w = geo.size.width, h = geo.size.height
+                    ZStack {
+                        ribbon(time).opacity(docked ? 0.22 : model.playing ? 1 : 0.45)
+                        ZStack {
+                            art(3).resizable().scaledToFit().opacity(model.showOpenCase ? 0 : 1)
+                            art(2).resizable().scaledToFit().opacity(model.showOpenCase ? 1 : 0)
+                        }
+                        .frame(width: h, height: h)
+                        .scaleEffect(docked ? 1 : 0.78)
+                        .position(x: w / 2, y: h * (docked ? 0.5 : 0.65))
+                        pod(model.left, side: 0, size: geo.size, time: time)
+                        pod(model.right, side: 1, size: geo.size, time: time)
+                    }
+                    .animation(motion, value: model.place(of: model.left))
+                    .animation(motion, value: model.place(of: model.right))
+                    .animation(motion, value: model.showOpenCase)
+                }
+            }
+            if showLevels && !model.stowed {
+                HStack(spacing: 22) {
+                    level("L", model.left.battery, model.left.charging)
+                    level("Case", model.caseLevel, model.caseCharging)
+                    level("R", model.right.battery, model.right.charging)
+                }.padding(.horizontal, 10)
+            }
         }
         .frame(height: height)
-        .onChange(of: model) { _ in if !motion.moving { motion.moving = true } }
         .accessibilityElement()
         .accessibilityLabel(describe())
     }
 
-    private func draw(_ c: inout GraphicsContext, _ size: CGSize, t: Double) {
-        let m = model
-        let w = size.width, h = size.height, cx = w / 2, r: CGFloat = 21
-        let fg = Color.primary
-        let low = Color.red
-
-        // Match Android's easing regardless of the display refresh rate.
-        let elapsed = t - motion.lastT
-        let dt = elapsed.isNaN || elapsed > 0.1 ? 1.0 / 30 : max(elapsed, 0)
-        motion.lastT = t
-        let k = reduceMotion ? 1 : CGFloat(1 - exp(-16 * dt))
-        var moving = false
-
-        // Briefly tip the lid while buds move between positions.
-        // The case stays narrow and the buds sit well outside it, so they never overlap the open lid.
-        let caseW = min(w * 0.30, 110), caseH: CGFloat = 56
-        let caseTop = h - caseH - 24
-        let places = [m.place(of: m.left), m.place(of: m.right)]
-        if m.stowed {
-            motion.lidUntil = -1
-        } else if !motion.places.isEmpty, zip(motion.places, places).contains(where: { $0 != $1 && ($0 == "case" || $1 == "case") }) {
-            motion.lidUntil = t + 0.45
-        }
-        motion.places = places
-        let lidTarget: CGFloat = !reduceMotion && t < motion.lidUntil ? -14 : 0
-        motion.lidAngle += (lidTarget - motion.lidAngle) * k
-        if abs(lidTarget - motion.lidAngle) > 0.05 || (!reduceMotion && t < motion.lidUntil) { moving = true } else { motion.lidAngle = lidTarget }
-        let caseX = cx - caseW / 2
-        let lidY = caseTop + 3
-        let closed = m.stowed && motion.lidAngle == 0
-        let bodyTop = closed ? lidY - 14 : caseTop
-        let body = Path(roundedRect: CGRect(x: caseX, y: bodyTop, width: caseW, height: caseTop + caseH - bodyTop), cornerRadius: 22)
-        c.fill(body, with: .color(fg.opacity(0.08)))
-        c.stroke(body, with: .color(fg.opacity(0.35)), lineWidth: 1.3)
-        if closed {
-            let seamY = bodyTop + 23
-            var seam = Path()
-            seam.move(to: CGPoint(x: caseX, y: seamY))
-            seam.addLine(to: CGPoint(x: caseX + caseW, y: seamY))
-            c.stroke(seam, with: .color(fg.opacity(0.28)), lineWidth: 1.3)
-        } else {
-            var lidCtx = c
-            if motion.lidAngle != 0 {
-                lidCtx.translateBy(x: caseX + 9, y: lidY)
-                lidCtx.rotate(by: .degrees(Double(motion.lidAngle)))
-                lidCtx.translateBy(x: -(caseX + 9), y: -lidY)
-            }
-            let lid = Path(roundedRect: CGRect(x: caseX, y: lidY - 14, width: caseW, height: 19), cornerRadius: 12)
-            lidCtx.fill(lid, with: .color(fg.opacity(0.06)))
-            lidCtx.stroke(lid, with: .color(fg.opacity(0.28)), lineWidth: 1.3)
-        }
-        let caseText = "Case " + (m.caseLevel >= 0 ? "\(m.caseLevel)%" : "\u{2013}")
-        c.draw(Text(caseText).font(.system(size: 11.5, weight: .medium)).foregroundColor(.secondary), at: CGPoint(x: cx, y: h - 9))
-        if m.caseCharging { bolt(&c, CGPoint(x: cx + 36, y: h - 9), fg) }
-
-        for side in 0 ... 1 {
-            let bud = side == 0 ? m.left : m.right
-            let sign: CGFloat = side == 0 ? -1 : 1
-            let bob = reduceMotion || !m.playing ? 0 : CGFloat(sin(t * 2 + Double(side) * 1.4)) * 3.5
-            let target: [CGFloat]
-            switch places[side] {
-            case "wearing": target = [cx + sign * w * 0.34, 44 + bob, 1, 1]
-            case "case": target = [cx + sign * caseW * 0.22, caseTop + caseH * 0.42, 0.62, m.stowed ? 0 : 1]
-            case "idle": target = [cx + sign * w * 0.37, caseTop + caseH * 0.2, 0.85, 0.55]
-            default: target = [cx + sign * w * 0.34, 48, 0.95, m.here ? 0.75 : 0.45]
-            }
-            var p = motion.pos[side]
-            if p[0].isNaN { p = target }
-            for i in 0 ..< 4 { p[i] += (target[i] - p[i]) * k }
-            if abs(target[0] - p[0]) > 0.4 || abs(target[1] - p[1]) > 0.4 || abs(target[3] - p[3]) > 0.01 { moving = true }
-            motion.pos[side] = p
-            let x = p[0], y = p[1], s = p[2], a = p[3]
-            if m.stowed && a <= 0.01 { continue }
-
-            // Sound waves follow playback reported by the owner.
-            if places[side] == "wearing", m.playing, !reduceMotion {
-                for i in 0 ..< 3 {
-                    let ph = (t * 0.9 + Double(i) / 3).truncatingRemainder(dividingBy: 1)
-                    let rr = r + 12 + CGFloat(ph) * 22
-                    var arc = Path()
-                    let mid: Double = side == 0 ? 180 : 0
-                    arc.addArc(center: CGPoint(x: x, y: y), radius: rr, startAngle: .degrees(mid - 30), endAngle: .degrees(mid + 30), clockwise: false)
-                    c.stroke(arc, with: .color(tint.opacity(0.75 * (1 - ph))), style: StrokeStyle(lineWidth: 1.8, lineCap: .round))
+    private func pod(_ bud: Bud, side: Int, size: CGSize, time: Double) -> some View {
+        let place = model.place(of: bud)
+        let worn = place == "wearing", docked = place == "case"
+        let caseSize: CGFloat = model.bothDocked ? 1 : 0.78
+        let slotY: CGFloat = (model.bothDocked ? 0.5 : 0.65) + caseSize * (model.stem ? -0.05 : 0.1)
+        let spread: CGFloat = docked ? size.height / max(1, size.width) * caseSize * 0.18 : worn ? 0.25 : 0.33
+        let bob = time == 0 || !worn ? 0 : CGFloat(sin(time * 2 + Double(side))) * 2.5
+        return art(side).resizable().scaledToFit()
+            .frame(width: size.height, height: size.height)
+            .scaleEffect(docked ? caseSize * (model.stem ? 0.32 : 0.34) : worn ? 0.61 : 0.48)
+            .opacity(docked ? (model.showOpenCase ? 1 : 0) : place == "unknown" ? 0.45 : place == "idle" ? 0.72 : 1)
+            .overlay {
+                if showLevels && model.showsSound(bud) {
+                    soundWaves(side: side, time: time)
                 }
             }
-
-            // Battery ring.
-            let rr = (r + 7) * s
-            let ring = Path(ellipseIn: CGRect(x: x - rr, y: y - rr, width: rr * 2, height: rr * 2))
-            c.stroke(ring, with: .color(fg.opacity(0.14 * a)), lineWidth: 2.6 * s)
-            if bud.battery >= 0 {
-                var arc = Path()
-                arc.addArc(center: CGPoint(x: x, y: y), radius: rr, startAngle: .degrees(-90),
-                           endAngle: .degrees(-90 + Double(bud.battery) * 3.6), clockwise: false)
-                c.stroke(arc, with: .color((bud.battery <= 20 ? low : tint).opacity(a)), style: StrokeStyle(lineWidth: 2.6 * s, lineCap: .round))
-            }
-
-            // The bud itself, mirrored for the right side: a bean with a nub (Galaxy Buds) or a head and stem (AirPods).
-            var b = c
-            b.translateBy(x: x, y: y)
-            b.scaleBy(x: s * -sign, y: s)
-            b.opacity = a
-            var shape = Path()
-            if m.stem {
-                shape.addRoundedRect(in: CGRect(x: -r * 0.30, y: r * 0.10, width: r * 0.42, height: r * 1.15), cornerSize: CGSize(width: r * 0.2, height: r * 0.2))
-                shape.addEllipse(in: CGRect(x: -r * 0.62, y: -r * 0.77, width: r * 1.24, height: r * 1.24))
-            } else {
-                shape.addEllipse(in: CGRect(x: -r * 0.78, y: -r * 0.70, width: r * 1.48, height: r * 1.42))
-                shape.addEllipse(in: CGRect(x: r * 0.25, y: -r * 0.40, width: r * 0.70, height: r * 0.70))
-            }
-            // Drawn as one layer so a dimmed bud fades as a whole. Outline first, then the fill on top, so only the
-            // outer edge shows (no seam where the parts overlap).
-            let grille = m.stem ? CGPoint(x: r * 0.18, y: -r * 0.2) : CGPoint(x: r * 0.45, y: -r * 0.05)
-            b.drawLayer { l in
-                l.stroke(shape, with: .color(.black.opacity(0.3)), lineWidth: 1.6)
-                l.fill(shape, with: .color(.white))
-                l.fill(Path(ellipseIn: CGRect(x: grille.x - r * 0.2, y: grille.y - r * 0.2, width: r * 0.4, height: r * 0.4)), with: .color(.black.opacity(0.28)))
-                l.fill(Path(ellipseIn: CGRect(x: -r * 0.54, y: -r * 0.31, width: r * 0.72, height: r * 0.72)), with: .color(.black.opacity(0.07)))
-            }
-
-            // Level under the ring (buds in the case show theirs beside it, below).
-            if places[side] != "case" {
-                let label = (side == 0 ? "L " : "R ") + (bud.battery >= 0 ? "\(bud.battery)%" : "\u{2013}")
-                c.draw(Text(label).font(.system(size: 11.5, weight: .medium)).foregroundColor(fg.opacity(max(a, 0.7))),
-                       at: CGPoint(x: x, y: y + rr + 11))
-                if bud.charging { bolt(&c, CGPoint(x: x + 26, y: y + rr + 11), fg) }
-            }
-        }
-        // Levels of buds in the case go beside it, level with the bud, clear of the lid.
-        for (side, bud) in [(0, m.left), (1, m.right)] where places[side] == "case" && (!m.stowed || bud.battery >= 0) {
-            let sign: CGFloat = side == 0 ? -1 : 1
-            let label = (side == 0 ? "L " : "R ") + (bud.battery >= 0 ? "\(bud.battery)%" : "\u{2013}")
-            let x = cx + sign * (caseW / 2 + 30), y = caseTop + caseH * 0.42
-            c.draw(Text(label).font(.system(size: 11.5, weight: .medium)).foregroundColor(fg), at: CGPoint(x: x, y: y))
-            if bud.charging { bolt(&c, CGPoint(x: x + sign * 26, y: y), fg) }
-        }
-        if moving != motion.moving { DispatchQueue.main.async { motion.moving = moving } }
+            .position(x: size.width * (0.5 + (side == 0 ? -spread : spread)),
+                      y: size.height * (docked ? slotY : worn ? 0.31 : 0.54))
+            .offset(y: bob)
     }
 
-    private func bolt(_ c: inout GraphicsContext, _ at: CGPoint, _ color: Color) {
-        var p = Path()
-        let x = at.x, y = at.y
-        p.move(to: CGPoint(x: x + 1, y: y - 5.5)); p.addLine(to: CGPoint(x: x - 3, y: y + 1)); p.addLine(to: CGPoint(x: x, y: y + 1))
-        p.addLine(to: CGPoint(x: x - 1, y: y + 5.5)); p.addLine(to: CGPoint(x: x + 3, y: y - 1)); p.addLine(to: CGPoint(x: x, y: y - 1))
-        p.closeSubpath()
-        c.fill(p, with: .color(color))
+    private func soundWaves(side: Int, time: Double) -> some View {
+        Canvas { ctx, size in
+            let center = CGPoint(x: size.width / 2, y: size.height * (model.stem ? 0.43 : 0.5))
+            let direction = side == 0 ? 180.0 : 0.0
+            for i in 0..<3 {
+                let phase = time == 0 ? 0.5 : (time / 1.15 + Double(i) / 3).truncatingRemainder(dividingBy: 1)
+                let distance = time == 0 ? CGFloat(i) / 3 : CGFloat(phase)
+                var arc = Path()
+                arc.addArc(center: center, radius: size.width * (0.31 + 0.18 * distance),
+                           startAngle: .degrees(direction - 20), endAngle: .degrees(direction + 20), clockwise: false)
+                ctx.opacity = time == 0 ? 1 - Double(i) * 0.25 : sin(phase * .pi)
+                ctx.stroke(arc, with: .color(tint), style: StrokeStyle(lineWidth: 2, lineCap: .round))
+            }
+        }
+        .allowsHitTesting(false)
+    }
+
+    private func ribbon(_ time: Double) -> some View {
+        Canvas { ctx, size in
+            ctx.scaleBy(x: size.width, y: size.height)
+            let ink = GraphicsContext.Shading.linearGradient(Gradient(colors: [.blue, tint, .purple, .blue]),
+                                                             startPoint: .zero, endPoint: CGPoint(x: 1, y: 0))
+            let shift = CGFloat(sin(time * 1.6)) * 0.16
+            ctx.opacity = 0.42
+            for i in 0...28 {
+                let u = CGFloat(i) / 28
+                var line = Path()
+                line.move(to: CGPoint(x: 0, y: 0.2 + 0.56 * u))
+                line.addCurve(to: CGPoint(x: 0.5, y: 0.48), control1: CGPoint(x: 0.2, y: 1.1 - u * 0.76 + shift),
+                              control2: CGPoint(x: 0.33, y: 0.25 + u * 0.52))
+                line.addCurve(to: CGPoint(x: 1, y: 0.08 + u * 0.5), control1: CGPoint(x: 0.66, y: 0.74 - u - shift),
+                              control2: CGPoint(x: 0.78, y: 0.26 + u * 0.64))
+                ctx.stroke(line, with: ink, lineWidth: 0.004)
+            }
+        }
+    }
+
+    private func level(_ name: String, _ value: Int, _ charging: Bool) -> some View {
+        VStack(spacing: 5) {
+            HStack(spacing: 4) {
+                Text(name).foregroundStyle(.secondary)
+                Text(value < 0 ? "–" : "\(value)%").monospacedDigit()
+                if charging { Image(systemName: "bolt.fill").foregroundStyle(.green) }
+            }.font(.callout.weight(.medium))
+            Capsule().fill(.primary.opacity(0.12)).frame(height: 4)
+                .overlay(alignment: .leading) {
+                    GeometryReader { geo in
+                        Capsule().fill(value <= 20 ? Color.red : tint)
+                            .frame(width: geo.size.width * CGFloat(max(0, min(value, 100))) / 100)
+                    }
+                }
+        }
     }
 
     private func describe() -> String {
@@ -208,7 +165,7 @@ struct BudsPicture: View {
             let where_ = ["wearing": " in ear", "case": " in case", "idle": " out"][model.place(of: b)] ?? ""
             return n + where_ + (b.battery >= 0 ? " \(b.battery)%" : "") + (b.charging ? " charging" : "")
         }
-        let label = model.stowed ? "Closed case" : "Case"
-        return [one("Left", model.left), one("Right", model.right), label + (model.caseLevel >= 0 ? " \(model.caseLevel)%" : "")].joined(separator: ", ")
+        let label = model.showOpenCase ? "Open case" : "Case"
+        return [one("Left", model.left), one("Right", model.right), label + (model.caseLevel >= 0 ? " \(model.caseLevel)%" : "") + (model.caseCharging ? " charging" : "")].joined(separator: ", ")
     }
 }

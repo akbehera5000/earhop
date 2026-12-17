@@ -20,8 +20,30 @@ final class AppState: ObservableObject {
     @Published var popoverShown = false
     @Published var ear: Ear = .unknown
     @Published var wornAirPod: Beacon.Side?
+    @Published var pictureBeacon: Beacon?
+    var pictureBeaconAt = Date.distantPast
+    private var pendingPicture: Beacon?
+
+    func receivePicture(_ beacon: Beacon) {
+        guard owner, !cfg.isBuds else { return }
+        pictureBeaconAt = Date()
+        if pendingPicture == nil {
+            if pictureBeacon?.samePlacement(as: beacon) == true { return }
+            // Both transmitters can disagree within the same Bluetooth delivery burst.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.045) { [weak self] in
+                guard let self, let latest = self.pendingPicture else { return }
+                self.pendingPicture = nil
+                if self.owner, !self.cfg.isBuds, self.pictureBeacon?.samePlacement(as: latest) != true {
+                    self.pictureBeacon = latest
+                }
+            }
+        }
+        pendingPicture = beacon
+    }
+
     @Published var airPodsInCase: Set<Beacon.Side> = []
     @Published var owner = false
+    @Published var mediaOutput = MediaOutput.unknown
     @Published var earbudsPinned = false
     @Published var peers: [Controller.PeerInfo] = []
     /// Not published: a log line every few milliseconds redrew the popover and Settings each time. The Activity page
@@ -97,9 +119,14 @@ final class AppState: ObservableObject {
 
     var airPodsBatteryNote: String? {
         var notes: [String] = []
-        for left in [true, false] {
-            if let source = airPodsBatteryPart(left: left)?.source, !source.hasPrefix("From macOS") {
-                notes.append("\(left ? "Left" : "Right") · \(source)")
+        let common = airPodsBatteryPart(left: true)?.source
+        if let common, common == airPodsBatteryPart(left: false)?.source, !common.hasPrefix("From macOS") {
+            notes.append(common)
+        } else {
+            for left in [true, false] {
+                if let source = airPodsBatteryPart(left: left)?.source, !source.hasPrefix("From macOS") {
+                    notes.append("\(left ? "Left" : "Right") · \(source)")
+                }
             }
         }
         if caseBattery != nil { notes.append(airPodsCaseEstimated ? "Case Bluetooth estimate" : "Case last reported") }

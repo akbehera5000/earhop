@@ -50,6 +50,15 @@ struct PlaybackFocus {
         return active
     }
 
+    // Core Audio can keep a paused player's helper open through the next call.
+    func callPlayers(_ sources: [String]) -> Set<String> {
+        let players = SoundFilter.fixedPairPlayback(sources).map { source in
+            source == "com.apple.WebKit.GPU" && kasetUsesWebKit
+                ? MediaControl.kasetBundleIdentifier : Self.appID(source)
+        }
+        return Set(players).subtracting(paused.keys)
+    }
+
     func overlaps(_ appID: String) -> Bool {
         guard let previous else { return false }
         return previous.count > 1 && previous.contains(appID)
@@ -126,7 +135,20 @@ struct PlaybackFocus {
             }) { found, _ in finished(found) }
         }
 
-        func javascript(deadline: Int64, resumeSince: Date?, pauseForWear: Bool = false) -> String {
+        func checkProgress(_ finished: @escaping (Bool) -> Void) {
+            browserCommand(app, pause: false, javascript: { deadline in
+                javascript(deadline: deadline, resumeSince: nil, checkProgress: true)
+            }) { advanced, _ in finished(advanced) }
+        }
+
+        func javascript(deadline: Int64, resumeSince: Date?, pauseForWear: Bool = false, checkProgress: Bool = false) -> String {
+            let progress = """
+            const last = m.__earhopResume;
+            if (last?.token !== '\(token)' || last.src !== m.currentSrc || m.paused || m.ended ||
+                m.seeking || m.muted || m.volume <= 0 || m.readyState < 2) continue;
+            if (m.currentTime > last.time) count++;
+            last.time = m.currentTime;
+            """
             let sample = """
             if (m.paused || m.ended || m.muted || m.volume <= 0 || m.srcObject || !m.currentSrc) continue;
             if (m.__earhopCallPlayback?.token !== '\(token)') {
@@ -148,13 +170,14 @@ struct PlaybackFocus {
                 !m.paused || m.ended || snapshot.pausedAt < \(since) || snapshot.pausedAt > \(since + 1500)) continue;
             snapshot.listeners.abort();
             delete m.__earhopCallPlayback;
+            m.__earhopResume = { token: '\(token)', src: m.currentSrc, time: m.currentTime };
             m.play().catch(() => {});
             count++;
             """
             return """
             (() => { if (Date.now() > \(deadline)) return 0; let count = 0;
             const visit = d => { for (const m of d.querySelectorAll('audio,video')) {
-            \(resumeSince == nil ? sample : resume)
+            \(checkProgress ? progress : (resumeSince == nil ? sample : resume))
             } for (const f of d.querySelectorAll('iframe')) if (f.contentDocument && visit(f.contentDocument)) return 1;
             return 0; };
             return visit(document) || count; })()

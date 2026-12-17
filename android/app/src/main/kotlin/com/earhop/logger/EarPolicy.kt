@@ -16,6 +16,7 @@ class EarPolicy(
     private var pausedAt = 0L
     private var pausedFrom = "none" // worst state seen since the pause: "none" or "one"
 
+    val oneStayedIn get() = pausedAt != 0L && pausedFrom == "one"
     val waitingToResume get() = pausedAt != 0L
 
     fun isOut(ear: String) = ear == "none" || (pauseOnOne() && ear == "one")
@@ -145,6 +146,7 @@ class SpeakerPolicy {
     private var attempts = 0
     private var retryAt = 0L
     private var pending: Action? = null
+    private var sawSelectedOutput = false
 
     /** Returns true when the two verified routing attempts were spent. */
     @Synchronized fun routed(action: Action, ok: Boolean): Boolean {
@@ -163,9 +165,11 @@ class SpeakerPolicy {
         attempts--
     }
 
-    @Synchronized fun update(now: Long, enabled: Boolean, owner: Boolean, ear: EarReading, output: MediaOutput, call: Boolean): Action? {
+    @Synchronized fun update(now: Long, enabled: Boolean, owner: Boolean, ear: EarReading, output: MediaOutput, call: Boolean,
+                             recoverPlayback: Boolean = false): Action? {
         if (!owner) {
             onSpeaker = false
+            sawSelectedOutput = false
             wear = "unknown"
             lastKnownWear = "unknown"
             attempted = null
@@ -184,6 +188,7 @@ class SpeakerPolicy {
             wear = verifiedWear
             wearSince = now
         }
+        if (output == MediaOutput.EARBUDS || output == MediaOutput.OTHER) sawSelectedOutput = true
         if (output == MediaOutput.OTHER || output == MediaOutput.EARBUDS && onSpeaker) {
             onSpeaker = false
             if (wear == "none") {
@@ -194,7 +199,8 @@ class SpeakerPolicy {
         if (call || output == MediaOutput.UNKNOWN || now - wearSince < 1000) return null
         val action = when {
             enabled && wear == "none" && output == MediaOutput.EARBUDS -> Action.TO_SPEAKER
-            onSpeaker && output == MediaOutput.SPEAKER && (!enabled || wear == "both") -> Action.TO_EARBUDS
+            output == MediaOutput.SPEAKER && ((onSpeaker && (!enabled || wear == "both")) ||
+                (recoverPlayback && !sawSelectedOutput && wear == "both")) -> Action.TO_EARBUDS
             else -> return null
         }
         if (pending != null || action == attempted && (attempts >= 2 || now < retryAt)) return null

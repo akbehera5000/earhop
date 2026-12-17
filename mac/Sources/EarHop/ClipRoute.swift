@@ -11,7 +11,23 @@ enum ClipRoute {
     }
 
     static func replaceable(_ kind: String) -> Bool {
-        [BudsPresentation.kind, "airpods-case", "airpods-route", "batt", "vol"].contains(kind)
+        [EarbudSelection.kind, BudsPresentation.kind, "settings", "hello", "airpods-case", "airpods-route", "batt", "vol"].contains(kind)
+    }
+
+    static func urgentHandoff(_ kind: String) -> Bool {
+        ["airpods-release", "buds-release", "earbuds-pin", "audio-move"].contains(kind)
+    }
+
+    static func textTraffic(_ kind: String) -> Bool {
+        kind == "text" || kind == "ack" || kind == "clip-stale"
+    }
+
+    static func shouldYield(active: String, stage: String, waiting: String) -> Bool {
+        stage == "connecting" && replaceable(active) && textTraffic(waiting)
+    }
+
+    static func retryDelay(_ kind: String) -> TimeInterval {
+        urgentHandoff(kind) || textTraffic(kind) ? 0.35 : 1.5
     }
 
     static func logChannel(_ kind: String) -> String {
@@ -31,8 +47,8 @@ enum ClipRoute {
             return (fits ? b.subtracting(w) : [], w)
         }
         if !fits { return ([], w) }
-        if kind == "earbuds-pin" || kind == BudsPresentation.kind, mode == "both" { return (b.subtracting(w), w) }
-        if isDeviceControl(kind) || kind == "settings" || kind == "batt", mode == "both" { return (b, w) }
+        if kind == "earbuds-pin" || replaceable(kind), mode == "both" { return (b.subtracting(w), w) }
+        if isDeviceControl(kind), mode == "both" { return (b, w) }
         if mode == "ble" { return (b, b.isEmpty ? w : []) }
         return (b, w.subtracting(b))
     }
@@ -49,7 +65,9 @@ final class BleHealth {
     /// Devices that sent or received over Bluetooth with this Mac since EarHop started: they are paired.
     private var worked: Set<String> = []
 
-    func usable(_ dev: String, now: Date, offlineText: Bool = false) -> Bool {
+    func usable(_ dev: String, now: Date, offlineText: Bool = false, kind: String = "") -> Bool {
+        // Text and its receipts already have per-copy retry limits. A failed status write must not stall them.
+        if !auth.contains(dev), ClipRoute.textTraffic(kind) { return true }
         let until = until[dev] ?? .distantPast
         if offlineText, !auth.contains(dev), let failed = failedAt[dev] { return now.timeIntervalSince(failed) >= 4 }
         return now >= until

@@ -24,6 +24,9 @@ class ClipCodecTest {
         val back = ClipCodec.decode(ClipCodec.encode(item, "k")!!, "k")!!
         assertEquals("Grüße \"quoted\" \\ /", String(back.data))
         assertEquals("phone", back.dev)
+        assertEquals(false, back.sensitive)
+        val privateFrame = ClipCodec.encode(item.copy(sensitive = true), "k")!!
+        assertEquals(true, ClipCodec.decode(privateFrame, "k")?.sensitive)
     }
 
     @Test fun wrongSecretAndTamperingAreRefused() {
@@ -59,6 +62,17 @@ class ClipCodecTest {
         tcp.send(frame, { if (lookups.incrementAndGet() == 1) listOf(stale, local) else listOf(local) }, "text")
         assertArrayEquals(frame, got.poll(5, java.util.concurrent.TimeUnit.SECONDS))
         tcp.stop()
+    }
+
+    @Test fun statusFallsBackOnceOnlyWhenStillCurrent() {
+        val calls = java.util.concurrent.LinkedBlockingQueue<String>()
+        val tcp = ClipTcp { }
+        try {
+            tcp.send(byteArrayOf(1), { emptyList() }, "batt", { calls.add("old") }) { false }
+            tcp.send(byteArrayOf(2), { emptyList() }, "batt", { calls.add("current") })
+            assertEquals("current", calls.poll(2, java.util.concurrent.TimeUnit.SECONDS))
+            assertNull(calls.poll(150, java.util.concurrent.TimeUnit.MILLISECONDS))
+        } finally { tcp.stop() }
     }
 
     @Test fun printAndroidVector() {

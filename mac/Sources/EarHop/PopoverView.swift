@@ -20,23 +20,32 @@ struct PopoverView: View {
     @StateObject private var diagBox = Box(false)
 
     private var accent: Color { state.cfg.accentColor }
-    private var switching: Bool { state.stage != nil || state.phase == .claimPending || state.phase == .releasePending }
-
-    /// Where the earbuds are right now, in words.
     private var whereText: String {
+        if state.budsModel.playing {
+            if state.owner { return "Playing on Mac" }
+            if let peer = state.remoteOwner { return "Playing on " + DeviceName.pretty(peer.name) }
+        }
         if state.owner { return "Connected to this Mac" }
-        if let h = state.holder { return "Connected to \(DeviceName.pretty(h))" }
-        return "Not connected"
+        if let peer = state.remoteOwner { return "Connected to " + DeviceName.pretty(peer.name) }
+        return "No active connection"
     }
 
     private var stateWord: String {
-        if switching { return "Switching" }
+        if state.switching { return "Switching" }
         if state.safeMode { return "Safe mode" }
         if state.inCall { return "Call" }
-        if state.owner && state.onSpeaker { return state.playing ? "On speakers" : "Ready" }
-        if state.owner { return state.playing ? "Playing" : (state.phase == .ownerPausedByEarRemoval ? "Paused" : "Ready") }
-        if state.playing { return "Playing here" }
-        return state.holder == nil ? "Idle" : "Ready"
+        if state.playing && state.mediaOutput == .speaker { return "On speakers" }
+        if state.owner && state.earbudsPinned { return "Pinned here" }
+        if !state.owner && state.remoteOwner?.call == true { return "Call" }
+        if state.owner && state.phase == .ownerPausedByEarRemoval { return "Paused" }
+        if !state.owner && state.remoteOwner == nil { return "Offline" }
+        let wear = state.owner ? (state.pictureBeacon?.ear ?? (state.earReading.trusted ? state.ear : .unknown)) : (state.remoteOwner?.ear ?? .unknown)
+        switch wear {
+        case .both: return "Both in ear"
+        case .one: return "One in ear"
+        case .none: return "Out of ears"
+        case .unknown: return "Wear unknown"
+        }
     }
 
     @State private var section: PopoverSection
@@ -67,7 +76,7 @@ struct PopoverView: View {
             Divider().padding(.top, 8)
             footer.padding(.horizontal, 12).padding(.vertical, 9)
         }
-        .frame(width: 364)
+        .frame(width: 380)
         .tint(accent)
         .accentColor(accent)
     }
@@ -123,13 +132,13 @@ struct PopoverView: View {
                 .font(.title3).foregroundStyle(accent).frame(width: 30, height: 30)
                 .background(Circle().fill(accent.opacity(0.15)))
             VStack(alignment: .leading, spacing: 1) {
-                Text(state.cfg.isBuds ? "Galaxy Buds2 Pro" : "AirPods Pro 2").font(.headline)
-                Text(whereText).font(.caption).foregroundStyle(.secondary)
+                Text(whereText).font(.title3.weight(.semibold))
+                Text(state.cfg.isBuds ? "Galaxy Buds2 Pro" : "AirPods Pro 2").font(.callout).foregroundStyle(.secondary)
             }
             Spacer(minLength: 6)
             Text(stateWord)
                 .font(.caption.weight(.semibold))
-                .foregroundStyle(state.safeMode ? .orange : (state.owner || switching ? accent : .primary))
+                .foregroundStyle(.primary)
                 .padding(.horizontal, 9).padding(.vertical, 4)
                 .glassCapsule()
                 .contentTransition(.opacity)
@@ -167,63 +176,19 @@ struct PopoverView: View {
         }
         ForEach(state.rejected.filter { Date().timeIntervalSince($0.value.at) < 180 }.map { $0.key }.sorted(), id: \.self) { dev in
             banner("lock.trianglebadge.exclamationmark.fill", .orange,
-                   "\(DeviceName.pretty(dev)) uses a different secret, so it is ignored. Pair it again with the QR code.", "Pair") { openSettings(.pairing) }
+                   "\(DeviceName.pretty(dev)) sent a status EarHop couldn’t verify. Check its version and pairing.", "Pair") { openSettings(.pairing) }
         }
     }
 
     // MARK: hero card
 
-    /// What the picture shows. Galaxy Buds report each bud and the case over their channel; AirPods give the wear state
-    /// and the levels the Mac reads.
-    private var budsModel: BudsPicture.Model {
-        let remote = state.peers.first {
-            $0.name == state.holder && $0.owner && $0.age < 5 && ($0.profile.isEmpty || $0.profile == state.cfg.earbuds)
-        }
-        let picture: BudsPresentation
-        if state.owner {
-            let buds = state.cfg.isBuds && state.budsConnected && state.earReading.trusted ? state.buds : nil
-            picture = .local(ear: state.ear, playing: state.earbudPicturePlaying, left: buds?.placeL, right: buds?.placeR,
-                             worn: state.wornAirPod, inCase: state.airPodsInCase)
-        } else if let remote {
-            let playing = remote.playing && !remote.call
-            if let detail = state.peerBudsPresentation, detail.device == remote.name, detail.profile == state.cfg.earbuds,
-               ClockGuard.shared.fresh(dev: detail.device, senderMs: detail.stamp, nowMs: Proto.nowMs(),
-                                       maxAgeMs: BudsPresentation.maxAgeMs) {
-                picture = detail.picture.forPeer(ear: remote.ear, playing: playing)
-            } else {
-                picture = .fallback(remote.ear, playing: playing)
-            }
-        } else {
-            picture = .fallback(.unknown, playing: false)
-        }
-        var m = BudsPicture.Model(playing: picture.playing, here: state.owner, stem: !state.cfg.isBuds,
-                                  stowed: !state.owner && remote == nil && !switching)
-        if state.cfg.isBuds {
-            let b = state.buds, live = state.budsConnected && state.owner
-            m.left = .init(battery: live && state.budsBatteryLive ? b.battL : -1, place: picture.left, charging: live && state.budsBatteryLive && b.chargeL)
-            m.right = .init(battery: live && state.budsBatteryLive ? b.battR : -1, place: picture.right, charging: live && state.budsBatteryLive && b.chargeR)
-            m.caseLevel = live ? state.budsCaseLevel : -1
-            m.caseCharging = live && state.budsBatteryLive && b.caseLive && b.chargeCase
-            // Connected to another device: the levels it shares, and the wear state from its status.
-            if !live, let r = state.displayedRemoteBattery {
-                m.left = .init(battery: r.l, place: picture.left, charging: r.cl)
-                m.right = .init(battery: r.r, place: picture.right, charging: r.cr)
-                m.caseLevel = r.c
-                m.caseCharging = r.cc
-            }
-        } else {
-            let left = state.airPodsBatteryPart(left: true), right = state.airPodsBatteryPart(left: false)
-            m.left = .init(battery: left?.level ?? -1, place: picture.left, charging: left?.charging == true)
-            m.right = .init(battery: right?.level ?? -1, place: picture.right, charging: right?.charging == true)
-            m.caseLevel = state.caseBattery ?? -1
-            m.caseCharging = state.airPodsCaseCharging
-        }
-        return m
-    }
-
     private var hero: some View {
         VStack(spacing: 8) {
-            BudsPicture(model: budsModel, tint: accent, height: 132, active: state.popoverShown)
+            BudsPicture(model: state.budsModel, tint: accent, height: state.budsModel.stowed ? 106 : 154, active: state.popoverShown)
+            if !state.cfg.isBuds && !state.switching && (state.owner || state.remoteOwner != nil) {
+                Text(state.budsModel.playing && state.airPodsRouteText.hasSuffix("Audio route unverified")
+                    ? "Stereo unverified" : state.airPodsRouteText).font(.callout.weight(.medium))
+            }
             if state.cfg.isBuds, let note = state.budsBatteryNote {
                 Text(note).font(.caption).foregroundStyle(.secondary)
             } else if let batteryNote = state.airPodsBatteryNote {
@@ -232,10 +197,11 @@ struct PopoverView: View {
             if let mode = state.remoteAirPodsModeNote {
                 Text(mode).font(.caption).foregroundStyle(.secondary)
             }
-            if switching { stages }
-            if let f = state.lastFailure, !switching {
+            if !state.peers.isEmpty { deviceStrip }
+            if state.switching { stages }
+            if let f = state.lastFailure, !state.switching {
                 note("exclamationmark.circle.fill", .orange, "Last switch failed: \(f).")
-            } else if let h = state.holdReason, !state.owner, !switching {
+            } else if let h = state.holdReason, !state.owner, !state.switching {
                 note("pause.circle", .secondary, "Not switching: \(h).")
             }
             actions
@@ -243,7 +209,32 @@ struct PopoverView: View {
         }
         .padding(12)
         .glassCard(cornerRadius: 22)
-        .animation(reduceMotion ? nil : .spring(response: 0.35, dampingFraction: 0.7), value: switching)
+        .animation(reduceMotion ? nil : .spring(response: 0.35, dampingFraction: 0.7), value: state.switching)
+    }
+
+    private var deviceStrip: some View {
+        let mac = state.cfg.deviceName
+        let owner = state.owner ? mac : state.remoteOwner?.name
+        let peers = state.peers.map(\.name).filter { $0 != mac }.sorted()
+        let names = [mac] + peers.filter { $0 == owner } + peers.filter { $0 != owner }
+        return Button { section = .devices } label: {
+            HStack(spacing: 4) {
+                ForEach(names.prefix(4), id: \.self) { name in
+                    let selected = name == owner
+                    Label(DeviceName.pretty(name), systemImage: name == mac ? "laptopcomputer" : DeviceName.symbol(name))
+                        .font(.caption.weight(selected ? .bold : .medium))
+                        .lineLimit(1)
+                        .padding(.vertical, 5).padding(.horizontal, 6)
+                        .frame(maxWidth: .infinity)
+                        .background(Capsule().fill(selected ? accent.opacity(0.2) : .clear))
+                }
+                if names.count > 4 { Text("+\(names.count - 4)").font(.caption) }
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help("Show devices")
+        .accessibilityLabel("Show devices. " + whereText)
     }
 
     /// The four handoff stages, lit up to the current one. Success is only shown once ownership is verified.
@@ -314,7 +305,7 @@ struct PopoverView: View {
             optionRow("Prioritize calls and meetings", $state.cfg.detectCalls)
             if state.owner && state.cfg.liveMode && state.cfg.autoSwitch && !state.switchPaused {
                 optionRow("Pin earbuds here", Binding(get: { state.earbudsPinned }, set: { state.onPin?($0) }))
-                    .disabled(switching || state.inCall)
+                    .disabled(state.switching || state.inCall)
                     .help("Keeps earbuds here during calls and playback switches. Use Release to let them go.")
             }
             if !state.cfg.isBuds && OutputRoute.builtInMic != nil {
@@ -336,7 +327,10 @@ struct PopoverView: View {
         HStack {
             Text(title).font(.callout)
             Spacer(minLength: 8)
-            Toggle(title, isOn: value).labelsHidden()
+            Toggle(title, isOn: Binding(get: { value.wrappedValue }, set: { enabled in
+                value.wrappedValue = enabled
+                NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
+            })).labelsHidden()
         }
     }
 
@@ -344,19 +338,25 @@ struct PopoverView: View {
 
     private var actions: some View {
         HStack(spacing: 8) {
-            Button { state.onTake?() } label: {
+            Button {
+                NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .now)
+                state.onTake?()
+            } label: {
                 Label(state.owner ? "Here" : "Take", systemImage: state.owner ? "checkmark.circle.fill" : "arrow.down.circle.fill").frame(maxWidth: .infinity)
             }
             .glassButton(prominent: true)
             .keyboardShortcut(.defaultAction)
-            .disabled(state.owner || switching)
+            .disabled(state.owner || state.switching)
             .accessibilityLabel("Take the \(state.cfg.earbudsShort)")
 
-            Button { state.onRelease?() } label: {
+            Button {
+                NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .now)
+                state.onRelease?()
+            } label: {
                 Label("Release", systemImage: "arrow.up.circle").frame(maxWidth: .infinity)
             }
             .glassButton()
-            .disabled(!state.owner || switching)
+            .disabled(!state.owner || state.switching)
             .accessibilityLabel("Release the \(state.cfg.earbudsShort)")
 
             // Sleep timer: pause and let go of the earbuds after a while.
@@ -399,12 +399,11 @@ struct PopoverView: View {
     }
 
     private var switchingTile: some View {
-        let on = state.cfg.autoSwitch && !state.switchPaused
         return VStack(alignment: .leading, spacing: 6) {
             HStack {
-                Text("Switching").font(.callout.weight(.semibold))
+                Text("Automatic switching").font(.callout.weight(.semibold))
                 Spacer(minLength: 2)
-                Toggle("Switching", isOn: $state.cfg.autoSwitch).toggleStyle(.switch).controlSize(.mini).labelsHidden()
+                Toggle("Automatic switching", isOn: $state.cfg.autoSwitch).toggleStyle(.switch).controlSize(.mini).labelsHidden()
             }
             Text(state.switchPaused ? "Paused until \(state.switchPausedUntil.formatted(date: .omitted, time: .shortened))"
                  : (state.cfg.autoSwitch ? state.transport : "Off, Take and Release only"))
@@ -420,7 +419,6 @@ struct PopoverView: View {
         }
         .padding(10)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: 18).strokeBorder(on ? Color.green.opacity(0.8) : Color.secondary.opacity(0.35), lineWidth: 1.5))
         .glassCard(cornerRadius: 18)
     }
 
@@ -461,7 +459,6 @@ struct PopoverView: View {
         }
         .padding(10)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: 18).strokeBorder(on ? Color.green.opacity(0.8) : Color.secondary.opacity(0.35), lineWidth: 1.5))
         .glassCard(cornerRadius: 18)
     }
 
@@ -571,7 +568,7 @@ struct PopoverView: View {
     /// The last switch in a line while it is recent (10 minutes).
     @ViewBuilder private var lastSwitch: some View {
         if let last = state.history.first(where: { $0.kind == .claim || $0.kind == .release }), !last.dry,
-           Date().timeIntervalSince(last.date) < 600, !switching {
+           Date().timeIntervalSince(last.date) < 600, !state.switching {
             HStack(spacing: 6) {
                 Image(systemName: last.kind == .claim ? "arrow.down.circle" : "arrow.up.circle").foregroundStyle(.secondary)
                 Text(last.text).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.tail)
@@ -678,7 +675,10 @@ struct NoiseButtons: View {
             Capsule().fill(Color.secondary.opacity(0.35)).frame(height: 2).padding(.horizontal, 48).offset(y: 21)
             HStack(spacing: 0) {
                 ForEach(items, id: \.0) { m, label in
-                    Button { pick(m) } label: {
+                    Button {
+                        if mode != m { NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now) }
+                        pick(m)
+                    } label: {
                         VStack(spacing: 6) {
                             ZStack {
                                 // Solid, so the line behind does not show through.
@@ -720,7 +720,10 @@ struct EqButtons: View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 0) {
                 ForEach(EqButtons.items, id: \.0) { p, label in
-                    Button { pick(p) } label: {
+                    Button {
+                        if preset != p { NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now) }
+                        pick(p)
+                    } label: {
                         VStack(spacing: 5) {
                             ZStack {
                                 Circle().fill(Color.secondary.opacity(0.22))
@@ -832,3 +835,63 @@ struct EarbudsPicker: View {
     }
 }
 
+
+extension AppState {
+    var switching: Bool { self.stage != nil || self.phase == .claimPending || self.phase == .releasePending }
+
+    /// Where the earbuds are right now, in words.
+    var remoteOwner: Controller.PeerInfo? {
+        self.peers.first {
+            $0.name == self.holder && $0.owner && $0.age < 5 && ($0.profile.isEmpty || $0.profile == self.cfg.earbuds)
+        }
+    }
+
+    /// What the picture shows. Galaxy Buds report each bud and the case over their channel; AirPods give the wear state
+    /// and the levels the Mac reads.
+    var budsModel: BudsPicture.Model {
+        let remote = remoteOwner
+        let picture: BudsPresentation
+        let beacon = self.owner && !cfg.isBuds ? pictureBeacon : nil
+        if self.owner {
+            let buds = self.cfg.isBuds && self.budsConnected && self.earReading.trusted ? self.buds : nil
+            picture = .local(ear: beacon?.ear ?? self.ear, playing: self.earbudPicturePlaying && self.playing && self.mediaOutput == .earbuds && !self.inCall, left: buds?.placeL, right: buds?.placeR,
+                             worn: beacon == nil ? self.wornAirPod : beacon?.wornSide, inCase: beacon?.inCase ?? self.airPodsInCase)
+        } else if let remote {
+            let playing = remote.playing && !remote.call && remote.profile == self.cfg.earbuds
+            if let detail = self.peerBudsPresentation, detail.device == remote.name, detail.profile == self.cfg.earbuds,
+               ClockGuard.shared.fresh(dev: detail.device, senderMs: detail.stamp, nowMs: Proto.nowMs(),
+                                       maxAgeMs: BudsPresentation.maxAgeMs) {
+                picture = detail.picture.forPeer(ear: remote.ear, playing: playing)
+            } else {
+                picture = .fallback(remote.ear, playing: false)
+            }
+        } else {
+            picture = .fallback(.unknown, playing: false)
+        }
+        var m = BudsPicture.Model(playing: picture.playing && !switching, here: self.owner, stem: !self.cfg.isBuds,
+                                  stowed: !self.owner && remote == nil && !switching)
+        if self.cfg.isBuds {
+            let b = self.buds, live = self.budsConnected && self.owner
+            m.lidOpen = live && self.earReading.trusted && b.lidOpen == true
+            m.left = .init(battery: live && self.budsBatteryLive ? b.battL : -1, place: picture.left, charging: live && self.budsBatteryLive && b.chargeL)
+            m.right = .init(battery: live && self.budsBatteryLive ? b.battR : -1, place: picture.right, charging: live && self.budsBatteryLive && b.chargeR)
+            m.caseLevel = live ? self.budsCaseLevel : -1
+            m.caseCharging = live && self.budsBatteryLive && b.caseLive && b.chargeCase
+            // Connected to another device: the levels it shares, and the wear state from its status.
+            if !live, let r = self.displayedRemoteBattery {
+                m.left = .init(battery: r.l, place: picture.left, charging: r.cl)
+                m.right = .init(battery: r.r, place: picture.right, charging: r.cr)
+                m.caseLevel = r.c
+                m.caseCharging = r.cc
+            }
+        } else {
+            let left = self.airPodsBatteryPart(left: true), right = self.airPodsBatteryPart(left: false)
+            m.lidOpen = beacon?.lidOpen == true
+            m.left = .init(battery: left?.level ?? -1, place: picture.left, charging: left?.charging == true)
+            m.right = .init(battery: right?.level ?? -1, place: picture.right, charging: right?.charging == true)
+            m.caseLevel = self.caseBattery ?? -1
+            m.caseCharging = self.airPodsCaseCharging
+        }
+        return m
+    }
+}

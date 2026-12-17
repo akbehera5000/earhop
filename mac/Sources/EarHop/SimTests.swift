@@ -133,6 +133,53 @@ final class HandoffSim {
 /// The handoff timelines from the integration brief, replayed without hardware.
 func runHandoffSimTests(_ check: (String, Bool) -> Void) {
     do {
+        let now = Date()
+        let worn = EarReading(ear: .both, source: "sim", confidence: .high)
+        let phone = HandoffPeer(name: "phone", playing: false, ear: .both, owner: true, call: false, seenAt: now)
+        var tab = phone
+        tab.name = "tab"
+        tab.ear = .one
+        func requests(_ peers: [HandoffPeer]) -> Bool {
+            let core = HandoffCore(settings: HandoffSettings())
+            let local = OwnerFilter.localAudio(outputPresent: true, selected: false, peerOwns: true, protected: false)
+            for second in 0...3 {
+                _ = core.tick(.init(now: now + Double(second), playing: true, ear: .unknown, owner: local,
+                    inCall: false, peers: peers, gate: nil, earbudOutput: false))
+            }
+            return core.pending == .claim && core.advertisedPlaying(core.holdingMediaIntent)
+        }
+        let interrupted = HandoffCore(settings: HandoffSettings())
+        let requester = HandoffPeer(name: "tab", playing: true, ear: .unknown, owner: false,
+                                    call: false, seenAt: now + 3, playingSince: now + 3)
+        func stream(_ offset: Double, _ playing: Bool) -> [HandoffAction] {
+            interrupted.tick(.init(now: now + offset, playing: playing, ear: worn, owner: true,
+                                   inCall: false, peers: offset < 3 ? [] : [requester], gate: nil))
+        }
+        _ = stream(0, true)
+        _ = stream(1.5, true)
+        _ = stream(3, true)
+        _ = stream(3.5, false)
+        _ = stream(4.75, true)
+        check("a brief owner stream gap cannot defeat an incoming request", interrupted.pending == .release)
+        check("a stale link cannot swallow a worn phone request", requests([phone]))
+        check("two worn reports still allow the handoff", requests([phone, tab]))
+        tab.ear = .none
+        check("contradictory wear cannot authorize a switch", !requests([phone, tab]))
+        tab.sameEarbuds = false
+        tab.playing = true
+        check("the other pair cannot hold this request", requests([phone, tab]))
+        check("Bluetooth alone cannot announce ownership after wake",
+              !OwnerFilter.localAudio(outputPresent: false, selected: false, peerOwns: false, protected: false))
+        var speaker = SpeakerPolicy()
+        func recover(_ offset: Double, _ output: MediaOutput) -> SpeakerPolicy.Action? {
+            speaker.update(now: now + offset, enabled: true, owner: true, ear: worn, output: output,
+                           call: false, recoverPlayback: true)
+        }
+        check("repair initial speaker only after wear settles", recover(0, .speaker) == nil && recover(1, .speaker) == .toEarbuds)
+        speaker = SpeakerPolicy()
+        check("respect a later speaker selection", recover(0, .earbuds) == nil && recover(2, .speaker) == nil)
+    }
+    do {
         let start = Date()
         let out = EarReading(ear: .none, source: "sim", confidence: .high)
         let core = HandoffCore(settings: HandoffSettings())
@@ -155,9 +202,28 @@ func runHandoffSimTests(_ check: (String, Bool) -> Void) {
     check("a verified release shortens settle even when it arrives late",
           Controller.airPodsReleaseDelay(verified: true, reported: true) <
           Controller.airPodsReleaseDelay(verified: false, reported: true))
+    for kind in ["hello", "batt", "vol", "airpods-route", "airpods-case", "settings", EarbudSelection.kind] {
+        let both = ClipRoute.plan(kind: kind, size: 256, mode: "both", wanted: ["tab", "phone"], ble: ["tab", "phone"], wifi: ["phone"], maxBle: 1024)
+        let offline = ClipRoute.plan(kind: kind, size: 256, mode: "ble", wanted: ["tab"], ble: ["tab"], wifi: ["tab"], maxBle: 1024)
+        check("one initial link for \(kind), with offline Bluetooth", both.ble == ["tab"] && both.wifi == ["phone"] && offline.ble == ["tab"] && offline.wifi.isEmpty)
+    }
     check("a fresh owner release is faster than losing contact",
           Controller.airPodsReleaseDelay(verified: false, reported: true) <
           Controller.airPodsReleaseDelay(verified: false, reported: false))
+    check("only pending status connections yield to clipboard traffic",
+          ClipRoute.shouldYield(active: "airpods-route", stage: "connecting", waiting: "text") &&
+          ClipRoute.shouldYield(active: "batt", stage: "connecting", waiting: "ack") &&
+          !ClipRoute.shouldYield(active: "batt", stage: "writing", waiting: "ack") &&
+          !ClipRoute.shouldYield(active: "airpods-release", stage: "connecting", waiting: "text") &&
+          !ClipRoute.shouldYield(active: "batt", stage: "connecting", waiting: "vol"))
+    check("short retries for releases, text and receipts only",
+          ClipRoute.retryDelay("airpods-release") == 0.35 && ClipRoute.retryDelay("buds-release") == 0.35 &&
+          ClipRoute.retryDelay("airpods-case") == 1.5 && ["text", "ack", "clip-stale"].allSatisfy { ClipRoute.textTraffic($0) && ClipRoute.retryDelay($0) == 0.35 })
+    check("repeat the start of a playback request but never a playing owner",
+          BleLink.startsRequest(playing: true, owner: false, wasRequesting: false) &&
+          !BleLink.startsRequest(playing: true, owner: true, wasRequesting: false) &&
+          !BleLink.startsRequest(playing: true, owner: false, wasRequesting: true) &&
+          !BleLink.startsRequest(playing: false, owner: false, wasRequesting: false))
     check("periodic battery and art can coalesce while clipboard and release frames remain distinct",
           ClipRoute.replaceable("batt") && ClipRoute.replaceable(BudsPresentation.kind) &&
           !ClipRoute.replaceable("text") && !ClipRoute.replaceable("airpods-release"))
@@ -198,6 +264,19 @@ func runHandoffSimTests(_ check: (String, Bool) -> Void) {
                                       inCall: false, peers: [], gate: nil, callReturn: true)
         _ = returning.tick(callReturn)
         check("Mac call return still waits for wear", !returning.mediaReady)
+        let worn = EarReading(ear: .both, source: "sim", confidence: .high)
+        func returnTick(_ elapsed: Double, owner: Bool) -> [HandoffAction] {
+            returning.tick(.init(now: start + elapsed, playing: !owner, ear: worn, owner: owner,
+                                 inCall: false, peers: [], gate: nil, earbudOutput: owner, callReturn: true))
+        }
+        _ = returnTick(1, owner: false)
+        _ = returnTick(2, owner: false)
+        check("post-call reconnect pending", returning.pending == .claim)
+        _ = returnTick(4, owner: true)
+        check("paused video can wait for stereo", !returning.cancelMediaClaim)
+        let dropped = returnTick(4.25, owner: false)
+        check("partial reconnect preserves interrupted video", !returning.claimBlocked &&
+              !dropped.contains(.pause(reason: "lost the earbuds")))
     }
     do {
         let start = Date(timeIntervalSince1970: 1_700_000_000)
@@ -212,6 +291,10 @@ func runHandoffSimTests(_ check: (String, Bool) -> Void) {
             return core.tick(.init(now: now, playing: false, ear: .init(ear: wear, source: "sim", confidence: .high),
                                    owner: owns, inCall: false, peers: peers, gate: nil))
         }
+        _ = core.manualClaim(now: start - 25)
+        _ = core.claimFinished(ok: true, manual: true, failure: nil, now: start - 22)
+        _ = core.manualRelease(now: start - 17)
+        core.releaseFinished(now: start - 16)
         _ = tick(0.5, owns: false, tabOwns: true)
         check("Mac waits for the earlier holder's release", tick(1.8, owns: true, tabOwns: true).isEmpty)
         check("Mac still requires wear when the release arrives late",
@@ -340,7 +423,7 @@ func runHandoffSimTests(_ check: (String, Bool) -> Void) {
               pinLeaseValid(stamp: clock, now: clock) && !pinLeaseValid(stamp: clock - 12_000, now: clock) &&
               !pinLeaseValid(stamp: clock + 2_001, now: clock))
         let settings = ClipRoute.plan(kind: "settings", size: 256, mode: "both", wanted: ["phone"], ble: ["phone"], wifi: ["phone"], maxBle: 1024)
-        check("settings use Wi-Fi alongside Bluetooth in Both mode", settings.ble == ["phone"] && settings.wifi == ["phone"])
+        check("settings use Wi-Fi first in Both mode", settings.ble.isEmpty && settings.wifi == ["phone"])
     }
     // 1. Mac owns and plays, the phone starts playing.
     do {

@@ -40,6 +40,7 @@ struct SpeakerPolicy {
     private var attempts = 0
     private var retryAt = Date.distantPast
     private var pending: Action?
+    private var sawSelectedOutput = false
 
     mutating func routed(_ action: Action, ok: Bool) {
         guard pending == action else { return }
@@ -48,7 +49,7 @@ struct SpeakerPolicy {
     }
 
     mutating func update(now: Date, enabled: Bool, owner: Bool, ear: EarReading, output: MediaOutput, call: Bool,
-                         wearSettle: TimeInterval = 1) -> Action? {
+                         wearSettle: TimeInterval = 1, recoverPlayback: Bool = false) -> Action? {
         guard owner else { self = SpeakerPolicy(); return nil }
         let verifiedWear: Ear = !ear.trusted ? .unknown : (ear.ear == .none ? .none : .both)
         if verifiedWear != wear {
@@ -61,6 +62,8 @@ struct SpeakerPolicy {
             wear = verifiedWear
             wearSince = now
         }
+        // Leave a subsequent explicit change away from a known output alone.
+        if output == .earbuds || output == .other { sawSelectedOutput = true }
         if output == .other || (output == .earbuds && onSpeaker) {
             onSpeaker = false
             if wear == .none {
@@ -71,7 +74,8 @@ struct SpeakerPolicy {
         guard !call, output != .unknown, now.timeIntervalSince(wearSince) >= wearSettle else { return nil }
         let action: Action
         if enabled && wear == .none && output == .earbuds { action = .toSpeaker }
-        else if onSpeaker && output == .speaker && (!enabled || wear == .both) { action = .toEarbuds }
+        else if output == .speaker && ((onSpeaker && (!enabled || wear == .both)) ||
+            (recoverPlayback && !sawSelectedOutput && wear == .both)) { action = .toEarbuds }
         else { return nil }
         guard pending == nil, attempted != action || attempts < 2 && now >= retryAt else { return nil }
         if attempted != action { attempts = 0 }
@@ -105,7 +109,7 @@ enum OutputRoute {
         return AudioObjectGetPropertyData(id, &a, 0, nil, &size, &t) == noErr ? t : 0
     }
 
-    private static func hasOutput(_ id: AudioDeviceID) -> Bool {
+    static func hasOutput(_ id: AudioDeviceID) -> Bool {
         hasStreams(id, scope: kAudioObjectPropertyScopeOutput)
     }
 

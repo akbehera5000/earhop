@@ -44,11 +44,13 @@ internal class TextInbox {
         lastLocalId = id
     }
 
-    fun check(item: ClipItem, offset: Long?, now: Long): Decision {
+    fun check(item: ClipItem, offset: Long?, now: Long, observeLocal: () -> Unit = {}): Decision {
         applied.entries.removeIf { now - it.value >= ClipCodec.MAX_AGE_MS }
         latestFrom.entries.removeIf { now - it.value.second >= ClipCodec.MAX_AGE_MS }
         if ((item.dev to item.id) in applied) return Decision.REPEAT
         if (latestFrom[item.dev]?.let { item.ts <= it.first } == true) return Decision.STALE
+        // A denied clipboard read can trigger the tablet copy watcher. Never read for a duplicate.
+        observeLocal()
         val followsLocal = lastLocalId.isNotEmpty() && item.after == lastLocalId
         return if (followsLocal || (localTime(item, offset, now) >= lastWrite)) Decision.APPLY else Decision.STALE
     }

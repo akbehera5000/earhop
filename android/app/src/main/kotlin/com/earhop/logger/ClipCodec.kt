@@ -10,7 +10,7 @@ import javax.crypto.spec.SecretKeySpec
  * One item travelling between devices. kind "text" and "image" are clips; "ack" (delivery receipt, data = clip id),
  * "diag-req" and "diag" (diagnostics) are control messages. [to] is the one device it is for, or "" for all.
  */
-data class ClipItem(val id: String, val dev: String, val kind: String, val mime: String, val ts: Long, val data: ByteArray, val to: String = "", val after: String = "")
+data class ClipItem(val id: String, val dev: String, val kind: String, val mime: String, val ts: Long, val data: ByteArray, val to: String = "", val after: String = "", val sensitive: Boolean = false)
 
 /**
  * The encrypted clipboard frame, identical to ClipCodec in Clipboard.swift on the Mac:
@@ -39,6 +39,7 @@ object ClipCodec {
     fun encode(item: ClipItem, secret: String, nonce: ByteArray? = null): ByteArray? = try {
         val header = "{\"dev\":\"${esc(item.dev)}\",\"id\":\"${esc(item.id)}\",\"kind\":\"${esc(item.kind)}\"," +
             "\"mime\":\"${esc(item.mime)}\"," + (if (item.to.isNotEmpty()) "\"to\":\"${esc(item.to)}\"," else "") +
+            (if (item.sensitive) "\"sensitive\":1," else "") +
             (if (item.after.isNotEmpty()) "\"after\":\"${esc(item.after)}\"," else "") + "\"ts\":${item.ts},\"v\":1}"
         val h = header.toByteArray()
         val plain = byteArrayOf((h.size shr 8).toByte(), (h.size and 0xFF).toByte()) + h + item.data
@@ -58,7 +59,7 @@ object ClipCodec {
             val p = c.doFinal(frame, 16, frame.size - 16)
             val hl = ((p[0].toInt() and 0xFF) shl 8) or (p[1].toInt() and 0xFF)
             val o = parseFlat(String(p, 2, hl, Charsets.UTF_8))
-            ClipItem(o["id"]!!, o["dev"]!!, o["kind"]!!, o["mime"]!!, o["ts"]!!.toLong(), p.copyOfRange(2 + hl, p.size), o["to"] ?: "", o["after"] ?: "")
+            ClipItem(o["id"]!!, o["dev"]!!, o["kind"]!!, o["mime"]!!, o["ts"]!!.toLong(), p.copyOfRange(2 + hl, p.size), o["to"] ?: "", o["after"] ?: "", o["sensitive"] == "1")
         }
     } catch (e: Exception) { null }
 
@@ -282,9 +283,21 @@ class Receipts {
 object ClipRoute {
     private val large = setOf("image", "diag")
     fun replaceable(kind: String) = kind in setOf(EarbudSelection.KIND, BudsPresentation.KIND,
-        "settings", "airpods-case", "airpods-route", "batt", "vol")
+        "settings", "hello", "airpods-case", "airpods-route", "batt", "vol")
 
     fun urgentHandoff(kind: String) = kind in setOf("airpods-release", "buds-release", "earbuds-pin", "audio-move")
+
+    fun textTraffic(kind: String) = kind == "text" || kind == "ack" || kind == "clip-stale"
+
+    fun retryWrite(kind: String, stage: String, attempt: Int, elapsedMs: Long): Boolean = when (attempt) {
+        1 -> textTraffic(kind) || replaceable(kind) || stage == "connecting" || stage == "setting up"
+        // Reuse the frame ID for fast failures so an interrupted write cannot paste twice.
+        2 -> textTraffic(kind) && elapsedMs < 3000 &&
+            (stage != "writing" || elapsedMs < 1000)
+        else -> false
+    }
+
+    fun retryDelayMs(kind: String) = if (urgentHandoff(kind) || textTraffic(kind)) 350L else 1500L
 
     fun logChannel(kind: String) = when {
         isDeviceControl(kind) || kind in setOf("settings", "hello", "batt", "vol", "diag", "diag-req") -> "peer control"
@@ -302,8 +315,8 @@ object ClipRoute {
             kind in large && mode == "ble" -> if (fits && b.isNotEmpty()) Pair(b, emptySet()) else Pair(emptySet(), w)
             kind in large -> Pair(if (fits) b - w else emptySet(), w)
             !fits -> Pair(emptySet(), w)
-            (kind == "earbuds-pin" || kind == BudsPresentation.KIND) && mode == "both" -> Pair(b - w, w)
-            (isDeviceControl(kind) || kind == "settings" || kind == "batt") && mode == "both" -> Pair(b, w)
+            (kind == "earbuds-pin" || replaceable(kind)) && mode == "both" -> Pair(b - w, w)
+            isDeviceControl(kind) && mode == "both" -> Pair(b, w)
             mode == "ble" -> Pair(b, if (b.isEmpty()) w else emptySet())
             else -> Pair(b, w - b)
         }
@@ -320,7 +333,9 @@ class BleHealth {
     private val fails = HashMap<String, Int>()
     private val auth = HashSet<String>()
     private val failedAt = HashMap<String, Long>()
-    @Synchronized fun usable(dev: String, now: Long, offlineText: Boolean = false): Boolean {
+    @Synchronized fun usable(dev: String, now: Long, offlineText: Boolean = false, kind: String = ""): Boolean {
+        // Text and its receipts already have per-copy retry limits. A failed status write must not stall them.
+        if (dev !in auth && ClipRoute.textTraffic(kind)) return true
         if (offlineText && dev !in auth) failedAt[dev]?.let { return now - it >= 4_000 }
         return now >= (until[dev] ?: 0L)
     }
@@ -349,6 +364,10 @@ class BleHealth {
 }
 
 object ClipRules {
+    // Earlier keyboards did not include the Android clipboard timestamp.
+    fun currentKeyboardCopy(stamp: Long, observed: Long, ownWrite: Long, now: Long) =
+        stamp == 0L || (stamp >= maxOf(observed, ownWrite) && now - stamp in 0L until ClipCodec.MAX_AGE_MS)
+
     fun waitingForPairing(bonded: Boolean, writing: Boolean, timedOut: Boolean) = !bonded && writing && timedOut
 
     /** Android clears the clipboard one hour after the last copy; a "copy" seen right then is that clear. Pure, tested. */

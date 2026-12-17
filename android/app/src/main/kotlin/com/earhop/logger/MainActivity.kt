@@ -41,11 +41,10 @@ class MainActivity : Activity() {
     private val handler = Handler(Looper.getMainLooper())
     /** "Auto" follows the earbuds: cool blue for AirPods, violet for Galaxy Buds. */
     private val airpodsAccent = 0xFF4D9EFF.toInt()
-    private val budsAccent = 0xFF9466FF.toInt()
     private val accents = linkedMapOf("Auto" to 0, "Blue" to 0xFF2F7BFF.toInt(), "Purple" to 0xFF7B5CFF.toInt(), "Green" to 0xFF1FB86B.toInt(),
         "Orange" to 0xFFFF8A1F.toInt(), "Pink" to 0xFFFF4F8B.toInt())
     private val accent get() = when (val a = getSharedPreferences("earhop", MODE_PRIVATE).getString("accent", "Auto")) {
-        "Auto", null -> if (Earbuds.isBuds(this)) budsAccent else airpodsAccent
+        "Auto", null -> if (earHopNight()) 0xFFB0A9FF.toInt() else 0xFF5547C5.toInt()
         else -> accents[a]?.takeIf { it != 0 } ?: airpodsAccent
     }
     /** Colours and glass surfaces (Glass.kt), made once per screen build; theme and accent changes recreate the screen. */
@@ -160,7 +159,7 @@ class MainActivity : Activity() {
     private var podsSoundOptions: LinearLayout? = null
     private var podsAdaptive: LinearLayout? = null
     private var podsStatus: TextView? = null
-    private var podsSettingsNote: TextView? = null
+    private var podsSettingsHintCard: View? = null
     private var podsNoise: NoiseSelector? = null
     private var localPodsLocatorButton: View? = null
     private var podsLocator: AirPodsLocator? = null
@@ -203,6 +202,23 @@ class MainActivity : Activity() {
     private lateinit var hero: LinearLayout
     /** Landscape: the earbuds card sits fixed in this left column; the pages scroll on the right. */
     private var side: LinearLayout? = null
+    private val localTitle = if (BuildConfig.TABLET_BUILD) "Tab" else android.os.Build.MANUFACTURER.replaceFirstChar { it.uppercase() }
+    private val artworkHome by lazy {
+        BuildConfig.TABLET_BUILD || resources.configuration.orientation == android.content.res.Configuration.ORIENTATION_PORTRAIT
+    }
+    private val wideTablet by lazy {
+        val c = resources.configuration
+        BuildConfig.TABLET_BUILD && c.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE &&
+            c.smallestScreenWidthDp >= 600 && c.screenWidthDp >= 840 && c.screenHeightDp >= 400
+    }
+    private lateinit var tabletPane: LinearLayout
+
+    private lateinit var clipPreview: LinearLayout
+    private lateinit var deviceDetail: LinearLayout
+    private lateinit var transferPeers: TextView
+    private var selectedPeer: String? = null
+    private var selectedClip: ClipSync.Recent? = null
+    private val categories = mutableMapOf<String, View>()
     private var heroHue: Glass.Hue? = null
     private lateinit var heroBuds: BudsView
     private lateinit var heroUnit: TextView
@@ -212,10 +228,6 @@ class MainActivity : Activity() {
     private lateinit var stageBar: DotBar
     private lateinit var stageText: TextView
     private lateinit var heroNote: TextView
-    private lateinit var chipEar: TextView
-    private lateinit var chipBattery: TextView
-    private lateinit var chipCase: TextView
-    private lateinit var chipLink: TextView
     private lateinit var safeBtn: Button
     private lateinit var crashText: TextView
 
@@ -224,7 +236,14 @@ class MainActivity : Activity() {
     private val prefs get() = getSharedPreferences("earhop", MODE_PRIVATE)
     private val haptics get() = prefs.getBoolean("haptics", true)
     private fun tap(v: View, strong: Boolean = false) {
-        if (haptics) v.performHapticFeedback(if (strong) HapticFeedbackConstants.VIRTUAL_KEY else HapticFeedbackConstants.CLOCK_TICK)
+        if (!haptics) return
+        v.performHapticFeedback(when {
+            v is android.widget.Switch && Build.VERSION.SDK_INT >= 34 ->
+                if (v.isChecked) HapticFeedbackConstants.TOGGLE_ON else HapticFeedbackConstants.TOGGLE_OFF
+            strong && Build.VERSION.SDK_INT >= 30 -> HapticFeedbackConstants.CONFIRM
+            strong -> HapticFeedbackConstants.VIRTUAL_KEY
+            else -> HapticFeedbackConstants.CLOCK_TICK
+        })
     }
 
     override fun onCreate(b: Bundle?) {
@@ -264,7 +283,7 @@ class MainActivity : Activity() {
         }
         frame.addView(statusScrim, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, Gravity.TOP))
         // The header: invisible at the top of a page, frosted with the page name once the large title scrolls away.
-        header = FrameLayout(this).apply { alpha = 0f; visibility = View.INVISIBLE }
+        header = FrameLayout(this).apply { alpha = 0f; visibility = View.INVISIBLE; isClickable = wideTablet }
         headerGlass = NavGlass(this, g)
         header.addView(headerGlass, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         headerTitle = text("", 16f, textC, true).apply {
@@ -285,7 +304,9 @@ class MainActivity : Activity() {
             leftMargin = dp(12); rightMargin = dp(12)
         })
         scroll.setOnScrollChangeListener { _, _, y, _, _ ->
-            val fade = ((y - dp(38)) / dp(28).toFloat()).coerceIn(0f, 1f)
+            if (artworkHome && ::heroBuds.isInitialized && heroBuds.isShown && heroBuds.model.playing) heroBuds.invalidate()
+            val underHeader = if (wideTablet && currentPage == "Home" && ::homeMap.isInitialized) homeMap.height else 0
+            val fade = ((y - underHeader - dp(38)) / dp(28).toFloat()).coerceIn(0f, 1f)
             header.alpha = fade
             header.visibility = if (fade > 0f) View.VISIBLE else View.INVISIBLE
             headerBack.visibility = if (fade >= 0.8f && currentPage !in navItems) View.VISIBLE else View.GONE
@@ -293,40 +314,74 @@ class MainActivity : Activity() {
             blurSoon()
         }
         val nav = buildNav()
-        frame.addView(nav, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+        if (!wideTablet) frame.addView(nav, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
             Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply { leftMargin = dp(12); rightMargin = dp(12) })
+        fun reserveNavigation() {
+            if (wideTablet) return
+            val params = scroll.layoutParams as FrameLayout.LayoutParams
+            val space = if (nav.visibility == View.VISIBLE)
+                nav.height + (nav.layoutParams as FrameLayout.LayoutParams).bottomMargin + dp(8) else 0
+            if (!BuildConfig.TABLET_BUILD) {
+                // The phone lens samples the scrolling page. Only the final content needs clearance.
+                if (space > 0 && content.paddingBottom != space)
+                    content.setPadding(content.paddingLeft, content.paddingTop, content.paddingRight, space)
+                return
+            }
+            if (params.bottomMargin != space) {
+                params.bottomMargin = space
+                scroll.layoutParams = params
+            }
+        }
+        nav.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> reserveNavigation() }
         // Landscape (phone and tablet): two columns. Left: the earbuds card with Take and Release, fixed (it scrolls on
         // its own only if it does not fit). Right: the page, its header and the tab bar. Portrait keeps one column.
         val landscape = resources.configuration.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE
-        var sideScroll: ScrollView? = null
         val top: View = if (!landscape) frame else {
             frame.background = null
             val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_VERTICAL }
             side = col
-            sideScroll = SpringScrollView(this).apply {
-                isFillViewport = true; overScrollMode = View.OVER_SCROLL_NEVER; isVerticalScrollBarEnabled = false; addView(col)
+            val sideScroll = SpringScrollView(this).apply {
+                isFillViewport = true; overScrollMode = View.OVER_SCROLL_NEVER; isVerticalScrollBarEnabled = false
+                addView(col)
             }
-            LinearLayout(this).apply {
+            val pane = if (!wideTablet) sideScroll else LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                tabletPane = this
+                addView(sideScroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+            }
+            val split = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL; background = g.page()
-                addView(sideScroll, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 0.42f))
+                addView(pane, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 0.42f))
                 addView(frame, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 0.58f))
+            }
+            if (!wideTablet) split else FrameLayout(this).apply {
+                addView(split)
+                addView(nav, FrameLayout.LayoutParams(dp(84), ViewGroup.LayoutParams.WRAP_CONTENT,
+                    Gravity.START or Gravity.CENTER_VERTICAL))
             }
         }
         @Suppress("DEPRECATION")
         top.setOnApplyWindowInsetsListener { _, ins ->
             val l = ins.systemWindowInsetLeft; val r = ins.systemWindowInsetRight
-            if (landscape) {
+            if (wideTablet) {
+                val bottom = dp(16) + ins.systemWindowInsetBottom
+                tabletPane.setPadding(dp(108) + l, dp(12) + ins.systemWindowInsetTop, dp(6), bottom)
+                content.setPadding(dp(10), dp(8) + ins.systemWindowInsetTop, dp(16) + r, bottom)
+                val rail = nav.layoutParams as FrameLayout.LayoutParams
+                if (rail.marginStart != dp(12) + l) nav.layoutParams = rail.apply { marginStart = dp(12) + l }
+            } else if (landscape) {
                 side?.setPadding(dp(16) + l, dp(12) + ins.systemWindowInsetTop, dp(6), dp(12) + ins.systemWindowInsetBottom)
                 content.setPadding(dp(10), dp(8) + ins.systemWindowInsetTop, dp(16) + r,
-                    dp(if (currentPage in navItems) 94 else 24) + ins.systemWindowInsetBottom)
+                    if (currentPage in navItems) dp(8) else dp(24) + ins.systemWindowInsetBottom)
             } else content.setPadding(dp(16) + l, dp(14) + ins.systemWindowInsetTop, dp(16) + r,
-                dp(if (currentPage in navItems) 96 else 24) + ins.systemWindowInsetBottom)
-            (nav.layoutParams as FrameLayout.LayoutParams).bottomMargin = dp(if (landscape) 10 else 14) + ins.systemWindowInsetBottom
+                if (currentPage in navItems) dp(8) else dp(24) + ins.systemWindowInsetBottom)
+            if (!wideTablet) (nav.layoutParams as FrameLayout.LayoutParams).bottomMargin = dp(if (landscape) 10 else 14) + ins.systemWindowInsetBottom
             header.layoutParams = (header.layoutParams as FrameLayout.LayoutParams).apply {
                 topMargin = dp(4) + ins.systemWindowInsetTop
                 leftMargin = dp(12) + if (landscape) 0 else l
                 rightMargin = dp(12) + r
             }
+            reserveNavigation()
             nav.requestLayout()
             statusScrim.layoutParams = statusScrim.layoutParams.apply { height = ins.systemWindowInsetTop + dp(4) }
             ins
@@ -342,12 +397,19 @@ class MainActivity : Activity() {
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 if (tablet) ViewGroup.LayoutParams.WRAP_CONTENT else 0,
                 if (tablet) 0f else 1f
-            ).apply { if (tablet) bottomMargin = dp(14) })
+            ).apply { if (tablet) bottomMargin = dp(if (wideTablet) 6 else 14) })
             hero.gravity = if (tablet) Gravity.TOP or Gravity.CENTER_HORIZONTAL else Gravity.CENTER
             hero.minimumHeight = 0
             hero.setPadding(dp(18), dp(12), dp(18), dp(14))
             (heroState.layoutParams as? LinearLayout.LayoutParams)?.topMargin = dp(8)
-            heroBuds.heightDp = if (tablet) 160f else 184f
+            if (wideTablet) {
+                hero.removeView(heroState)
+                tabletPane.addView(heroState, 0, lp(0).apply { marginStart = dp(18) })
+                hero.setPadding(dp(18), 0, dp(18), 0)
+                heroBuds.heightDp = minOf(heroBuds.heightDp, 200f)
+                col.setPadding(0, 0, 0, dp(12))
+            }
+            if (!artworkHome) heroBuds.heightDp = if (tablet) 160f else 184f
             if (tablet) {
                 col.gravity = Gravity.TOP
             } else if (Earbuds.isBuds(this)) {
@@ -471,13 +533,13 @@ class MainActivity : Activity() {
 
     /** Large page title and the action appropriate to its navigation level. */
     private fun pageHead(name: String): LinearLayout {
-        val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(0, dp(6), 0, dp(18)) }
+        val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(0, dp(6), 0, dp(if (artworkHome) 6 else 18)) }
         val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
         fun size() = LinearLayout.LayoutParams(dp(48), dp(48))
         if (name == "Settings" || name in settingsPages) {
             row.addView(headerButton(R.drawable.ic_back, "Back", ::goBack), size().apply { marginEnd = dp(10) })
         }
-        row.addView(text(if (name == "Home") "EarHop" else name, 32f, textC).apply {
+        row.addView(text(if (name == "Home") "EarHop" else name, if (artworkHome) 23f else 32f, textC).apply {
             typeface = medium
             letterSpacing = -0.025f
             accessibilityHeading(this)
@@ -503,9 +565,11 @@ class MainActivity : Activity() {
     // ---------- pages and tab bar ----------
 
     private fun buildNav(): FrameLayout {
-        navGlass = NavGlass(this, g)
+        navGlass = NavGlass(this, g, vertical = wideTablet)
         val bar = object : FrameLayout(this) {
             private val slop = ViewConfiguration.get(context).scaledTouchSlop
+            private val MotionEvent.along get() = if (wideTablet) y else x
+            private val MotionEvent.across get() = if (wideTablet) x else y
             private var downX = 0f
             private var downY = 0f
             private var startLeft = 0f
@@ -524,18 +588,18 @@ class MainActivity : Activity() {
                         dragging = false
                         preview = null
                         navGlass.touchX = null
-                        downX = event.x
-                        downY = event.y
+                        downX = event.along
+                        downY = event.across
                         val left = navGlass.highlightLeft
                         canDrag = navGlass.highlightWidth > 0 && downX in left..(left + navGlass.highlightWidth)
                     }
                     MotionEvent.ACTION_MOVE -> {
-                        if (canDrag && kotlin.math.abs(event.x - downX) > slop &&
-                            kotlin.math.abs(event.x - downX) >= kotlin.math.abs(event.y - downY)) {
+                        if (canDrag && kotlin.math.abs(event.along - downX) > slop &&
+                            kotlin.math.abs(event.along - downX) >= kotlin.math.abs(event.across - downY)) {
                             dragging = true
                             navSlide?.cancel()
                             startLeft = navGlass.highlightLeft
-                            dragTo(event.x)
+                            dragTo(event.along)
                             return true
                         }
                     }
@@ -544,13 +608,14 @@ class MainActivity : Activity() {
             }
 
             private fun dragTo(x: Float) {
-                val left = navRow.left.toFloat()
-                val right = (navRow.right - navGlass.highlightWidth).toFloat()
+                val left = (if (wideTablet) navRow.top else navRow.left).toFloat()
+                val right = ((if (wideTablet) navRow.bottom else navRow.right) - navGlass.highlightWidth).toFloat()
                 navGlass.highlightLeft = (startLeft + x - downX).coerceIn(left, right.coerceAtLeast(left))
                 val center = navGlass.highlightLeft + navGlass.highlightWidth / 2f - left
                 val index = tabs.indices.minBy {
                     val item = navRow.getChildAt(it)
-                    kotlin.math.abs(center - (item.left + item.right) / 2f)
+                    val middle = if (wideTablet) item.top + item.bottom else item.left + item.right
+                    kotlin.math.abs(center - middle / 2f)
                 }
                 val candidate = tabs[index].first
                 if (candidate != preview) {
@@ -564,9 +629,9 @@ class MainActivity : Activity() {
             override fun onTouchEvent(event: MotionEvent): Boolean {
                 if (!dragging) return super.onTouchEvent(event)
                 when (event.actionMasked) {
-                    MotionEvent.ACTION_MOVE -> dragTo(event.x)
+                    MotionEvent.ACTION_MOVE -> dragTo(event.along)
                     MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL, MotionEvent.ACTION_POINTER_DOWN -> {
-                        if (event.actionMasked == MotionEvent.ACTION_UP) dragTo(event.x)
+                        if (event.actionMasked == MotionEvent.ACTION_UP) dragTo(event.along)
                         dragging = false
                         canDrag = false
                         navGlass.touchX = null
@@ -587,14 +652,14 @@ class MainActivity : Activity() {
             elevation = dp(5).toFloat()
             outlineProvider = object : android.view.ViewOutlineProvider() {
                 override fun getOutline(v: View, o: android.graphics.Outline) {
-                    o.setRoundRect(0, 0, v.width, v.height, v.height / 2f)
+                    o.setRoundRect(0, 0, v.width, v.height, minOf(v.width, v.height) / 2f)
                 }
             }
             clipToOutline = true
         }
         navBar = bar
         bar.addView(navGlass, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0))
-        navRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        navRow = LinearLayout(this).apply { orientation = if (wideTablet) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL }
         for ((name, icon) in tabs) {
             val item = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
@@ -617,17 +682,20 @@ class MainActivity : Activity() {
             }
             item.addView(lab, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
             navItems[name] = Pair(img, lab)
-            navRow.addView(item, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            navRow.addView(item, if (wideTablet) LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(68))
+                else LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         }
         bar.addView(navRow, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
             setMargins(dp(5), dp(5), dp(5), dp(5))
         })
-        navRow.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+        navRow.addOnLayoutChangeListener { _, left, _, right, _, oldLeft, _, oldRight, _ ->
             val height = navRow.height + dp(5) * 2
             if (navGlass.layoutParams.height != height) {
                 navGlass.layoutParams = navGlass.layoutParams.apply { this.height = height }
             }
-            moveIndicator(false)
+            // Previewing a bold label relays out the row. Keep the lens under the finger until release.
+            if (navGlass.touchX == null && (left != oldLeft || right != oldRight || navGlass.highlightWidth == 0))
+                moveIndicator(false)
             blurSoon()
         }
         return bar
@@ -659,18 +727,22 @@ class MainActivity : Activity() {
         c.scale(s, s)
         c.translate(-(target.left + target.translationX), -(target.top + target.translationY))
         val frame = target.parent as View
+        if (wideTablet && target === navBar) {
+            (tabletPane.parent as View).background?.draw(c)
+            return bmp
+        }
         frame.background?.draw(c)
         c.translate(0f, content.translationY - scroll.scrollY)
-        content.draw(c)
+        if (target !== navBar || !BuildConfig.TABLET_BUILD) content.draw(c)
         return bmp
     }
 
     private fun moveIndicator(animate: Boolean) {
         val item = navItems[currentPage]?.first?.parent as? View
         navSlide?.cancel()
-        val width = item?.width ?: 0
+        val width = if (wideTablet) item?.height ?: 0 else item?.width ?: 0
         val from = navGlass.highlightLeft
-        val x = navRow.left + (item?.left ?: 0).toFloat()
+        val x = if (wideTablet) navRow.top + (item?.top ?: 0).toFloat() else navRow.left + (item?.left ?: 0).toFloat()
         val hadSelection = navGlass.highlightWidth > 0
         navGlass.highlightWidth = width
         navGlass.highlightLeft = x
@@ -1110,7 +1182,7 @@ class MainActivity : Activity() {
         val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         takeBtn = button("Take ${Earbuds.short(this)}", true) { quick(true) }.apply { minHeight = dp(56); textSize = 16.5f }
         releaseBtn = button("Release", false) { quick(false) }.apply { minHeight = dp(56); textSize = 16.5f }
-        actions.addView(takeBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.4f).apply { rightMargin = dp(10) })
+        actions.addView(takeBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.4f).apply { if (!artworkHome) rightMargin = dp(10) })
         actions.addView(releaseBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         root.addView(actions, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(14) })
 
@@ -1128,29 +1200,67 @@ class MainActivity : Activity() {
         quickTile(row1, Glass.Hue.EMBER, "Clipboard", "clipPausedUntil", { prefs.getBoolean("clipSync", true) }) {
             setClipSync(!prefs.getBoolean("clipSync", true))
         }
-        root.addView(row1, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(14) })
-        // Noise control on Home: the same round selector as the Buds page (in landscape it is in the left column).
+        if (artworkHome) {
+            root.removeView(actions)
+            root.removeView(sleepBtn)
+            homeMap = mapView()
+            root.addView(homeMap, lp(0))
+        }
+        if (!artworkHome) root.addView(row1, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(14) })
+        // Noise control on Home: the same glass selector as the Buds page (in landscape it is in the left column).
         if (resources.configuration.orientation != android.content.res.Configuration.ORIENTATION_LANDSCAPE) {
-            val nc = card("Noise control")
+            val nc = if (artworkHome) {
+                root.addView(text("Noise control", 17f, textC, true).apply { accessibilityHeading(this) }, lp(12))
+                LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; root.addView(this, lp(8)) }
+            } else card("Noise control")
             homeNoiseNote = text("", 12.5f, subC).apply { visibility = View.GONE; setPadding(0, 0, 0, dp(6)) }
             nc.addView(homeNoiseNote)
             homeNoise = if (Earbuds.isBuds(this))
-                NoiseSelector(this, resources.displayMetrics.density, g.controls(accent), confirmedOnly = true) { m -> EhState.budsClient?.setNoise(m); budsSig = "" }
-            else NoiseSelector(this, resources.displayMetrics.density, g.controls(accent), AacpProtocol.modes, confirmedOnly = true) { m -> EhState.aacpClient?.setNoise(m); podsSig = "" }
+                NoiseSelector(this, resources.displayMetrics.density, g.controls(accent), glass = g, confirmedOnly = true) { m -> EhState.budsClient?.setNoise(m); budsSig = "" }
+            else NoiseSelector(this, resources.displayMetrics.density, g.controls(accent), AacpProtocol.modes, glass = g, confirmedOnly = true) { m -> EhState.aacpClient?.setNoise(m); podsSig = "" }
             nc.addView(homeNoise)
         }
 
-        // A map of every device: tap one to open it, tap this device to take or release the earbuds.
-        val strip = card("Your devices", "Green rings were heard in the last 15 s; dashed lines are Bluetooth LE. Tap a device to open it, tap this device to take or release the earbuds.")
-        stripBox = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        homeMap = mapView()
-        strip.addView(homeMap)
+        if (artworkHome) {
+            root.addView(row1, lp(14))
+            val pin = button("Pin earbuds", false) {
+                EhState.controller?.let { if (it.canPin || it.pinned) it.setPinned(!it.pinned) }
+                refresh()
+            }
+            syncs += {
+                val pinned = EhState.controller?.pinned == true
+                pin.text = if (pinned) "Unpin earbuds" else "Pin earbuds"
+                pin.isEnabled = pinned || EhState.controller?.canPin == true
+                pin.alpha = if (pin.isEnabled) 1f else .48f
+            }
+            for ((b,icon) in listOf(sleepBtn to R.drawable.ic_moon, pin to R.drawable.ic_pin)) {
+                b.background = g.rowTouch()
+                b.setPadding(dp(10),0,dp(10),0)
+                b.compoundDrawablePadding = dp(6)
+                b.setCompoundDrawablesRelativeWithIntrinsicBounds(getDrawable(icon)?.mutate()?.apply { setTint(textC) },null,null,null)
+            }
+            buttons(root,sleepBtn,pin)
+            root.addView(actions, lp(8).apply { bottomMargin = dp(14) })
+        }
 
-        val homeClip = card("Clipboard")
-        homeClipText = text("", 14f, textC)
-        homeClip.addView(homeClipText)
-        buttons(homeClip, button("Share clipboard", true) { startActivity(Intent(this, ClipActivity::class.java)) },
-            button("Open clipboard", false) { showPage("Clipboard") }, top = 14)
+        fun clipboardActions() {
+            val homeClip = card("Clipboard")
+            homeClipText = text("", 14f, textC)
+            homeClip.addView(homeClipText)
+            buttons(homeClip, button("Share clipboard", true) { startActivity(Intent(this, ClipActivity::class.java)) },
+                button("Open clipboard", false) { showPage("Clipboard") }, top = 14)
+        }
+        if (side != null) clipboardActions()
+        // A map of every device: tap one to open it, tap this device to take or release the earbuds.
+        if (!artworkHome) {
+            val strip = card("Your devices", "Green rings were heard in the last 15 s; dashed lines are Bluetooth LE. Tap a device to open it, tap this device to take or release the earbuds.")
+            homeMap = mapView()
+            strip.addView(homeMap)
+        }
+        stripBox = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+
+        if (side == null) clipboardActions()
+
 
         val histCard = card("Recent switches")
         historyBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
@@ -1167,7 +1277,7 @@ class MainActivity : Activity() {
         val t = SpringCard(this, dp(24).toFloat(), 0.95f).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(16), dp(12), dp(14), dp(12))
-            minimumHeight = dp(92)
+            minimumHeight = dp(if (artworkHome) 62 else 92)
         }
         val top = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
         val name = text(label, 15.5f, textC).apply { typeface = medium; maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END }
@@ -1175,29 +1285,34 @@ class MainActivity : Activity() {
         val knob = View(this).apply { importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO }
         top.addView(knob, LinearLayout.LayoutParams(dp(40), dp(24)))
         t.addView(top)
-        t.addView(View(this), LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
         val st = text("", 13f, subC).apply { maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END; setPadding(0, dp(8), 0, 0) }
         t.addView(st)
         val bar = DotBar(this, textC, sepC)
-        t.addView(bar, lp(6))
+        if (!artworkHome) t.addView(bar, lp(6))
         t.setOnClickListener { tap(it, true); act(); refresh() }
         if (pauseKey != null) t.setOnLongClickListener { tap(it, true); pauseDialog("Pause ${label.lowercase()}", pauseKey); true }
-        parent.addView(t, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f).apply { if (parent.childCount > 0) leftMargin = dp(14) })
+        parent.addView(t, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { if (parent.childCount > 0) leftMargin = dp(14) })
         var sig = ""
         quickTiles += {
             val on = isOn()
             val until = if (pauseKey != null) prefs.getLong(pauseKey, 0) else 0L
             val paused = on && until > System.currentTimeMillis()
-            val s = state?.invoke() ?: when { !on -> "Off"; paused -> "Paused until ${shortTime(until)}"; else -> "On" }
+            val s = state?.invoke() ?: when {
+                !on -> "Off"
+                paused -> "Paused until ${shortTime(until)}"
+                artworkHome && pauseKey == "autoPausedUntil" -> "Automatic"
+                artworkHome && ClipSync.lastEvent.endsWith("ready to paste") && System.currentTimeMillis() - ClipSync.lastEventAt in 0..119999 -> "Ready to paste"
+                else -> "On"
+            }
             val now = "$on$paused$s"
             if (now != sig) {
                 sig = now
                 val lit = on && !paused
-                t.background = if (lit) g.aurora(24, hue, flip = hue == Glass.Hue.EMBER, outline = g.on) else g.outlined(24, g.off)
+                t.background = if (artworkHome) g.surface(18) else if (lit) g.aurora(24, hue, flip = hue == Glass.Hue.EMBER, outline = g.on) else g.outlined(24, g.off)
                 knob.background = g.knob(lit, lit)
-                name.setTextColor(if (lit) Color.WHITE else textC)
+                name.setTextColor(if (lit && !artworkHome) Color.WHITE else textC)
                 st.text = s
-                st.setTextColor(if (lit) 0xD9FFFFFF.toInt() else if (paused) orange else subC)
+                st.setTextColor(if (lit && !artworkHome) 0xD9FFFFFF.toInt() else if (paused) orange else subC)
                 bar.setColors(if (lit) Color.WHITE else textC, if (lit) 0x40FFFFFF else sepC)
                 bar.fraction = if (lit) 1f else 0f
                 t.contentDescription = "$label: $s${if (pauseKey != null) ". Long press to pause." else ""}"
@@ -1250,14 +1365,15 @@ class MainActivity : Activity() {
             }
             sound.addView(podsStatus)
             if (soundColumn != null) {
-                podsSettingsNote = text("", 13f, subC).also { pc.addView(it) }
+                pc.addView(text("Take the AirPods to this device to change their settings.", 13f, subC))
+                podsSettingsHintCard = pc.parent as View
             }
-            podsNoise = NoiseSelector(this, resources.displayMetrics.density, g.controls(accent), AacpProtocol.modes, confirmedOnly = true) { m -> EhState.aacpClient?.setNoise(m); podsSig = "" }
+            podsNoise = NoiseSelector(this, resources.displayMetrics.density, g.controls(accent), AacpProtocol.modes, glass = g, confirmedOnly = true) { m -> EhState.aacpClient?.setNoise(m); podsSig = "" }
             sound.addView(podsNoise)
             if (soundColumn != null) {
+                localPodsLocatorButton = button("Play locator sound", false) { showAirPodsLocator() }.also { sound.addView(it, lp(6)) }
                 podsAdaptive = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }.also { sound.addView(it) }
                 podsSoundOptions = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }.also { sound.addView(it) }
-                localPodsLocatorButton = button("Play locator sound", false) { showAirPodsLocator() }.also { sound.addView(it, lp(6)) }
             }
             podsExtras = card("AirPods settings").also { (it.parent as View).visibility = View.GONE }
             val find = if (soundColumn == null) {
@@ -1406,8 +1522,7 @@ class MainActivity : Activity() {
 
         root = pages.getValue("Clipboard settings")
         // Sending copies from here: one method at a time, each with its own state and setup steps.
-        val auto = card("Send copies automatically", "Android does not let apps read the clipboard in the background. " +
-            "Pick how EarHop notices a copy here. Copies from your other devices arrive either way.")
+        val auto = card("Copy detection", "Choose how EarHop detects copies on this device.")
         switchRow(auto, "Send copies automatically", null, { prefs.getBoolean("clipAutoRoot", true) }) { on ->
             prefs.edit().putBoolean("clipAutoRoot", on).apply()
             if (!on) ClipSync.stopRootWatch() else if (EhState.running) { ClipSync.tryStartAuto(applicationContext); ClipSync.watchHelper(applicationContext) }
@@ -1430,11 +1545,12 @@ class MainActivity : Activity() {
             { ClipSync.syncFiles(this) }) { prefs.edit().putBoolean("clipSyncFiles", it).apply() }
 
         val privacy = card("Clipboard privacy")
-        switchRow(privacy, "Sync sensitive copies", "Includes verification codes and copies apps mark private",
+        switchRow(privacy, "Sync sensitive copies", "Includes private copies and verification codes. Overrides the password filter.",
             { ClipSync.syncSensitive(this) }) { prefs.edit().putBoolean("clipSyncSensitive", it).apply() }
-        switchRow(privacy, "Skip password-like text", "Applies when sensitive sync is off",
+        val passwordFilter = switchRow(privacy, "Skip password-like text", "Applies when sensitive sync is off",
             { ClipSync.skipPasswords(this) }) { prefs.edit().putBoolean("clipSkipPasswords", it).apply() }
 
+        syncs += { passwordFilter.visibility = if (ClipSync.syncSensitive(this)) View.GONE else View.VISIBLE }
         val excludeBtn = button("", false) { }
         fun showExcluded() {
             val ex = ClipSync.excludedApps(this)
@@ -1659,6 +1775,12 @@ class MainActivity : Activity() {
             }
             EdgeSharing.refresh(this)
         }
+        edges.addView(text("Portal animation", 16f, textC), lp(12))
+        segmented(edges, SettingsSync.portalStyles.map { it to it.replaceFirstChar(Char::uppercase) },
+            { prefs.getString("portalAnimation", "orbit") ?: "orbit" }) { style ->
+            prefs.edit().putString("portalAnimation", style).apply()
+        }
+        edges.addView(text("Animation syncs across your devices. Portal access stays local.", 13f, subC), lp(6))
         transferEmpty = card("No transfers yet", "From another app, use Share → Send with EarHop.")
         activeTransfers = card("Queue")
         transferHistory = card(null)
@@ -1931,16 +2053,6 @@ class MainActivity : Activity() {
 
     // ---------- dashboard ----------
 
-    private fun chip(): TextView = text("", 13f, Color.WHITE).apply {
-        typeface = medium
-        background = round(0x24FFFFFF, 16)
-        setPadding(dp(12), dp(6), dp(12), dp(6))
-    }
-
-    /**
-     * The main card: the earbuds, a big dot-matrix battery level, where they are and what they do. It glows magenta while
-     * the earbuds are here, indigo while they are elsewhere, violet while switching.
-     */
     private fun buildDashboard() {
         val c = SpringCard(this, dp(36).toFloat(), 0.985f).apply {
             orientation = LinearLayout.VERTICAL
@@ -1948,6 +2060,15 @@ class MainActivity : Activity() {
             setPadding(dp(22), dp(20), dp(22), dp(22))
             minimumHeight = dp(296)
             clipToOutline = true
+        }
+        if (artworkHome) {
+            c.clipChildren = false
+            root.clipChildren = false
+            content.clipChildren = false
+            content.clipToPadding = false
+            c.minimumHeight = 0
+            c.setPadding(0,0,0,0)
+            c.clipToOutline = false
         }
         hero = c
         root.addView(c, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(14) })
@@ -1970,7 +2091,19 @@ class MainActivity : Activity() {
         c.addView(heroUnit)
 
         heroState = text("", 13.5f, Color.WHITE).apply { typeface = medium; setPadding(dp(16), dp(7), dp(16), dp(7)) }
-        c.addView(heroState, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(10) })
+        if (artworkHome) {
+            heroState.setTextColor(textC)
+            heroState.textSize = 26f
+            heroState.setPadding(dp(2),0,0,0)
+            heroState.compoundDrawablePadding = dp(8)
+            heroState.setCompoundDrawablesRelativeWithIntrinsicBounds(getDrawable(R.drawable.ic_wave)?.mutate()?.apply { setTint(accent) },null,null,null)
+            c.addView(heroState, 0, lp(0))
+            (top.getChildAt(0) as TextView).setTextColor(subC)
+            top.getChildAt(0).layoutParams = LinearLayout.LayoutParams(-2,-2)
+            (top.getChildAt(1) as ImageView).apply { background = g.rowTouch(); setColorFilter(subC); setPadding(dp(13),dp(13),dp(13),dp(13)) }
+            heroBuds.heightDp = minOf(resources.configuration.screenHeightDp * .277f, resources.configuration.screenWidthDp * .62f).coerceIn(190f,270f)
+            (heroBuds.layoutParams as LinearLayout.LayoutParams).apply { topMargin = 0; leftMargin = -dp(16); rightMargin = -dp(16) }
+        } else c.addView(heroState, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(10) })
         heroWhere = text("", 14f, 0xCCFFFFFF.toInt()).apply { gravity = Gravity.CENTER; setPadding(0, dp(10), 0, 0) }
         c.addView(heroWhere)
 
@@ -1983,11 +2116,7 @@ class MainActivity : Activity() {
 
         heroNote = text("", 13f, 0xE6FFFFFF.toInt()).apply { gravity = Gravity.CENTER; setPadding(0, dp(12), 0, 0); visibility = View.GONE }
         c.addView(heroNote)
-
-        val chips = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER; setPadding(0, dp(18), 0, 0) }
-        chipEar = chip(); chipBattery = chip(); chipCase = chip(); chipLink = chip()
-        for (ch in listOf(chipEar, chipBattery, chipCase)) chips.addView(ch, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { leftMargin = dp(3); rightMargin = dp(3) })
-        c.addView(android.widget.HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false; addView(chips) })
+        if (artworkHome) listOf(heroNote, heroUnit, heroWhere, stageText).forEach { it.setTextColor(subC) }
 
         safeBtn = button("Resume automatic switching", true) {
             EhState.controller?.clearSafeMode(); refresh()
@@ -1997,41 +2126,41 @@ class MainActivity : Activity() {
 
     private fun pretty(n: String) = DeviceBook.pretty(n)
 
+    private fun airPodsRoute(now: Long): String? {
+        if (EhState.airPodsOwner) return EhState.localAirPodsRoute
+        val peer = EhState.holder("airpods", now)?.takeIf { it.prof == "airpods" } ?: return null
+        return EhState.peerAirPodsRoute?.takeIf { it.first == peer.name && now - it.third in 0L until 20_000L }?.second
+    }
+
     private fun refreshDashboard(run: Boolean) {
         val now = System.currentTimeMillis()
         val isBuds = Earbuds.isBuds(this)
         val profile = if (isBuds) "buds" else "airpods"
-        val remote = EhState.peers.values.firstOrNull {
-            it.owner && now - it.seenAt in 0L until 5000L && (it.prof.isEmpty() || it.prof == profile)
-        }
+        val remote = EhState.holder(profile, now)
         val holder = remote?.name
         val stage = EhState.stage
         val phase = EhState.phase
         val switching = run && (stage != null || phase == HandoffPhase.CLAIM_PENDING || phase == HandoffPhase.RELEASE_PENDING)
         val hue = when { switching -> Glass.Hue.VIOLET; run && EhState.owner -> Glass.Hue.MAGENTA; else -> Glass.Hue.INDIGO }
-        if (hue != heroHue) { heroHue = hue; hero.background = g.hero(36, hue) }
-        heroWhere.visibility = if (run) View.VISIBLE else View.GONE
-        heroWhere.text = when {
-            !run -> ""
-            EhState.owner -> "Connected to this ${pretty(prefs.getString("name", "phone") ?: "phone").lowercase()}"
-            holder != null -> "Connected to ${pretty(holder)}"
-            else -> "Not connected to any of your devices"
+        if (!artworkHome && hue != heroHue) { heroHue = hue; hero.background = g.hero(36, hue) }
+        val local = EhState.owner
+        val device = when {
+            !local -> holder?.let(::pretty)
+            artworkHome -> localTitle
+            else -> "this device"
         }
-        val word = when {
-            !run -> "Stopped"
-            switching -> "Switching"
-            EhState.safeMode -> "Switching paused"
-            EhState.call -> "On a call"
-            EhState.owner && EhState.playing -> "Playing"
-            EhState.owner && phase == HandoffPhase.OWNER_PAUSED_BY_EAR_REMOVAL -> "Paused"
-            EhState.owner -> "Ready"
-            EhState.playing -> "Playing on speaker"
-            else -> if (holder == null) "Idle" else "Ready"
-        }
-        heroState.text = word
+        val route = if (isBuds) null else airPodsRoute(now)
+        val quick = EhState.phonePicture?.takeIf { artworkHome && !isBuds && local && EhState.airPodsOwner &&
+            now - EhState.phonePictureAt in 0..2500 }
+        val wear = if (quick != null) when {
+            quick.left == "wearing" && quick.right == "wearing" -> "both"
+            quick.left == "wearing" || quick.right == "wearing" -> "one"
+            quick.left != "unknown" && quick.right != "unknown" -> "none"
+            else -> EhState.ear.takeIf { EhState.earReading.trusted }
+        } else if (local) EhState.ear.takeIf { EhState.earReading.trusted } else remote?.ear
         // The outline says whether the earbuds are here: green yes, red-grey no.
         val heroOn = run && EhState.owner
-        if (heroState.tag != heroOn) { heroState.tag = heroOn; heroState.background = g.statePill(heroOn).also { (it as GradientDrawable).setColor(0x24FFFFFF) } }
+        if (!artworkHome && heroState.tag != heroOn) { heroState.tag = heroOn; heroState.background = g.statePill(heroOn).also { (it as GradientDrawable).setColor(0x24FFFFFF) } }
 
         // The picture: both earbuds and the case with their batteries, and where each bud is. Galaxy Buds report every
         // bud and the case over their channel; AirPods give the wear state and the two buds' levels.
@@ -2043,15 +2172,18 @@ class MainActivity : Activity() {
         val ear = EhState.ear
         val picture = when {
             !run -> BudsPresentation.fallback("unknown", false)
+            quick != null -> quick.copy(playing = EhState.budsPresentation.playing)
+            artworkHome && isBuds && live != null -> BudsPresentation.local(ear, EhState.budsPresentation.playing,
+                live.placeL, live.placeR, null, emptySet())
             EhState.owner -> EhState.budsPresentation
             remote == null -> BudsPresentation.fallback("unknown", false)
             else -> {
-                val playing = remote.playing && !remote.call
+                val playing = remote.playing && !remote.call && remote.prof == profile
                 val detail = EhState.peerBudsPresentation?.takeIf {
                     it.device == remote.name && it.profile == profile &&
                         ClockGuard.shared.fresh(it.device, it.stamp, now, BudsPresentation.MAX_AGE_MS)
                 }
-                detail?.picture?.forPeer(remote.ear, playing) ?: BudsPresentation.fallback(remote.ear, playing)
+                detail?.picture?.forPeer(remote.ear, playing) ?: BudsPresentation.fallback(remote.ear, false)
             }
         }
         val podsPower = EhState.aacpClient?.takeIf { !isBuds && EhState.owner && it.connected }?.battery
@@ -2061,6 +2193,38 @@ class MainActivity : Activity() {
             EhState.batDev != null && EhState.showEarbudBattery(false, now) && EhState.remoteBatteryCharging.third &&
             EhState.airPodsCase?.let { it.exact && now - it.measuredAt in 0L until 120_000L } == true
         val case = EhState.caseLevel(isBuds).takeIf { fresh || !isBuds } ?: -1
+        val output = EhState.mediaOutput
+        val waves = run && !switching && picture.playing &&
+            (!local || EhState.playing && !EhState.call && output == MediaOutput.EARBUDS)
+        val speaker = EhState.playing && output == MediaOutput.SPEAKER
+        heroState.text = when {
+            !run -> "Stopped"
+            switching -> if (phase == HandoffPhase.RELEASE_PENDING) "Releasing" else "Switching"
+            EhState.call -> "On a call"
+            !local && remote?.call == true -> "Call on $device"
+            speaker -> "Playing on speaker"
+            waves -> "Playing on $device"
+            device == null -> "Disconnected"
+            local && phase == HandoffPhase.OWNER_PAUSED_BY_EAR_REMOVAL -> "Paused"
+            else -> "Connected to $device"
+        }
+        heroWhere.text = if (!run) "" else listOfNotNull(
+            if (device != null && (speaker || switching || EhState.call)) "Connected to $device" else null,
+            if (local && EhState.controller?.pinned == true) "Pinned here" else null,
+            when (wear) {
+                "both" -> "Both in ear"
+                "one" -> "One in ear"
+                "none" -> "Out of ears"
+                else -> if (device != null) "Wear unknown" else null
+            },
+            if (speaker) null else when (route) {
+                "stereo" -> "Stereo verified"
+                "media" -> "Media output selected"
+                "call" -> "Call audio verified"
+                else -> null
+            }
+        ).joinToString(" · ")
+        heroWhere.visibility = if (heroWhere.text.isEmpty() || (artworkHome && !wideTablet && waves && wear == "both" && EhState.controller?.pinned != true && !switching && !speaker && !EhState.call)) View.GONE else View.VISIBLE
         heroBuds.model = BudsView.Model(
             left = BudsView.Bud(
                 if (fresh) EhState.batA else airPodsLeft?.level ?: -1,
@@ -2076,15 +2240,18 @@ class MainActivity : Activity() {
             } else {
                 podsPower?.takeIf { it.case == case }?.chargingCase == true || peerCaseCharging
             },
-            playing = picture.playing, here = run && EhState.owner, stem = !isBuds,
+            playing = waves, here = run && EhState.owner, stem = !isBuds,
+            lidOpen = if (isBuds) live?.lidOpen == true else quick != null && EhState.phoneLidOpen,
             stowed = !run || (!EhState.owner && holder == null && !switching),
         )
         heroUnit.text = when {
             !run -> "Start EarHop to follow your earbuds"
             EhState.owner && !fresh && Earbuds.isBuds(this) -> "Reading the Buds\u2026 (${EhState.buds})"
-            EhState.owner && EhState.onSpeaker -> "Out of your ears \u00B7 playing on the speaker"
             lastReportedBuds -> "Battery last reported by ${pretty(EhState.batDev.orEmpty())}"
-            EhState.owner -> when (ear) { "both" -> "Both in your ears"; "one" -> "One in your ear"; "none" -> "Out of your ears"; else -> "" }
+            !isBuds && airPodsLeft?.estimated == true && airPodsRight?.estimated == true -> "Bluetooth battery estimates"
+            airPodsLeft?.estimated == true -> "Left battery estimated"
+            airPodsRight?.estimated == true -> "Right battery estimated"
+            !local && holder != null && (fresh && EhState.batDev == holder || airPodsLeft?.peer == holder && airPodsRight?.peer == holder) -> "Battery reported by ${pretty(holder)}"
             else -> ""
         }
         heroUnit.visibility = if (heroUnit.text.isEmpty()) View.GONE else View.VISIBLE
@@ -2111,9 +2278,10 @@ class MainActivity : Activity() {
         if (heroNote.visibility != noteVis) heroNote.visibility = noteVis
         safeBtn.visibility = if (run && EhState.safeMode) View.VISIBLE else View.GONE
 
-        // Wear state and batteries are in the picture now, so the chips stay hidden.
-        for (ch in listOf(chipEar, chipBattery, chipCase)) ch.visibility = View.GONE
-
+        if (artworkHome) {
+            takeBtn.visibility = if (EhState.owner) View.GONE else View.VISIBLE
+            releaseBtn.visibility = if (EhState.owner) View.VISIBLE else View.GONE
+        }
         takeBtn.isEnabled = !EhState.owner && !switching
         takeBtn.alpha = if (takeBtn.isEnabled) 1f else 0.45f
         takeBtn.text = if (EhState.owner) "Connected here" else "Take ${Earbuds.short(this)}"
@@ -2154,7 +2322,7 @@ class MainActivity : Activity() {
         }
         EhState.rejected.entries.firstOrNull()?.let { bad ->
             list += if (bad.value == "clock") Issue("${pretty(bad.key)} is ignored: its clock differs by more than 30 seconds. Set both to automatic time.", orange, null, null)
-            else Issue("${pretty(bad.key)} uses a different secret, so it is ignored. Scan a pairing QR code again.", orange, "Scan QR code") { scanQr() }
+            else Issue("${pretty(bad.key)} sent a status EarHop couldn’t verify. Check its version and pairing.", orange, "Scan QR code") { scanQr() }
         }
         val clipOn = prefs.getBoolean("clipSync", true) && prefs.getBoolean("clipAutoRoot", true) && !ClipSync.paused(this)
         if (run && clipOn) when (ClipSync.autoMethod(this)) {
@@ -2225,13 +2393,13 @@ class MainActivity : Activity() {
     private fun refreshPictures(run: Boolean) {
         val self = prefs.getString("name", "phone") ?: "phone"
         val now = System.currentTimeMillis()
-        val heard = DeviceBook.all(this).filter { n -> EhState.peers[n]?.let { now - it.seenAt < 600_000 } == true }
+        val heard = if (artworkHome) DeviceBook.all(this) else DeviceBook.all(this).filter { n -> EhState.peers[n]?.let { now - it.seenAt < 600_000 } == true }
         val others = heard.ifEmpty { listOf("mac", "phone", "tab").filter { it != self } }.map { n ->
             val p = EhState.peers[n]?.takeIf { now - it.seenAt < 15_000 }
-            MapNode(n, pretty(n), DeviceBook.kind(this, n).icon, p != null, p?.owner == true, p?.via == "ble")
+            MapNode(n, if (artworkHome) when (n) { "tab" -> "Tab"; "pc" -> "PC"; else -> pretty(n) } else pretty(n), DeviceBook.kind(this, n).icon, p != null, p?.owner == true, p?.via == "ble")
         }
         val me = MapNode(self, pretty(self), DeviceBook.selfKind(this).icon, run, run && EhState.owner, false)
-        homeMap.set(me, others)
+        homeMap.set(if (artworkHome) me.copy(title = localTitle) else me, others)
         devMap?.set(me, others)
         val fresh = EhState.peers.values.filter { now - it.seenAt < 10_000 }
         // A device counts on a link when it was heard over it lately: Bluetooth LE by its advertisement, Wi-Fi by a
@@ -2441,10 +2609,8 @@ class MainActivity : Activity() {
             else -> source
         }
         val now = System.currentTimeMillis()
-        val holder = EhState.peers.values.filter { it.owner && it.prof == "airpods" && now - it.seenAt < 10_000 }
-            .maxByOrNull { it.seenAt }
-        val route = if (EhState.airPodsOwner) EhState.localAirPodsRoute
-            else EhState.peerAirPodsRoute?.takeIf { it.first == holder?.name && now - it.third in 0L until 20_000L }?.second
+        val holder = EhState.holder("airpods", now)?.takeIf { it.prof == "airpods" }
+        val route = airPodsRoute(now)
         val routeOwner = if (EhState.airPodsOwner) "This device" else holder?.name?.let(::pretty)
         val routeLine = when (route) {
             "stereo" -> "$routeOwner · Stereo verified"
@@ -2750,7 +2916,7 @@ class MainActivity : Activity() {
         val allowed = HelperStarter.granted()
         val watching = ClipSync.rootWatching
         val kb = "${ClipSync.keyboardInstalled(this)}${ClipSync.keyboardDefault(this)}${keyboardPermitted()}"
-        val sig = "$want$m$acc$rootOk$helper$installed$shizuku$allowed$run$watching${ClipSync.logOk}$kb"
+        val sig = "$want$m$acc$rootOk$helper$installed$shizuku$allowed$run$watching${ClipSync.logOk}$kb${ClipSync.syncSensitive(this)}"
         if (sig == clipSetupSig) return
         clipSetupSig = sig
         clipSetup.removeAllViews()
@@ -2780,8 +2946,9 @@ class MainActivity : Activity() {
                     !run -> head("Start EarHop first.", subC)
                     else -> head("EarHop Keyboard is ready to send text. Use Test clipboard sync to check the Mac connection.", green)
                 }
-                note("Android lets the default keyboard read the clipboard in the background. EarHop Keyboard passes each copy " +
-                    "to EarHop, skipping items marked sensitive and clips that came from your other devices. It never logs the text.")
+                note(if (ClipSync.syncSensitive(this))
+                    "The keyboard can sync private copies, including passwords and verification codes, to your selected devices."
+                else "The keyboard skips copies marked private. Copies received from EarHop stay on this device.")
                 step(kbInstalled, "Install EarHop Keyboard", "A separate app (\"earhop keyboard.apk\").", null, null)
                 if (kbInstalled) step(kbDefault, "Turn it on and make it the default keyboard",
                     "Turn on EarHop Keyboard in the keyboard list, then pick it as the default keyboard.", "Keyboard settings") {
@@ -2973,6 +3140,7 @@ class MainActivity : Activity() {
             row.addView(words, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
             if (r.text != null && r.kind != "image" && (r.kind != "file" || ClipSync.isPinned(r))) {
                 val pin = text(if (ClipSync.isPinned(r)) "Unpin" else "Pin", 13f, textC).apply {
+                    minimumWidth = dp(48); minimumHeight = dp(48); gravity = Gravity.CENTER
                     setPadding(dp(10), dp(6), dp(10), dp(6)); background = round(chipC, 12)
                     contentDescription = if (ClipSync.isPinned(r)) "Unpin, saved clips are kept after a restart" else "Pin: keep it after a restart"
                     setOnClickListener { tap(it); ClipSync.togglePin(applicationContext, r); recentSig = ""; refreshRecent() }
@@ -2997,7 +3165,7 @@ class MainActivity : Activity() {
     inner class SoundPanel(box: LinearLayout, compact: Boolean = false) {
         private val colors = g.controls(accent)
         val status = text("", 13f, subC).apply { visibility = View.GONE; setPadding(0, 0, 0, dp(12)) }
-        val noise = NoiseSelector(this@MainActivity, resources.displayMetrics.density, colors, confirmedOnly = true) { m -> EhState.budsClient?.setNoise(m); budsSig = "" }
+        val noise = NoiseSelector(this@MainActivity, resources.displayMetrics.density, colors, glass = g, confirmedOnly = true) { m -> EhState.budsClient?.setNoise(m); budsSig = "" }
         val eq = EqButtons(this@MainActivity, resources.displayMetrics.density, colors) { i ->
             EhState.budsClient?.setEq(BudsProtocol.EQ_PRESETS[i]); budsSig = ""
         }
@@ -3067,8 +3235,7 @@ class MainActivity : Activity() {
             label.text = note.orEmpty()
             label.visibility = if (note == null) View.GONE else View.VISIBLE
         }
-        podsSettingsNote?.text = "Take the AirPods to this device to change their settings."
-        podsSettingsNote?.visibility = if (a == null) View.VISIBLE else View.GONE
+        podsSettingsHintCard?.visibility = if (a == null) View.VISIBLE else View.GONE
         val box = podsExtras ?: return
         val s = a?.settings
         val request = a?.oneBudRequest
@@ -4214,6 +4381,9 @@ class MainActivity : Activity() {
         }
         clipSetupSig = ""
         tick.run()
+        EhState.onPhonePicture = {
+            if (artworkHome && heroBuds.isShown && EhState.running) refreshDashboard(true)
+        }
         handler.post(heroTick)
     }
 
@@ -4232,6 +4402,7 @@ class MainActivity : Activity() {
         try { contentResolver.unregisterContentObserver(a11yObserver) } catch (e: Exception) { }
         handler.removeCallbacks(tick)
         handler.removeCallbacks(heroTick)
+        EhState.onPhonePicture = null
         super.onPause()
     }
 
@@ -4265,6 +4436,7 @@ class MainActivity : Activity() {
 
     private fun refresh() {
         val run = EhState.running
+        if (artworkHome) statusChip.visibility = if (run) View.GONE else View.VISIBLE
         statusChip.text = if (run) "Running" else "Stopped"
         if (statusChip.tag != run) { statusChip.tag = run; statusChip.background = g.statePill(run) }
         if (techText.isShown) techText.text = technical()

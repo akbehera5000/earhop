@@ -2,12 +2,10 @@ package com.earhop.logger
 
 import android.animation.ValueAnimator
 import android.content.Context
-import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Path
 import android.graphics.RectF
 import android.graphics.Typeface
-import android.os.Build
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
@@ -122,30 +120,8 @@ internal class GlassSegments(
         }
         if (changed || !wasReady) {
             animateToSelection(false)
-            sampleCard()
+            lens.sampleCard()
         }
-    }
-
-    /** The card behind the segmented control moves with it, so sample only the ancestor backgrounds. */
-    private fun sampleCard() {
-        if (Build.VERSION.SDK_INT < 33 || width <= 0 || height <= 0) return
-        val ratio = 0.25f
-        val bitmap = Bitmap.createBitmap((width * ratio).roundToInt().coerceAtLeast(1),
-            (height * ratio).roundToInt().coerceAtLeast(1), Bitmap.Config.ARGB_8888)
-        val canvas = Canvas(bitmap)
-        canvas.drawColor(glass.bg)
-        canvas.scale(ratio, ratio)
-        val origin = IntArray(2).also(::getLocationInWindow)
-        val layers = generateSequence(parent as? View) { it.parent as? View }.filter { it.background != null }.toList()
-        val location = IntArray(2)
-        for (layer in layers.asReversed()) {
-            layer.getLocationInWindow(location)
-            canvas.save()
-            canvas.translate((location[0] - origin[0]).toFloat(), (location[1] - origin[1]).toFloat())
-            layer.background?.draw(canvas)
-            canvas.restore()
-        }
-        lens.setBackdrop(bitmap)
     }
 
     fun select(index: Int) {

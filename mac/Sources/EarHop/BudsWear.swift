@@ -99,6 +99,12 @@ enum BudsProtocol {
         var revision = -1
         var battL = -1, battR = -1, battCase = -1
         var caseLive = false
+        var lidOpen: Bool?
+        mutating func updatePlacement(_ value: Int) {
+            let l = value >> 4, r = value & 15
+            placeL = BudsProtocol.place(l); placeR = BudsProtocol.place(r)
+            lidOpen = l == 4 || r == 4 ? false : (l == 3 || r == 3 ? true : nil)
+        }
         var placeL = "unknown", placeR = "unknown"
         var chargeL = false, chargeR = false, chargeCase = false
         var noise = "unknown", eq = "unknown"
@@ -216,7 +222,7 @@ enum BudsProtocol {
         case idExtended where p.count > 12:
             s.revision = p[0]
             s.battL = battery(p[2]); s.battR = battery(p[3])
-            s.placeL = place(p[6] >> 4); s.placeR = place(p[6] & 15)
+            s.updatePlacement(p[6])
             s.caseLive = battery(p[7]) >= 0
             if s.caseLive { s.battCase = battery(p[7]) }
             if s.placeL != "case" { s.chargeL = false }
@@ -244,7 +250,7 @@ enum BudsProtocol {
             if p.count > 35, s.revision >= 1 { s.spatial = p[35] == 1 }
         case idStatus where p.count > 6:
             s.battL = battery(p[1]); s.battR = battery(p[2])
-            s.placeL = place(p[5] >> 4); s.placeR = place(p[5] & 15)
+            s.updatePlacement(p[5])
             s.caseLive = battery(p[6]) >= 0
             if s.caseLive { s.battCase = battery(p[6]) }
             if p.count > 7 {

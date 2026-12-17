@@ -17,9 +17,10 @@ import android.os.Build
 import android.view.Surface
 import android.view.View
 import kotlin.math.abs
+import kotlin.math.roundToInt
 
 /** Draws a live backdrop lens and, in the tab bar, a second lens under the selected item. */
-internal class NavGlass(context: Context, private val glass: Glass, private val segmentTrack: Boolean = false) :
+internal class NavGlass(context: Context, private val glass: Glass, private val segmentTrack: Boolean = false, private val vertical: Boolean = false) :
     View(context), SensorEventListener {
     private val density = resources.displayMetrics.density
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
@@ -38,6 +39,28 @@ internal class NavGlass(context: Context, private val glass: Glass, private val 
 
     init { importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO }
 
+    /** The card behind the segmented control moves with it, so sample only the ancestor backgrounds. */
+    fun sampleCard() {
+        if (Build.VERSION.SDK_INT < 33 || width <= 0 || height <= 0) return
+        val ratio = 0.25f
+        val bitmap = Bitmap.createBitmap((width * ratio).roundToInt().coerceAtLeast(1),
+            (height * ratio).roundToInt().coerceAtLeast(1), Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bitmap)
+        canvas.drawColor(glass.bg)
+        canvas.scale(ratio, ratio)
+        val origin = IntArray(2).also(::getLocationInWindow)
+        val layers = generateSequence(parent as? View) { it.parent as? View }.filter { it.background != null }.toList()
+        val location = IntArray(2)
+        for (layer in layers.asReversed()) {
+            layer.getLocationInWindow(location)
+            canvas.save()
+            canvas.translate((location[0] - origin[0]).toFloat(), (location[1] - origin[1]).toFloat())
+            layer.background?.draw(canvas)
+            canvas.restore()
+        }
+        setBackdrop(bitmap)
+    }
+
     fun observeLight(active: Boolean) {
         if (optics == null || observingLight == active) return
         observingLight = active
@@ -52,8 +75,15 @@ internal class NavGlass(context: Context, private val glass: Glass, private val 
 
     override fun onAccuracyChanged(sensor: Sensor, accuracy: Int) = Unit
 
+    private var spectrum: Shader? = null
+
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
+        if (w > 0 && glass.night && !segmentTrack) {
+            spectrum = android.graphics.LinearGradient(0f, 0f, w.toFloat(), h.toFloat(),
+                intArrayOf(0xFF6296FF.toInt(), 0xFF828FFF.toInt(), 0xFFAF73FF.toInt(), 0xFF66B5FF.toInt()),
+                null, Shader.TileMode.CLAMP)
+        }
         if (w > 0 && h > 0 && Build.VERSION.SDK_INT >= 33) sampled?.let { optics?.setBackdrop(it, w, h) }
     }
 
@@ -102,8 +132,22 @@ internal class NavGlass(context: Context, private val glass: Glass, private val 
             return
         }
         if (highlightWidth <= 0) return
+        spectrum?.let {
+            paint.shader = it
+            paint.alpha = 65
+            val radius = rect.height()/2
+            canvas.drawRoundRect(rect,radius,radius,paint)
+            paint.style = Paint.Style.STROKE
+            paint.strokeWidth = density
+            paint.alpha = 192
+            canvas.drawRoundRect(rect,radius,radius,paint)
+            paint.style = Paint.Style.FILL
+            paint.alpha = 255
+            paint.shader = null
+        }
         val innerInset = 5f * density
-        rect.set(highlightLeft + density, innerInset, highlightLeft + highlightWidth - density, height - innerInset)
+        if (vertical) rect.set(innerInset, highlightLeft + density, width - innerInset, highlightLeft + highlightWidth - density)
+        else rect.set(highlightLeft + density, innerInset, highlightLeft + highlightWidth - density, height - innerInset)
         drawLens(canvas, true)
     }
 
@@ -120,10 +164,10 @@ internal class NavGlass(context: Context, private val glass: Glass, private val 
             else -> color
         }
         if (Build.VERSION.SDK_INT >= 33 && optics != null && sampled != null && canvas.isHardwareAccelerated) {
-            val position = if (touch == null) lightX else ((touch - rect.centerX()) / (rect.width() / 2f)).coerceIn(-1f, 1f)
+            val position = if (touch == null || vertical) lightX else ((touch - rect.centerX()) / (rect.width() / 2f)).coerceIn(-1f, 1f)
             paint.color = -1
             paint.shader = optics.lens(rect, radius, density, base, if (selected) 1f else 0f,
-                position, if (touch == null) lightY else -0.86f, touch != null, brightness,
+                position, if (touch == null) lightY else if (vertical) ((touch - rect.centerY()) / (rect.height() / 2f)).coerceIn(-1f, 1f) else -0.86f, touch != null, brightness,
                 if (selected && segmentTrack) 0.86f else 0.69f)
             canvas.drawRoundRect(rect, radius, radius, paint)
             paint.shader = null

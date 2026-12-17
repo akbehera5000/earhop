@@ -267,6 +267,34 @@ enum MediaControl {
 
     static let kasetBundleIdentifier = "com.sertacozercan.Kaset"
 
+    // A browser output can stay open while paused, and the default device can lag a route change.
+    private static var resumedVideo: (player: PlaybackFocus.BrowserPlayback, ticket: Int, start: Date,
+                                      next: TimeInterval, confirmed: TimeInterval)?
+
+    static func videoAdvancingAfterCall(playing: Bool, apps: [String], routeReady: @autoclosure () -> Bool) -> Bool {
+        guard let video = resumedVideo else { return false }
+        let now = ProcessInfo.processInfo.systemUptime
+        guard !playing, generation == video.ticket, Date().timeIntervalSince(video.start) < 20,
+              lastMediaKeyAt <= video.start, routeReady() else {
+            resumedVideo = nil
+            return false
+        }
+        guard apps.contains(where: { PlaybackFocus.appID($0) == video.player.app }) else { return false }
+        if now >= video.next {
+            resumedVideo?.next = .infinity
+            video.player.checkProgress { advanced in
+                guard resumedVideo?.ticket == video.ticket else { return }
+                let at = ProcessInfo.processInfo.systemUptime
+                resumedVideo?.next = at + 0.4
+                resumedVideo?.confirmed = advanced ? at : -.infinity
+                if advanced && !video.confirmed.isFinite {
+                    Log.write("media: interrupted video advancing after call in \(Int(Date().timeIntervalSince(video.start) * 1000)) ms")
+                }
+            }
+        }
+        return now - video.confirmed < 0.9
+    }
+
     static func resumeAfterCall(_ ticket: Int, kaset: KasetPlayback?, browser: PlaybackFocus.BrowserPlayback?,
                                 pausedSince: Date, routeReady: @escaping () -> Bool) -> Bool {
         if let browser {
@@ -274,7 +302,11 @@ enum MediaControl {
             browser.resume(pausedSince: pausedSince) { requested in
                 if requested {
                     Log.write("media: requested Play on the interrupted browser video after call")
-                    if canResumeAfterAudioRouteChange(ticket) { remember(paused: false) }
+                    if canResumeAfterAudioRouteChange(ticket) {
+                        remember(paused: false)
+                        let now = ProcessInfo.processInfo.systemUptime
+                        resumedVideo = (browser, ticket, Date(), now + 0.2, -.infinity)
+                    }
                 } else {
                     Log.write("media: post-call browser resume skipped because the interrupted video was no longer available")
                 }

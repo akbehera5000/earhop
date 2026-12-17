@@ -26,13 +26,15 @@ class EarService : Service() {
     private var aacp: AacpClient? = null
     private var lastAirPodsReleaseNotice = 0L
     private var pinAnnouncement: Pair<String, Long>? = null
-    private var lastAirPodsRouteSend = 0L
+    private var nextAirPodsRouteSend = Long.MAX_VALUE
     private var lastAirPodsRouteCheck = 0L
     private var lastAirPodsRoute: String? = null
     private var buds: BudsClient? = null
     private var a2dp: BluetoothA2dp? = null
     private var headset: android.bluetooth.BluetoothHeadset? = null
     private var thread: Thread? = null
+    // Coalesce wear bursts and wake the existing loop without running playback actions on Bluetooth threads.
+    private val wearChanged = java.util.concurrent.ArrayBlockingQueue<Unit>(1)
     @Volatile private var running = false
     private var controller: HandoffController? = null
     private var wake: android.os.PowerManager.WakeLock? = null
@@ -51,6 +53,7 @@ class EarService : Service() {
     private var pairSwitchedAt = 0L
     @Volatile private var speaker = SpeakerPolicy()
     private var speakerRoute: SpeakerRoute? = null
+    private val tabletMediaRoute = MediaRouteHold()
     private val speakerWorker = java.util.concurrent.Executors.newSingleThreadExecutor()
     @Volatile private var routing = false
 
@@ -267,10 +270,14 @@ class EarService : Service() {
                     EhState.earReading = reading
                     EhState.wornAirPod = if (!useBuds && ear == "one") ears?.wornSide else null
                     val profile = if (useBuds) "buds" else "airpods"
-                    val owner = ownerFilter.update(localMediaLink, audioNow, controller?.letGoAt ?: 0L,
-                        EhState.peers.values.any { it.owner && (it.prof.isEmpty() || it.prof == profile) && audioNow - it.seenAt < 5000 })
                     val mode = am.mode
                     val call = AppRules.isCall(mode, EarMediaListener.hasActiveCall)
+                    val peerOwns = EhState.holder(profile, audioNow) != null
+                    val localOutput = if (localMediaLink) speakerRoute?.musicOutput(filter) else null
+                    val deferOwnership = !useBuds && !call && controller?.pinned != true && !speaker.onSpeaker &&
+                        localOutput != MediaOutput.EARBUDS && (peerOwns || controller?.core?.holdingMediaIntent == true)
+                    val owner = ownerFilter.update(localMediaLink && !deferOwnership, audioNow,
+                        controller?.letGoAt ?: 0L, peerOwns || deferOwnership)
                     if (call && EhState.budsClient?.fitActive == true) EhState.budsClient?.cancelFit()
                     val voiceInput = !owner && !call && (mode == AudioManager.MODE_IN_COMMUNICATION ||
                         runCatching { am.activeRecordingConfigurations.isNotEmpty() }.getOrDefault(false))
@@ -290,7 +297,8 @@ class EarService : Service() {
                     EhState.airPodsInCase = if (EhState.airPodsOwner) ears?.inCase.orEmpty() else emptySet()
                     // Send at once when something changed, otherwise once a second as a heartbeat.
                     // Stale audio right after letting go is not announced as playing (see HandoffCore.advertisedPlaying).
-                    val mediaOutput = if (owner || playing) speakerRoute?.musicOutput(filter) ?: MediaOutput.UNKNOWN else MediaOutput.UNKNOWN
+                    val mediaOutput = localOutput ?: if (owner || playing) speakerRoute?.musicOutput(filter) ?: MediaOutput.UNKNOWN else MediaOutput.UNKNOWN
+                    EhState.mediaOutput = mediaOutput
                     val verifiedEarbudOutput = mediaOutput == MediaOutput.EARBUDS
                     val returnToInterruptedPlayer = controller?.wantsCallReturn(audioNow, playing, call) == true
                     val movingMedia = playing || returnToInterruptedPlayer
@@ -301,7 +309,14 @@ class EarService : Service() {
                     val wantsEarbuds = if (owner) playing && verifiedEarbudOutput else
                         controller?.canAdvertiseMedia == true &&
                             (returnToInterruptedPlayer || playing || controller?.core?.holdingMediaIntent == true)
-                    val shown = controller?.core?.advertisedPlaying(wantsEarbuds) ?: wantsEarbuds
+                    // The Tab can finish A2DP after wear proof expires. Report actual playback without reopening the claim.
+                    val tabletPlaying = tabletMediaRoute.update(isTabS7Plus(android.os.Build.MODEL) && !useBuds &&
+                        owner && localMediaLink && !peerOwns && !call && playing && verifiedEarbudOutput &&
+                        reading.trusted && (ear == "one" || ear == "both") && controller?.handoffPending() == false,
+                        SystemClock.elapsedRealtime(), 250)
+                    if (tabletPlaying && EhState.confirmTabletMediaRoute())
+                        EhLog.w("AirPods: tablet media output confirmed after the initial wait")
+                    val shown = controller?.core?.advertisedPlaying(wantsEarbuds, tabletPlaying) ?: wantsEarbuds
                     val wireEar = if (reading.trusted && (owner || !shown || ear != "none")) ear else "unknown"
                     val key = "$shown|$wireEar|$owner|$call|$useBuds|${attention()}"
                     val now = System.currentTimeMillis()
@@ -327,7 +342,8 @@ class EarService : Service() {
                         }
                         if (released) {
                             lastAirPodsReleaseNotice = releaseNow
-                            ClipSync.sendControl(this, "airpods-release", Proto.encode(st, secret), null)
+                            val target = controller?.releasedTo?.takeIf { it.profile == "airpods" }?.peer
+                            ClipSync.sendControl(this, "airpods-release", Proto.encode(st, secret), target)
                         }
                     }
                     val animate = owner && shown && !call
@@ -336,7 +352,7 @@ class EarService : Service() {
                         EhState.wornAirPod, EhState.airPodsInCase)
                     EhState.budsPresentation = picture
                     if (owner) {
-                        val needed = picture != BudsPresentation.fallback(wireEar, animate)
+                        val needed = animate || picture != BudsPresentation.fallback(wireEar, false)
                         val data = picture.encode(profile)
                         if (needed && (pictureSent != data || now - picturePublishedAt >= 8000) ||
                             !needed && pictureSent != null) {
@@ -357,7 +373,8 @@ class EarService : Service() {
                         ClipSync.sendControl(this, "earbuds-pin", "$profile,1".toByteArray(), null)
                         pinAnnouncement = profile to audioNow
                     }
-                    speakerTick(reading, owner, call, mediaOutput)
+                    speakerTick(reading, owner, call, mediaOutput, recoverPlayback = !useBuds && localMediaLink &&
+                        !peerOwns && playing && controller?.canAdvertiseMedia == true)
                     updateNotification()
                     // Only when it changes (and once every 10 minutes): a line every 5 s used up the log quota on phones
                     // that rate limit app logs, and the lines that matter were dropped.
@@ -370,7 +387,7 @@ class EarService : Service() {
                 } catch (e: Exception) {
                     EhLog.w("loop error: ${e.javaClass.simpleName} ${e.message}")
                 }
-                try { Thread.sleep(250) } catch (e: InterruptedException) { break }
+                try { wearChanged.poll(250, java.util.concurrent.TimeUnit.MILLISECONDS) } catch (e: InterruptedException) { break }
             }
         }, "earhop-loop")
         thread?.start()
@@ -381,16 +398,17 @@ class EarService : Service() {
      * Speaker fallback: audio started while the connected earbuds are out of your ears plays on this device's speaker,
      * and moves back to the earbuds when one goes back in. Runs whether or not automatic switching is on.
      */
-    private fun speakerTick(reading: EarReading, owner: Boolean, call: Boolean, output: MediaOutput) {
+    private fun speakerTick(reading: EarReading, owner: Boolean, call: Boolean, output: MediaOutput, recoverPlayback: Boolean) {
         val route = speakerRoute ?: return
         if (routing) return
         val enabled = getSharedPreferences("earhop", MODE_PRIVATE).getBoolean("speakerFallback", true)
         val act = speaker.update(SystemClock.elapsedRealtime(), enabled, owner, reading, output,
-            call || controller?.handoffPending() == true)
+            call || controller?.handoffPending() == true, recoverPlayback)
         EhState.onSpeaker = speaker.onSpeaker && output == MediaOutput.SPEAKER
         if (act == null) return
         val target = filter
         val policy = speaker
+        val recovering = act == SpeakerPolicy.Action.TO_EARBUDS && !policy.onSpeaker
         routing = true
         speakerWorker.execute {
             val toSpeaker = act == SpeakerPolicy.Action.TO_SPEAKER
@@ -398,12 +416,13 @@ class EarService : Service() {
             fun stillValid(): Boolean {
                 if (target != filter || policy !== speaker || EhState.call || !EhState.owner ||
                     controller?.handoffPending() == true) return false
+                if (recovering && (!EhState.playing || controller?.canAdvertiseMedia != true)) return false
                 val wear = EhState.earReading
                 val enabledNow = getSharedPreferences("earhop", MODE_PRIVATE).getBoolean("speakerFallback", true)
                 val selected = route.musicOutput(target)
                 if (selected != output && selected != wanted) return false
                 return if (toSpeaker) enabledNow && wear.trusted && wear.ear == "none"
-                       else !enabledNow || wear.trusted && wear.ear != "none"
+                       else (!recovering && !enabledNow) || wear.trusted && wear.ear != "none"
             }
             try {
                 if (!stillValid()) {
@@ -492,6 +511,7 @@ class EarService : Service() {
             try {
                 buds = BudsClient(this, { Earbuds.filter(this) }) { isOwner(filter) }.also { c ->
                     val p = getSharedPreferences("earhop", MODE_PRIVATE)
+                    c.onWearChanged = { wearChanged.offer(Unit) }
                     c.onEqualizerChoice = { value ->
                         if (p.getBoolean("ownBudsSettings", true)) p.edit().putString("budsEq", value).apply()
                     }
@@ -504,7 +524,9 @@ class EarService : Service() {
         } else {
             try { ears = EarScanner(this, -75, false).also { it.start() } } catch (e: Exception) { EhLog.w("ear scan failed: ${e.message}") }
             try {
-                aacp = AacpClient({ connectedEarbuds(filter) }) { e -> ears?.setAacp(e) }.also { it.start(); EhState.aacpClient = it }
+                aacp = AacpClient({ connectedEarbuds(filter) }) { e ->
+                    if (ears?.setAacp(e) == true) wearChanged.offer(Unit)
+                }.also { it.start(); EhState.aacpClient = it }
             } catch (e: Exception) { EhLog.w("aacp init failed: ${e.message}") }
         }
     }
@@ -693,12 +715,27 @@ class EarService : Service() {
         // an older or repeated copy still shows the device is alive.
         val (take, fullSeq) = PeerOrder.accept(prev?.seq, s.seq, via == "ble",
             if (s.v >= 4) s.ts else Long.MAX_VALUE, if ((prev?.v ?: 0) >= 4) prev!!.ts else Long.MIN_VALUE)
-        if (!take) { if (prev != null) EhState.peers[s.dev] = prev.copy(seenAt = now); return }
+        val verified = via == "handoff" && !s.owner && s.prof == "airpods"
+        if (!take) {
+            if (prev != null) {
+                // The same release can arrive in a BLE advertisement before the direct message.
+                val same = verified && !prev.owner && prev.prof == s.prof && prev.seq == s.seq
+                EhState.peers[s.dev] = prev.copy(seenAt = now, verifiedReleaseAt = if (same) now else prev.verifiedReleaseAt)
+            }
+            return
+        }
         val since = if (!s.playing) 0L else (prev?.playingSince?.takeIf { it != 0L } ?: now)
         val last = if (s.playing) now else (prev?.lastPlayingAt ?: 0L)
-        if (!s.owner || prev?.prof != s.prof) controller?.invalidatePin(s.dev, s.ts)
+        if (!s.owner || prev?.prof != s.prof) {
+            controller?.invalidatePin(s.dev, s.ts)
+            if (EhState.peerAirPodsRoute?.first == s.dev) EhState.peerAirPodsRoute = null
+        }
         val old = EhState.peers.put(s.dev, PeerState(s.dev, s.playing, s.ear, s.owner, s.call, via, now, since, last, fullSeq, s.ts,
-            s.prof.ifEmpty { prev?.prof ?: "" }, s.v, s.att))
+            s.prof.ifEmpty { prev?.prof ?: "" }, s.v, s.att, verifiedReleaseAt = when {
+                verified -> now
+                s.owner || s.prof != "airpods" -> null
+                else -> prev?.verifiedReleaseAt
+            }))
         if (old == null || old.playing != s.playing || old.ear != s.ear || old.owner != s.owner || old.call != s.call) {
             EhLog.w("peer ${s.dev} ($via): playing=${s.playing} ear=${s.ear} owner=${s.owner} call=${s.call}")
         }
@@ -752,8 +789,13 @@ class EarService : Service() {
         EhState.localAirPodsRoute = route
         if (route == "call" && EhState.confirmAirPodsCallRoute())
             EhLog.w("claim: AirPods call audio confirmed after the initial wait")
-        if (owns && (route != lastAirPodsRoute || route != null && now - lastAirPodsRouteSend >= 10_000)) {
-            lastAirPodsRouteSend = now
+        if (owns && (route != lastAirPodsRoute || now >= nextAirPodsRouteSend)) {
+            // Repeat the transition once after the ownership heartbeat can reach the other devices.
+            nextAirPodsRouteSend = when {
+                route != lastAirPodsRoute -> now + 2000
+                route == null -> Long.MAX_VALUE
+                else -> now + 10_000
+            }
             ClipSync.sendControl(this, "airpods-route", (route ?: "unverified").toByteArray(), null)
         }
         lastAirPodsRoute = route

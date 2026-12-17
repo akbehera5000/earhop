@@ -42,9 +42,10 @@ class EarScanner(private val ctx: Context, private val minRssi: Int, private val
 
     /** Instant in-ear state from the direct control channel, or null when it is not connected. */
     @Synchronized
-    fun setAacp(report: AacpProtocol.Msg.Ear?) {
+    fun setAacp(report: AacpProtocol.Msg.Ear?): Boolean {
         val ear = report?.ear
-        if (ear != aacpEar) {
+        val changed = ear != aacpEar
+        if (changed) {
             val now = System.currentTimeMillis()
             aacpChangedAt = now
             aacpWornSide = if (aacpEar == "both" && ear == "one" && report != null) {
@@ -58,6 +59,50 @@ class EarScanner(private val ctx: Context, private val minRssi: Int, private val
         }
         aacpEar = ear
         directPlacement = report
+        if (EhState.airPodsOwner) main.post { queuePicture() }
+        return changed && report?.valid == true
+    }
+
+    private var pictureStatus = 0
+    private var pictureCount: Int? = null
+    private var pictureAt = 0L
+    private var lidOpen = false
+
+    // Coalesce a burst from the two transmitters without touching the wear policy.
+    private val updatePicture = Runnable {
+        pictureQueued = false
+        if (!EhState.airPodsOwner) return@Runnable
+        val now = System.currentTimeMillis()
+        val fresh = now - pictureAt in 0..2500
+        val direct = synchronized(this) { directPlacement?.takeIf { it.valid } }
+        val count = direct?.count ?: pictureCount?.takeIf { fresh } ?: return@Runnable
+        val wear = when (count) { 2 -> "both"; 1 -> "one"; else -> "none" }
+        val side = if (count == 1) {
+            BeaconPick.wornSide(pictureStatus, pictureCount).takeIf { fresh } ?: aacpWornSide ?: wornSide
+        } else null
+        val slots = when {
+            count == 2 -> emptySet()
+            direct?.primary == 2 && direct.secondary == 2 -> setOf(BeaconPick.Side.LEFT, BeaconPick.Side.RIGHT)
+            direct != null && direct.primary != 2 && direct.secondary != 2 -> emptySet()
+            direct != null && side != null -> setOf(side.opposite())
+            fresh -> BeaconPick.inCase(pictureStatus)
+            else -> emptySet()
+        }
+        val picture = BudsPresentation.local(wear, false, null, null, side, slots)
+        val open = fresh && lidOpen && slots.isNotEmpty()
+        EhState.phonePictureAt = now
+        if (picture != EhState.phonePicture || open != EhState.phoneLidOpen) {
+            EhState.phonePicture = picture
+            EhState.phoneLidOpen = open
+            EhState.onPhonePicture?.invoke()
+        }
+    }
+
+    private var pictureQueued = false
+    private fun queuePicture() {
+        if (pictureQueued) return
+        pictureQueued = true
+        main.postDelayed(updatePicture, 45)
     }
 
     /**
@@ -184,6 +229,14 @@ class EarScanner(private val ctx: Context, private val minRssi: Int, private val
             EhState.beaconAt = now
             // Battery only from the strongest source: your own AirPods, not a pair nearby.
             val strongest = sources.values.filter { now - it.at < 10000 }.maxByOrNull { it.rssi }
+            if (EhState.airPodsOwner && known && md.size > 6 &&
+                strongest != null && src.rssi >= strongest.rssi - 8) {
+                pictureStatus = status
+                pictureCount = n
+                pictureAt = now
+                lidOpen = BudsPresentation.openLid(model, md)
+                queuePicture()
+            }
             if (md.size > 6 && strongest === src) {
                 val cs = if (md.size > 7) (md[7].toInt() and 0x0F) else 15
                 if (cs <= 10 && EhState.airPodsConnected(now)) {
@@ -266,6 +319,10 @@ class EarScanner(private val ctx: Context, private val minRssi: Int, private val
 
     @SuppressLint("MissingPermission")
     fun stop() {
+        pictureQueued = false
+        pictureAt = 0L
+        EhState.phonePicture = null
+        EhState.phoneLidOpen = false
         main.removeCallbacksAndMessages(null)
         try { scanner?.stopScan(callback) } catch (e: Exception) { }
         scanner = null

@@ -91,6 +91,7 @@ private struct PortalProgress: View {
 }
 
 final class EdgeArrival {
+    var style = "orbit"
     private var progressID: String?
 
     func progress(_ route: EdgeRoute, peer: String, id: String, queue: FileQueue) {
@@ -173,7 +174,7 @@ final class EdgeArrival {
         }
         if !finishing {
             window.setFrame(target,display:false)
-            window.contentView = NSHostingView(rootView: PortalArrival(fromLeft: header.entersFromLeft, content: card(actions: false)))
+            window.contentView = NSHostingView(rootView: PortalArrival(style: style, fromLeft: header.entersFromLeft, content: card(actions: false)))
             window.orderFrontRegardless()
         }
         // Limit pointer interception to the settled card, leaving the portal area click-through.

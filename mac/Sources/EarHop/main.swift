@@ -165,6 +165,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         ble.onStatus = { [weak self] s in self?.controller.receive(s, via: "ble") }
         if ProcessInfo.processInfo.environment["EARHOP_NO_BT"] == nil {
             ears = EarMonitor(minRSSI: cfg.minRSSI, allowAnyModel: cfg.allowAnyModel, models: cfg.models)
+            ears?.onPicture = { [weak self] in self?.state.receivePicture($0) }
             ears?.onServiceUUIDs = { [weak self] u, id in self?.ble.handle(u, from: id) }
         }
 
@@ -277,6 +278,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         ws.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
             Log.write("system: woke up")
+            if self?.state.cfg.isBuds == false {
+                self?.ownerFilter = OwnerFilter()
+                self?.cachedOwner = false
+            }
             self?.lastSentKey = ""
             self?.clip.poll()
             self?.clip.probe(quiet: true)
@@ -357,7 +362,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Automatic earbuds: the pair connected to this Mac, else the pair the device holding the earbuds reports, else no
     /// change. Switching goes through the normal settings path, the same as picking it in the popover.
     /// Speaker fallback (see SpeakerPolicy): runs whether or not automatic switching is on.
-    func speakerTick(reading: EarReading, owner: Bool, inCall: Bool) {
+    func speakerTick(reading: EarReading, owner: Bool, inCall: Bool, recoverPlayback: Bool) {
         let address = state.cfg.activeAddress
         let output = OutputRoute.mediaOutput(for: address)
         let enabled = state.cfg.speakerFallback && state.cfg.liveMode
@@ -366,7 +371,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             finishSpeakerFade(cancel: true)
         }
         let act = speaker.update(now: Date(), enabled: enabled, owner: owner, ear: reading, output: output,
-                                 call: blocked, wearSettle: state.cfg.isBuds ? SpeakerPolicy.budsWearSettle : 1)
+                                 call: blocked, wearSettle: state.cfg.isBuds ? SpeakerPolicy.budsWearSettle : 1,
+                                 recoverPlayback: recoverPlayback)
         if let act {
             if act == .toEarbuds, state.cfg.isBuds, enabled, reading.trusted, reading.ear != .none,
                let device = OutputRoute.speakers, OutputRoute.defaultOutput == device,
@@ -441,7 +447,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var podsReadAt = Date.distantPast
     private var podsInfoReadAt = Date.distantPast
     private var podsInfoAddress = ""
-    private var lastAirPodsRouteSend = Date.distantPast
+    private var nextAirPodsRouteSend = Date.distantPast
     private var lastAirPodsRouteKind: String?
     private var lastAirPodsRoutePacket: (sender: String, stamp: Int64)?
     /// The levels shown came from another device, so this Mac does not share them as its own.
@@ -525,7 +531,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             state.peerBudsPresentation = .init(device: item.dev, profile: profile, stamp: item.ts, picture: picture)
         case "airpods-route":
             guard !state.cfg.isBuds, ["stereo", "media", "call", "unverified"].contains(text),
-                  controller.ownerPeer(profile: "airpods", allowUnknownProfile: false, maxAge: 10) == item.dev,
+                  controller.ownerPeer(profile: "airpods", allowUnknownProfile: false) == item.dev,
                   ClockGuard.shared.fresh(dev: item.dev, senderMs: item.ts, nowMs: Proto.nowMs(), maxAgeMs: 20_000) else { return }
             if let last = lastAirPodsRoutePacket, last.sender == item.dev, last.stamp >= item.ts { return }
             lastAirPodsRoutePacket = (item.dev, item.ts)
@@ -635,7 +641,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 airPodsCase = reading
             }
             lastMacCaseLevel = exact
-            if let reading = airPodsCase {
+            if !owner { lastCaseKey = nil }
+            if owner, let reading = airPodsCase {
                 let key = "\(reading.level),\(reading.exact)"
                 if key != lastCaseKey || Date().timeIntervalSince(lastCaseSentAt) >= 60 {
                     lastCaseKey = key
@@ -960,7 +967,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         func connected(_ address: String) -> Bool {
-            BlueUtil(path: "", address: address).fastConnected() ?? false
+            if address == c.airpodsAddress { return BlueUtil.audioConnected(address, requireOutput: true) }
+            return BlueUtil(path: "", address: address).fastConnected() ?? false
         }
         // The AirPods in your ears nearby (their own beacon, high confidence) while no device holds any earbuds: you
         // switched pairs. Before this the Mac kept trying the Buds, failed three times and paused (2026-11-30).
@@ -1123,8 +1131,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if state.playbackFocusNote != nil { state.playbackFocusNote = nil }
         }
 
-        // Ownership: instant IOBluetooth check, with an async blueutil probe only as a fallback.
-        if let fast = controller.blue.fastConnected() {
+        let peerOwns = controller.ownerPeer(profile: state.cfg.earbuds) != nil
+        if !state.cfg.isBuds {
+            let present = BlueUtil.audioConnected(controller.blue.address, requireOutput: true)
+            cachedOwner = OwnerFilter.localAudio(outputPresent: present,
+                selected: present && OutputRoute.mediaOutput(for: controller.blue.address) == .earbuds,
+                peerOwns: peerOwns || controller.core.holdingMediaIntent, protected: inCall || controller.core.pinned || speaker.onSpeaker)
+        } else if let fast = controller.blue.fastConnected() {
             cachedOwner = fast
         } else if controller.blue.available, !probing {
             probing = true
@@ -1146,8 +1159,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let releasedLocally = controller.recentlyReleasedAudio(controller.blue.address, now: ownerNow)
         let owner = ownerFilter.update(cachedOwner && !releasedLocally, now: ownerNow,
                                        releasedAt: recentAirPodsHandoff ? .distantPast : controller.letGoAt,
-                                       peerOwns: controller.ownerPeer(profile: state.cfg.earbuds) != nil, lossGrace: recentAirPodsHandoff ? 4 : 2)
+                                       peerOwns: peerOwns || (!state.cfg.isBuds && controller.core.holdingMediaIntent),
+                                       lossGrace: recentAirPodsHandoff ? 4 : 2)
         if micActive && !owner && !inCall { playing = false }
+        if MediaControl.videoAdvancingAfterCall(playing: playing, apps: active,
+            routeReady: owner && !inCall && !pauseForMic && !controller.autoOff &&
+                BlueUtil.audioConnected(controller.blue.address, stereoOutput: true, selectedOutput: true)) {
+            playing = true
+        }
         budsWear.update(address: state.cfg.budsAddress, owner: owner, wanted: state.cfg.isBuds,
                         pollForWear: state.cfg.fixedBuds && state.cfg.pauseWhenOneOut && (playing || controller.core.ears.waiting))
         if state.inCall, budsWear.fitActive { budsWear.cancelFit() }
@@ -1157,15 +1176,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         ears?.setGentle(state.cfg.gentleScan && owner && playing)
         // Speaker fallback first, so when a bud goes back in the sound is on the earbuds before the resume key is sent.
-        speakerTick(reading: reading, owner: owner, inCall: inCall)
+        speakerTick(reading: reading, owner: owner, inCall: inCall,
+                    recoverPlayback: !state.cfg.isBuds && playing && !peerOwns && cachedOwner &&
+                        state.cfg.liveMode && !controller.autoOff && controller.core.mediaReady &&
+                        BlueUtil.audioConnected(controller.blue.address, stereoOutput: true))
         batteryTick()
         volumeTick(owner: owner)
         sleepTick(owner: owner)
         if Date().timeIntervalSince(settingsCheckedAt) >= 1 { settingsCheckedAt = Date(); settingsTick() }
         controller.onSpeaker = state.onSpeaker
         controller.mediaOutput = OutputRoute.mediaOutput(for: state.cfg.activeAddress)
+        if state.mediaOutput != controller.mediaOutput { state.mediaOutput = controller.mediaOutput }
         controller.attention = attentionNow()
-        controller.tick(playing: playing, ear: reading, owner: owner, inCall: inCall)
+        controller.tick(playing: playing, ear: reading, owner: owner, inCall: inCall, focus: playbackFocus)
         if state.earbudsPinned != controller.core.pinned { state.earbudsPinned = controller.core.pinned }
         if !watchMicrophone || !owner {
             microphonePause.cancelResume()
@@ -1181,8 +1204,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if state.holdReason != controller.holdReason { state.holdReason = controller.holdReason }
         if state.lastFailure != controller.lastFailure { state.lastFailure = controller.lastFailure }
         if state.earReading != reading { state.earReading = reading }
-        let holder = controller.ownerPeer()
+        let holder = controller.ownerPeer(profile: state.cfg.earbuds)
         if state.holder != holder { state.holder = holder }
+        if let route = state.airPodsRoute, route.0 != holder { state.airPodsRoute = nil }
         let batterySender = state.cfg.isBuds && !owner ? state.remoteBattery?.dev : nil
         let budsBatterySender = batterySender.flatMap { sender in
             controller.budsBatteryOwner(sender, currentOwner: holder) ? sender : nil
@@ -1216,7 +1240,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if released {
                 nextAirPodsReleaseNotice = ownerNow.addingTimeInterval(1)
                 if let data = Proto.encode(status, secret: state.cfg.secret) {
-                    clip.sendControl(kind: "airpods-release", data: data, to: nil)
+                    let target = controller.releasedTo
+                    clip.sendControl(kind: "airpods-release", data: data, to: target?.profile == "airpods" ? target?.peer : nil)
                 }
             }
         }
@@ -1240,6 +1265,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         updateBudsPresentation(owner: owner, shown: shown, ear: wireEar, worn: wornAirPod,
                                inCase: inCase, call: inCall, apps: active, now: ownerNow)
         if state.owner != owner { state.owner = owner }
+        if state.pictureBeacon != nil, !owner || state.cfg.isBuds || Date().timeIntervalSince(state.pictureBeaconAt) > (state.cfg.gentleScan ? 6 : 2.5) {
+            state.pictureBeacon = nil
+        }
         if state.inCall != inCall { state.inCall = inCall }
         if state.playingApps != (apps ?? []) { state.playingApps = apps ?? [] }
         // AirPods connected here: macOS knows the exact battery (read every 2 s).
@@ -1276,8 +1304,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         } else { airPodsRoute = nil }
         if state.localAirPodsRoute != airPodsRoute { state.localAirPodsRoute = airPodsRoute }
         if owner, !state.cfg.isBuds,
-           airPodsRoute != lastAirPodsRouteKind || (airPodsRoute != nil && Date().timeIntervalSince(lastAirPodsRouteSend) >= 10) {
-            lastAirPodsRouteSend = Date()
+           airPodsRoute != lastAirPodsRouteKind || Date() >= nextAirPodsRouteSend {
+            // Repeat the transition once after the ownership heartbeat can reach the other devices.
+            nextAirPodsRouteSend = airPodsRoute != lastAirPodsRouteKind ? Date() + 2 : airPodsRoute == nil ? .distantFuture : Date() + 10
             clip.sendControl(kind: "airpods-route", data: Data((airPodsRoute ?? "unverified").utf8), to: nil)
         }
         lastAirPodsRouteKind = airPodsRoute
@@ -1307,14 +1336,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         if !playing { picturePlayer = nil }
         let paused = picturePlayer.map { $0.app == app && !$0.playing && now.timeIntervalSince($0.at) < 2 } ?? false
-        let animate = playing && !paused
+        let animate = playing && state.playing && state.mediaOutput == .earbuds && !paused
         if state.earbudPicturePlaying != animate { state.earbudPicturePlaying = animate }
         if !owner { pictureSent = nil; return }
 
         let buds = state.cfg.isBuds && state.budsConnected && ear != .unknown ? state.buds : nil
         let picture = BudsPresentation.local(ear: ear, playing: animate, left: buds?.placeL, right: buds?.placeR,
                                              worn: worn, inCase: inCase)
-        let needed = picture != .fallback(ear, playing: playing)
+        let needed = animate || picture != .fallback(ear, playing: false)
         let data = picture.encode(profile: state.cfg.earbuds)
         if needed && (pictureSent != data || now.timeIntervalSince(picturePublishedAt) >= 8) ||
             !needed && pictureSent != nil {
@@ -1591,7 +1620,13 @@ if CommandLine.arguments.contains("--selftest") {
     _ = bh.report("tab", ok: false, pairing: false, now: bt0)
     check("ble health: two failures rest it 2 min", !bh.usable("tab", now: bt0.addingTimeInterval(60)) && bh.usable("tab", now: bt0.addingTimeInterval(121)))
     check("offline text retries a transient Bluetooth failure promptly", !bh.usable("tab", now: bt0, offlineText: true) && bh.usable("tab", now: bt0.addingTimeInterval(4), offlineText: true))
+    for kind in ["text", "ack", "clip-stale"] {
+        let bluetooth: Set<String> = bh.usable("tab", now: bt0, kind: kind) ? ["tab"] : []
+        let route = ClipRoute.plan(kind: kind, size: 256, mode: "both", wanted: ["tab"], ble: bluetooth, wifi: ["tab"], maxBle: 65536)
+        check("a remembered Wi-Fi host and status backoff cannot suppress Bluetooth \(kind)", route.ble == ["tab"] && route.wifi.isEmpty)
+    }
     _ = bh.report("phone", ok: false, pairing: true, now: bt0)
+    check("text respects Bluetooth pairing refusal", !bh.usable("phone", now: bt0, kind: "text"))
     check("ble health: a pairing refusal stops tries for 6 hours", !bh.usable("phone", now: bt0.addingTimeInterval(5 * 3600)) && bh.needsPairing("phone"))
     check("ble health: works again after success", bh.report("tab", ok: true, pairing: false, now: bt0) != nil && bh.usable("tab", now: bt0))
     check("ble health: a device that worked counts as paired", bh.knownGood("tab") && !bh.knownGood("phone"))
@@ -1606,6 +1641,10 @@ if CommandLine.arguments.contains("--selftest") {
     var sc = Config(secret: "k")
     SettingsSync.apply("clipTransport", "wifi", to: &sc); SettingsSync.apply("clipTransport", "bad", to: &sc)
     check("settings: values checked", sc.clipTransport == "wifi")
+    SettingsSync.apply("portalAnimation", "aurora", to: &sc)
+    let portal = SettingsSync.decode(SettingsSync.encode(sc, stamps: ["portalAnimation": 7]))
+    check("portal style sync", portal["portalAnimation"]?.value as? String == "aurora" &&
+          SettingsSync.merge(local: [:], remote: ["portalAnimation": ("invalid", 9)], offsetMs: 0).isEmpty)
     check("settings round trip", SettingsSync.decode(SettingsSync.encode(sc, stamps: ["clipTransport": 7])).keys.sorted() == ["clipTransport"])
     check("clipboard sensitive items and automatic files require opt-in", !sc.clipSyncSensitive && !sc.clipSyncFiles)
     SettingsSync.apply("clipSyncSensitive", true, to: &sc)
@@ -1984,6 +2023,40 @@ if CommandLine.arguments.contains("--selftest") {
               fullAck.confirms(id: BudsProtocol.idLockTouchpad, value: 1 - expected) &&
               !fullAck.confirms(id: BudsProtocol.idLockTouchpad, value: expected))
     }
+    func lidReport(_ status: UInt8, _ lid: UInt8) -> Beacon? {
+        var bytes = beacon(status)
+        bytes[9] = 0x9a; bytes[10] = lid
+        return Beacon.parse(bytes)
+    }
+    let artState = AppState(cfg: Config(secret: "test-secret"))
+    artState.cfg.earbuds = "airpods"; artState.owner = true; artState.ear = .both
+    artState.pictureBeacon = lidReport(0x73, 0x33)
+    check("one in open case updates picture ahead of confirmed wear",
+          artState.budsModel.showOpenCase && artState.budsModel.left.place == "case" &&
+          artState.budsModel.right.place == "wearing" && artState.ear == .both)
+    artState.pictureBeacon = lidReport(0x73, 0x3b)
+    check("closing lid hides only the docked AirPod", !artState.budsModel.showOpenCase &&
+          !artState.budsModel.bothDocked && artState.budsModel.right.place == "wearing")
+    check("both docked can open or close and both worn ignore old lid bits",
+          lidReport(0x55, 0x33)?.lidOpen == true && lidReport(0x55, 0x3b)?.lidOpen == false &&
+          lidReport(0x0b, 0x12)?.lidOpen == nil && Beacon.parse(beacon(0x73))?.lidOpen == nil)
+    if let out = lidReport(0x31, 0x11), let worn = lidReport(0x53, 0x32), let alternate = lidReport(0x33, 0x11) {
+        artState.pictureBeacon = worn
+        artState.receivePicture(out)
+        artState.receivePicture(alternate)
+        check("short contradictory burst does not interrupt wear", artState.pictureBeacon == worn)
+        RunLoop.current.run(until: Date().addingTimeInterval(0.08))
+        check("equivalent transmitter reports leave the picture still", artState.pictureBeacon == worn)
+        artState.receivePicture(out)
+        RunLoop.current.run(until: Date().addingTimeInterval(0.08))
+        check("a single stable change still reaches the picture", artState.pictureBeacon == out)
+    } else { check("picture burst fixtures decode", false) }
+    var lidBuds = BudsProtocol.State()
+    for code: UInt8 in [0x13, 0x14, 0x31, 0x41] {
+        BudsProtocol.apply(.init(id: BudsProtocol.idStatus, payload: [0,88,82,0,0,code,92]), &lidBuds)
+        check("Buds case placement preserves wear and lid \(code)", lidBuds.wearing == 1 &&
+              lidBuds.lidOpen == (code == 0x13 || code == 0x31))
+    }
     check("beacon both", Beacon.parse(beacon(0x0B))?.ear == .both)
     check("beacon one", Beacon.parse(beacon(0x03))?.ear == .one)
     check("beacon physical left across broadcasting buds",
@@ -2106,6 +2179,11 @@ if CommandLine.arguments.contains("--selftest") {
     let chromeStarted = kasetFocus.players(from: [webKit, chrome], foreground: chrome)
     _ = kasetFocus.update(chromeStarted, now: 1)
     check("Chrome pauses Kaset after switching away from it", kasetFocus.update(chromeStarted, now: 1.7) == [kaset])
+    let mixedOutputs = [chrome + ".helper", webKit]
+    check("call recovery refuses two active players", kasetFocus.callPlayers(mixedOutputs) == [chrome, kaset])
+    kasetFocus.didPause(kaset)
+    check("paused Kaset output does not hide the interrupted Chrome video", kasetFocus.callPlayers(mixedOutputs) == [chrome])
+    _ = kasetFocus.resumeChecks([chrome], now: 2)
     let onlyChrome = kasetFocus.players(from: [chrome], foreground: chrome)
     _ = kasetFocus.update(onlyChrome, now: 2)
     let kasetReturned = kasetFocus.players(from: [chrome, webKit], foreground: kaset)
@@ -2145,6 +2223,12 @@ if CommandLine.arguments.contains("--selftest") {
                               owner: true, call: true, prof: "buds", v: 3)
     batteryController.receive(batteryOwner)
     let lastHeartbeat = batteryController.lastHeard().first!.at
+    batteryController.receive(Status(dev: "playing-test", ts: now, seq: 1, playing: true, ear: .both,
+                                     owner: true, call: false, prof: "airpods", v: 3))
+    batteryController.receive(Status(dev: "idle-test", ts: now, seq: 1, playing: false, ear: .both,
+                                     owner: true, call: false, prof: "airpods", v: 3))
+    check("Active same-pair holder wins over a competing idle report",
+          batteryController.ownerPeer(profile: "airpods") == "playing-test")
     check("Buds battery retention covers a missing heartbeat without extending routing ownership",
           batteryController.budsBatteryOwner(batteryOwner.dev, currentOwner: nil, now: lastHeartbeat + 39))
     check("Buds battery retention expires or yields to another owner",
@@ -2213,7 +2297,7 @@ if CommandLine.arguments.contains("--selftest") {
     let autosaved = try? JSONDecoder().decode(Config.self, from: JSONEncoder().encode(autoConfig))
     check("shared Automatic stays selected across local detection and restart", autosaved?.sharedEarbuds == sharedAuto && autosaved?.earbudsChoice == "auto")
     let selectionRoute = ClipRoute.plan(kind: EarbudSelection.kind, size: 180, mode: "both", wanted: ["phone"], ble: ["phone"], wifi: ["phone"], maxBle: 65536)
-    check("earbud selection uses both available links", selectionRoute.ble == ["phone"] && selectionRoute.wifi == ["phone"])
+    check("earbud selection avoids a duplicate write", selectionRoute.ble.isEmpty && selectionRoute.wifi == ["phone"])
     let budsReleaseRoute = ClipRoute.plan(kind: "buds-release", size: 320, mode: "both", wanted: ["phone"], ble: ["tab", "phone"], wifi: ["tab", "phone"], maxBle: 65536)
     check("Buds release targets only the receiver on both links",
           budsReleaseRoute.ble == ["phone"] && budsReleaseRoute.wifi == ["phone"])
@@ -2227,8 +2311,14 @@ if CommandLine.arguments.contains("--selftest") {
     cancelledCore.claimCancelled()
     check("a superseded claim leaves no failure and can restart", !initialClaim.isEmpty && cancelledCore.pending == nil &&
           cancelledCore.failures == 0 && !cancelledCore.manualClaim(now: Date()).isEmpty)
-    check("case battery delivery uses both available links", caseRoute.ble == ["phone"] && caseRoute.wifi == ["phone"])
+    check("case battery uses one initial link", caseRoute.ble.isEmpty && caseRoute.wifi == ["phone"])
+    let concealed = ClipItem(id: "private", dev: "mac", kind: "text", mime: "text/plain", ts: 1, data: Data(), sensitive: true)
+    check("Private copy retains its flag", ClipCodec.encode(concealed, secret: "test-secret").flatMap {
+        ClipCodec.decode($0, secret: "test-secret")
+    }?.sensitive == true)
     let sharedArt = BudsPresentation(left: "wearing", right: "case", playing: true)
+    check("Idle artwork suppresses remote playback intent",
+          !BudsPresentation.fallback(.both, playing: false).forPeer(ear: .both, playing: true).playing)
     let sharedArtWire = String(decoding: sharedArt.encode(profile: "airpods"), as: UTF8.self)
     check("picture detail preserves the owner's per-bud placement",
           BudsPresentation.decode(sharedArtWire)?.picture == sharedArt &&
@@ -2244,6 +2334,23 @@ if CommandLine.arguments.contains("--selftest") {
     check("disconnected illustration stows buds without changing connected placement",
           BudsPicture.Model(stowed: true).place(of: illustratedBud) == "case" &&
           BudsPicture.Model(here: true).place(of: illustratedBud) == "wearing")
+    let chargingBud = BudsPicture.Bud(place: "unknown", charging: true)
+    let single = BudsPicture.Model(left: illustratedBud, right: chargingBud)
+    var soundArt = single
+    soundArt.playing = true
+    check("playback waves follow each worn side only",
+          soundArt.showsSound(soundArt.left) && !soundArt.showsSound(soundArt.right) &&
+          !single.showsSound(single.left) && !soundArt.showsSound(.init(place: "idle")))
+    soundArt.stowed = true
+    check("stowed pair suppresses sound waves", !soundArt.showsSound(soundArt.left))
+    check("the closed case hides only docked buds",
+          !single.bothDocked && single.place(of: single.left) == "wearing" && single.place(of: single.right) == "case" &&
+          BudsPicture.Model(left: chargingBud, right: chargingBud).bothDocked &&
+          single.place(of: .init(place: "wearing", charging: true)) == "wearing")
+    let dockedArt = BudsPresentation(left: "case", right: "case", playing: false)
+    check("fresh docked picture survives unknown wear but yields to both worn",
+          dockedArt.forPeer(ear: .unknown, playing: false) == dockedArt &&
+          dockedArt.forPeer(ear: .both, playing: false) == .fallback(.both, playing: false))
     let display = AppState(cfg: Config(secret: "test-secret"))
     display.airPodsBeaconBattery = (89, 95)
     display.airPodsConnected = true
@@ -2386,7 +2493,7 @@ if CommandLine.arguments.contains("--selftest") {
             abort() { this.signal.aborted = true; }
         }
         const video = {
-            currentSrc: 'original', paused: false, volume: 1, events: {},
+            currentSrc: 'original', paused: false, volume: 1, currentTime: 10, readyState: 4, events: {},
             addEventListener(type, handler, options) { this.events[type] = [handler, options]; },
             dispatch(type) {
                 const [handler, options] = this.events[type];
@@ -2400,6 +2507,15 @@ if CommandLine.arguments.contains("--selftest") {
         js.evaluateScript("now = 1100; video.paused = true; video.dispatch('pause');")
         check("browser resumes the original video", js.evaluateScript(resume)?.toInt32() == 1)
         check("browser resume token cannot be reused", js.evaluateScript(resume)?.toInt32() == 0)
+        let progress = browser.javascript(deadline: 2000, resumeSince: nil, checkProgress: true)
+        check("a play request alone is not progress", js.evaluateScript(progress)?.toInt32() == 0)
+        js.evaluateScript("video.currentTime += 0.3")
+        check("interrupted video advances", js.evaluateScript(progress)?.toInt32() == 1)
+        check("stalled video stays idle", js.evaluateScript(progress)?.toInt32() == 0)
+        js.evaluateScript("video.paused = true; video.currentTime += 1")
+        check("manual pause stops confirmation", js.evaluateScript(progress)?.toInt32() == 0)
+        js.evaluateScript("video.paused = false; video.currentSrc = 'other'")
+        check("replacement cannot confirm progress", js.evaluateScript(progress)?.toInt32() == 0)
         js.evaluateScript("video.currentSrc = 'original'; video.paused = false; now = 900;")
         js.evaluateScript(sample)
         js.evaluateScript("now = 1100; video.paused = true; video.dispatch('pause'); video.currentSrc = 'replacement';")
@@ -2817,7 +2933,7 @@ if let i = CommandLine.arguments.firstIndex(of: "--snapshot"), i + 1 < CommandLi
         let tag = dark ? "dark" : "light"
         shot("owner-buds-\(tag)", dark: dark) { s in
             s.cfg.earbuds = "buds"; s.owner = true; s.playing = true; s.ear = .both; s.phase = .ownerPlaying
-            s.earbudPicturePlaying = true
+            s.earbudPicturePlaying = true; s.mediaOutput = .earbuds
             s.cfg.autoSwitch = true; s.earbudsPinned = true
             s.buds.voiceDetect = true
             s.buds.voiceSeconds = 10
@@ -2833,6 +2949,13 @@ if let i = CommandLine.arguments.firstIndex(of: "--snapshot"), i + 1 < CommandLi
         }
         shot("disconnected-airpods-\(tag)", dark: dark) { _ in }
         shot("disconnected-buds-\(tag)", dark: dark) { $0.cfg.earbuds = "buds" }
+        shot("one-in-case-\(tag)", dark: dark) { s in
+            s.owner = true; s.ear = .one
+            s.pictureBeacon = Beacon.parse(Data([0x4c,0,7,0x19,1,0x24,0x20,0x73,0xaa,0x9a,dark ? 0x3b : 0x33]))
+        }
+        shot("docked-airpods-\(tag)", dark: dark) { s in
+            s.owner = true; s.ear = .none; s.airPodsInCase = [.left, .right]
+        }
         shot("remote-earbuds-picture-\(tag)", dark: dark) { s in
             s.holder = "phone"
             s.peers = [.init(name: "phone", playing: dark, ear: .one, owner: true, call: false, age: 0, via: "ble", profile: "airpods")]
@@ -2883,11 +3006,14 @@ if let i = CommandLine.arguments.firstIndex(of: "--snapshot"), i + 1 < CommandLi
             s.voiceTypingStereoReady = true
         }
         shot("airpods-peer-mode-\(tag)", dark: dark) { s in
+            s.peers = [.init(name: "phone", playing: false, ear: .both, owner: true, call: false, age: 0, via: "ble", profile: "airpods")]
+            s.airPodsRoute = ("phone", "stereo", Date())
             s.owner = false; s.airPodsConnected = true; s.holder = "phone"; s.airPodsBeaconBattery = (92, 81); s.caseBattery = 68
             s.remoteBattery = RemoteBattery(l: 92, r: 81, c: 68, cl: false, cr: false, cc: false,
                                             dev: "phone", at: Date(), profile: "airpods", airPodsMode: "Adaptive")
         }
         shot("held-\(tag)", dark: dark) { s in
+            s.peers = [.init(name: "phone", playing: true, ear: .both, owner: true, call: false, age: 0, via: "ble", profile: "airpods")]
             s.playing = true; s.holder = "phone"; s.phase = .playingWithoutEarbuds; s.holdReason = "phone is still playing"
             s.lastFailure = nil; s.safeMode = true
             s.cfg.transport = "ble"; s.bleLive = false

@@ -220,6 +220,13 @@ object BudsProtocol {
         var battL = -1; var battR = -1; var battCase = -1
         var batteryAt = 0L
         var caseLive = false
+        var lidOpen = false
+        fun placement(value: Int) {
+            val l = value shr 4
+            val r = value and 15
+            placeL = place(l); placeR = place(r)
+            lidOpen = l != 4 && r != 4 && (l == 3 || r == 3)
+        }
         fun batteryAge(now: Long) = (now - batteryAt).takeIf { batteryAt != 0L && it in 0 until 600_000 }
         var placeL = "unknown"; var placeR = "unknown"
         var chargeL = false; var chargeR = false; var chargeCase = false
@@ -244,7 +251,7 @@ object BudsProtocol {
         val ear get() = when (wearing) { 2 -> "both"; 1 -> "one"; else -> "none" }
 
         fun copy(): State = State().also {
-            it.batteryAt = batteryAt; it.caseLive = caseLive
+            it.batteryAt = batteryAt; it.caseLive = caseLive; it.lidOpen = lidOpen
             it.revision = revision; it.battL = battL; it.battR = battR; it.battCase = battCase
             it.placeL = placeL; it.placeR = placeR; it.chargeL = chargeL; it.chargeR = chargeR; it.chargeCase = chargeCase
             it.noise = noise; it.eq = eq; it.spatial = spatial; it.touchOn = touchOn; it.seamless = seamless
@@ -267,7 +274,7 @@ object BudsProtocol {
             ID_EXTENDED_STATUS -> if (p.size > 12) {
                 s.revision = u(p, 0)
                 s.battL = battery(u(p, 2)); s.battR = battery(u(p, 3))
-                s.placeL = place(u(p, 6) shr 4); s.placeR = place(u(p, 6) and 15)
+                s.placement(u(p, 6))
                 battery(u(p, 7)).let { s.caseLive = it >= 0; if (s.caseLive) s.battCase = it }
                 if (s.placeL != "case") s.chargeL = false
                 if (s.placeR != "case") s.chargeR = false
@@ -295,7 +302,7 @@ object BudsProtocol {
             }
             ID_STATUS -> if (p.size > 6) {
                 s.battL = battery(u(p, 1)); s.battR = battery(u(p, 2))
-                s.placeL = place(u(p, 5) shr 4); s.placeR = place(u(p, 5) and 15)
+                s.placement(u(p, 5))
                 battery(u(p, 6)).let { s.caseLive = it >= 0; if (s.caseLive) s.battCase = it }
                 if (p.size > 7) {
                     val c = u(p, 7)

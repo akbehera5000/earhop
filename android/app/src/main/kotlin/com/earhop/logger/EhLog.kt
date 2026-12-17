@@ -77,6 +77,7 @@ data class PeerState(
     /** v4: the user was active on that device within the last 30 s. */
     val att: Boolean = false,
     val pinned: Boolean = false,
+    val verifiedReleaseAt: Long? = null,
 )
 
 data class Switch(val at: Long, val kind: String, val reason: String)
@@ -84,7 +85,7 @@ data class Switch(val at: Long, val kind: String, val reason: String)
 internal fun waitingForCallRoute(elapsedMs: Long, airPodsLinkExpected: Boolean) =
     elapsedMs < if (airPodsLinkExpected) 12_000 else 3_000
 
-internal data class HandoffFailure(val profile: String, val message: String, val callRoute: Boolean = false) {
+internal data class HandoffFailure(val profile: String, val message: String, val callRoute: Boolean = false, val tabletMedia: Boolean = false) {
     fun forProfile(buds: Boolean): String? = message.takeIf { profile == if (buds) "buds" else "airpods" }
 }
 
@@ -116,12 +117,17 @@ object EhState {
     @Volatile var wornAirPod: BeaconPick.Side? = null
     @Volatile var airPodsInCase: Set<BeaconPick.Side> = emptySet()
     @Volatile var playing = false
+    internal var phonePicture: BudsPresentation? = null
+    internal var phonePictureAt = 0L
+    internal var phoneLidOpen = false
+    internal var onPhonePicture: (() -> Unit)? = null
     @Volatile internal var budsPresentation = BudsPresentation.fallback("unknown", false)
     @Volatile internal var peerBudsPresentation: PeerBudsPresentation? = null
     @Volatile var owner = false
     @Volatile var call = false
     /** True while EarHop has moved media to this device's speaker because the earbuds are out (speaker fallback). */
     @Volatile var onSpeaker = false
+    @Volatile var mediaOutput = MediaOutput.UNKNOWN
     @Volatile var error: String? = null
     @Volatile var beaconAt = 0L
     @Volatile var beaconInfo = ""
@@ -221,6 +227,11 @@ object EhState {
         get() = failure.get()
         set(value) = failure.set(value)
 
+    internal fun confirmTabletMediaRoute(): Boolean {
+        val pending = failure.get() ?: return false
+        return pending.profile == "airpods" && pending.tabletMedia && failure.compareAndSet(pending, null)
+    }
+
     internal fun confirmAirPodsCallRoute(): Boolean {
         val pending = failure.get() ?: return false
         return pending.profile == "airpods" && pending.callRoute && failure.compareAndSet(pending, null)
@@ -246,6 +257,9 @@ object EhState {
         while (history.size > 30) history.removeAt(history.size - 1)
     }
     val peers = java.util.concurrent.ConcurrentHashMap<String, PeerState>()
+    fun holder(profile: String?, now: Long = System.currentTimeMillis()) = peers.values.filter {
+        it.owner && now - it.seenAt in 0L until 5000L && (profile == null || it.prof.isEmpty() || it.prof == profile)
+    }.maxWithOrNull(compareBy<PeerState>({ it.call }, { it.playing }, { it.seenAt }))
     /** Sleep timer: when it pauses and releases (0 when off). */
     @Volatile var sleepUntil = 0L
     /** When a device's copies were last refused for being far off its clock offset (for the status page). */

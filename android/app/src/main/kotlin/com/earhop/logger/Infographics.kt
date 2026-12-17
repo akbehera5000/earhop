@@ -28,6 +28,7 @@ data class MapNode(val name: String, val title: String, val icon: Int, val live:
  */
 class DeviceMapView(ctx: Context, private val colors: ControlColors, private val accent: Int,
                     private val onTap: (name: String, self: Boolean) -> Unit) : View(ctx) {
+    private val compact get() = nodes.size <= 3
     private var center: MapNode? = null
     private var nodes: List<MapNode> = emptyList()
     private var sig = ""
@@ -36,7 +37,7 @@ class DeviceMapView(ctx: Context, private val colors: ControlColors, private val
     private val line = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeCap = Paint.Cap.ROUND }
     private val fill = Paint(Paint.ANTI_ALIAS_FLAG)
     private val ring = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
-    private val label = Paint(Paint.ANTI_ALIAS_FLAG).apply { textAlign = Paint.Align.CENTER; typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL) }
+    private val label = android.text.TextPaint(Paint.ANTI_ALIAS_FLAG).apply { textAlign = Paint.Align.CENTER; typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL) }
     private val dash by lazy { DashPathEffect(floatArrayOf(dp(4f), dp(5f)), 0f) }
 
     init { isClickable = true; isFocusable = true }
@@ -45,7 +46,7 @@ class DeviceMapView(ctx: Context, private val colors: ControlColors, private val
     fun set(center: MapNode, nodes: List<MapNode>) {
         val s = (listOf(center) + nodes).joinToString { "${it.name}${it.title}${it.live}${it.holds}${it.ble}${it.icon}" }
         if (s == sig) return
-        val grew = (nodes.size + 1) / 2 != (this.nodes.size + 1) / 2
+        val grew = nodes.size != this.nodes.size
         sig = s; this.center = center; this.nodes = nodes.take(8)
         contentDescription = "${center.title} with ${nodes.size} other devices, ${nodes.count { it.live }} heard just now. Tap a device to open it."
         if (grew) requestLayout()
@@ -55,7 +56,7 @@ class DeviceMapView(ctx: Context, private val colors: ControlColors, private val
     override fun onMeasure(w: Int, h: Int) {
         val rows = maxOf(1, (nodes.size + 1) / 2)
         // One or two other devices sit in a row with this one, so the map stays short and balanced.
-        setMeasuredDimension(MeasureSpec.getSize(w), dp(if (nodes.size <= 2) 132f else maxOf(200f, rows * 88f + 24f)).toInt())
+        setMeasuredDimension(MeasureSpec.getSize(w), dp(if (compact) 76f else if (nodes.size <= 2) 132f else maxOf(200f, rows * 88f + 24f)).toInt())
     }
 
     private fun layoutPoints() {
@@ -63,7 +64,7 @@ class DeviceMapView(ctx: Context, private val colors: ControlColors, private val
         val c = center ?: return
         val w = width.toFloat(); val h = height.toFloat()
         val cy = h / 2 - dp(8f)
-        if (nodes.size <= 2) {
+        if (compact || nodes.size <= 2) {
             // In a row: this device, then the others, evenly across the width.
             val slots = nodes.size + 1
             val all = listOf(c) + nodes
@@ -90,7 +91,11 @@ class DeviceMapView(ctx: Context, private val colors: ControlColors, private val
             val (x, y) = pts[n.name] ?: continue
             line.color = if (n.live) (accent and 0x00FFFFFF) or 0x99000000.toInt() else (colors.sub and 0x00FFFFFF) or 0x40000000
             line.pathEffect = if (n.ble) dash else null
-            cv.drawLine(cx, cy, x, y, line)
+            if (compact) {
+                val step = width.toFloat() / (nodes.size + 1)
+                line.pathEffect = dash
+                cv.drawLine(x-step+dp(29f),y,x-dp(29f),y,line)
+            } else cv.drawLine(cx, cy, x, y, line)
         }
         line.pathEffect = null
         node(cv, c, cx, cy, true)
@@ -98,21 +103,29 @@ class DeviceMapView(ctx: Context, private val colors: ControlColors, private val
     }
 
     private fun node(cv: Canvas, n: MapNode, x: Float, y: Float, big: Boolean) {
-        val r = dp(if (big) 30f else 23f) * (if (pressed == n.name) 1.1f else 1f)
-        fill.color = (accent and 0x00FFFFFF) or (if (big) 0x33000000 else 0x1F000000)
-        cv.drawCircle(x, y, r + dp(6f), fill)
-        fill.color = colors.fill
-        cv.drawCircle(x, y, r, fill)
-        ring.strokeWidth = dp(if (n.live) 2.2f else 1.2f)
-        ring.color = if (n.live) 0xFF30D158.toInt() else (colors.sub and 0x00FFFFFF) or 0x55000000
-        cv.drawCircle(x, y, r, ring)
+        val r = dp(if (compact) 23f else if (big) 30f else 23f) * (if (pressed == n.name) 1.1f else 1f)
+        if (compact && n.holds) {
+            fill.color = (accent and 0x00FFFFFF) or 0x44000000
+            cv.drawCircle(x,y,r,fill)
+            ring.strokeWidth = dp(1.5f)
+            ring.color = accent
+            cv.drawCircle(x,y,r,ring)
+        } else if (!compact) {
+            fill.color = (accent and 0x00FFFFFF) or (if (big) 0x33000000 else 0x1F000000)
+            cv.drawCircle(x, y, r + dp(6f), fill)
+            fill.color = colors.fill
+            cv.drawCircle(x, y, r, fill)
+            ring.strokeWidth = dp(if (n.live) 2.2f else 1.2f)
+            ring.color = if (n.live) 0xFF30D158.toInt() else (colors.sub and 0x00FFFFFF) or 0x55000000
+            cv.drawCircle(x, y, r, ring)
+        }
         context.getDrawable(n.icon)?.mutate()?.let { d ->
-            val s = (r * 0.95f).toInt()
+            val s = (r * (if (compact) 1.24f else .95f)).toInt()
             d.setBounds((x - s / 2).toInt(), (y - s / 2).toInt(), (x + s / 2).toInt(), (y + s / 2).toInt())
-            d.setTint(if (n.live || big) accent else colors.sub)
+            d.setTint(if (n.live || big) (if (compact) colors.text else accent) else colors.sub)
             d.draw(cv)
         }
-        if (n.holds) {
+        if (!compact && n.holds) {
             val bx = x + r * 0.72f; val by = y - r * 0.72f; val br = dp(8f)
             fill.color = colors.fill; cv.drawCircle(bx, by, br + dp(2f), fill)
             fill.color = accent; cv.drawCircle(bx, by, br, fill)
@@ -120,11 +133,13 @@ class DeviceMapView(ctx: Context, private val colors: ControlColors, private val
         }
         label.textSize = dp(if (big) 13f else 12f)
         label.color = colors.text
-        cv.drawText(n.title, x, y + r + dp(16f), label)
+        val title = if (compact) android.text.TextUtils.ellipsize(n.title, label, width.toFloat()/(nodes.size+1)-dp(4f),android.text.TextUtils.TruncateAt.END).toString() else n.title
+        cv.drawText(title, x, y + r + dp(16f), label)
     }
 
     private fun hit(x: Float, y: Float): String? {
         val all = listOfNotNull(center) + nodes
+        if (compact) return all.getOrNull((x * all.size / width).toInt())?.name
         return all.firstOrNull { n -> pts[n.name]?.let { (px, py) -> Math.hypot((px - x).toDouble(), (py - y).toDouble()) < dp(44f) } == true }?.name
     }
 

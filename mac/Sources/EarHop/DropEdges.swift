@@ -2,14 +2,28 @@ import SwiftUI
 
 enum OutgoingItem { case file(URL), text(String) }
 
+private final class EdgeGlow: ObservableObject {
+    @Published var intensity = 0.0
+    @Published var absorbing = false
+}
+
 private struct DropPortal: View {
+    @ObservedObject var glow: EdgeGlow
+    let style: String
     let right: Bool
     let peer: String
     @Environment(\.accessibilityReduceMotion) private var reduced
     @State private var spin = 0.0
     var body: some View {
         ZStack {
-            Wormhole(spin: spin).offset(x: right ? 52 : -52)
+            PortalArt(style: style, spin: spin)
+                .scaleEffect(x: right ? -1 : 1, y: 1)
+                .scaleEffect(glow.absorbing ? 1.2 : 1)
+                .opacity(glow.absorbing ? 0 : style == "aurora" && !reduced ? 0.48 + 0.52*glow.intensity : 1)
+                .animation(.easeOut(duration: 0.09), value: glow.intensity)
+                .animation(.easeOut(duration: 0.18), value: glow.absorbing)
+                .offset(x: right ? 52 : -52)
+                .accessibilityHidden(true)
             Label(DeviceName.pretty(peer), systemImage: DeviceName.kind(peer).symbol).font(.headline).lineLimit(1).minimumScaleFactor(0.7).frame(maxWidth:84)
                 .padding(10).background(.regularMaterial,in: Capsule())
                 .offset(x: right ? -14 : 14)
@@ -23,6 +37,7 @@ private struct DropPortal: View {
 }
 
 private final class DropView: NSView {
+    let glow = EdgeGlow()
     var right = false
     var dropped: (([OutgoingItem]) -> Bool)?
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
@@ -40,6 +55,7 @@ private final class DropView: NSView {
         } else { return false }
         guard dropped?(items) == true else { return false }
         if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            if glow.intensity > 0 { glow.absorbing = true }
             sender.animatesToDestination = true
             let target = NSRect(x:right ? bounds.width-14 : 2,y:bounds.midY-6,width:12,height:12)
             sender.enumerateDraggingItems(options:[],for:self,classes:[NSURL.self,NSString.self],searchOptions:[:]) { item,_,_ in
@@ -62,6 +78,8 @@ final class DropEdges {
             if peers.isEmpty { panels.forEach { $0.orderOut(nil) } }
         }
     }
+    var style = "orbit"
+    private var displayedStyle = ""
     private var displayed: [String] = []
     private let send: ([OutgoingItem], String, Bool, Double) -> Bool
     private let types: [NSPasteboard.PasteboardType] = [.fileURL,.string]
@@ -77,7 +95,8 @@ final class DropEdges {
     }
 
     private func prepare() {
-        guard displayed != peers else { return }
+        guard displayed != peers || displayedStyle != style else { return }
+        displayedStyle = style
         panels.forEach { $0.orderOut(nil) }
         panels.removeAll()
         displayed = peers
@@ -94,7 +113,7 @@ final class DropEdges {
                 panel.collectionBehavior = [.canJoinAllSpaces,.fullScreenAuxiliary]
                 let view = DropView(frame:frame)
                 view.right = right
-                let portal = NSHostingView(rootView:DropPortal(right:right,peer:peer))
+                let portal = NSHostingView(rootView:DropPortal(glow:view.glow,style:style,right:right,peer:peer))
                 portal.frame = frame
                 view.addSubview(portal)
                 view.registerForDraggedTypes(types)
@@ -138,6 +157,12 @@ final class DropEdges {
             if panel.frame.height != height {
                 panel.setContentSize(NSSize(width:120, height:height))
                 panel.contentView?.subviews.first?.setFrameOrigin(NSPoint(x:0,y:(height-300)/2))
+            }
+            if displayedStyle == "aurora", let view = panel.contentView as? DropView {
+                if !panel.isVisible { view.glow.absorbing = false }
+                let distance = abs(point.x - (view.right ? screen.frame.maxX : screen.frame.minX))
+                let level = abs(point.y-y) <= height/2 ? max(0, 1-distance/240) : 0
+                if view.glow.intensity != level { view.glow.intensity = level }
             }
             panel.setFrameOrigin(NSPoint(x:x,y:y-height/2))
             if !panel.isVisible { panel.orderFrontRegardless() }

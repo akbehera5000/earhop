@@ -133,7 +133,7 @@ class UdpLink(
                             if (now - (rejectedAt[r.first] ?: 0L) > 60000) {
                                 rejectedAt[r.first] = now
                                 EhLog.w("link: packets from ${r.first} refused: " +
-                                    if (r.second == "clock") "its clock differs by more than 30 s" else "it uses a different secret, pair it again")
+                                    if (r.second == "clock") "its clock differs by more than 30 s" else "could not verify status, check the app version and pairing")
                             }
                         }
                     }

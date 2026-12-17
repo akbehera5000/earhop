@@ -416,6 +416,7 @@ public final class EdgePortal extends ContextThemeWrapper {
                     portal.setScaleY(.3f);
                     portal.animate().scaleX(right ? -.78f : .78f).scaleY(.78f).setStartDelay(0).setDuration(200);
                     portal.pulse(true);
+                    if (portal.aurora() && targets.size() == 1) portal.setAlpha(.48f);
                     windows.updateViewLayout(v, params);
                     break;
                 case DragEvent.ACTION_DRAG_ENTERED:
@@ -424,6 +425,10 @@ public final class EdgePortal extends ContextThemeWrapper {
                     portal.animate().scaleX(right ? -1 : 1).scaleY(1).setDuration(160);
                     break;
                 case DragEvent.ACTION_DRAG_LOCATION:
+                    if (portal.aurora()) {
+                        float distance = right ? v.getWidth()-e.getX() : e.getX();
+                        portal.setAlpha(1f-.52f*Math.max(0f, Math.min(1f,distance/v.getWidth())));
+                    }
                     portal.follow(e.getY()-portal.getHeight()/2f);
                     if (targets.size() == 1) {
                         float top = e.getY() - cue.getHeight() - dp(100);
@@ -435,6 +440,7 @@ public final class EdgePortal extends ContextThemeWrapper {
                     break;
                 case DragEvent.ACTION_DRAG_EXITED:
                     if (targets.size() > 1) portal.setAlpha(0f);
+                    else if (portal.aurora()) portal.setAlpha(.48f);
                     for (TextView label : labels) label.setAlpha(1f);
                     portal.animate().scaleX(right ? -.78f : .78f).scaleY(.78f).setDuration(160);
                     break;
@@ -458,6 +464,10 @@ public final class EdgePortal extends ContextThemeWrapper {
                         dropHeight = Math.max(0f, Math.min(1f, e.getY()/Math.max(1,v.getHeight())));
                         v.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
                         cue.setText("Sending");
+                        if (portal.aurora()) {
+                            portal.animate().cancel();
+                            portal.animate().scaleX(right ? -1.16f : 1.16f).scaleY(1.16f).alpha(0f).setDuration(360);
+                        }
                         if (EdgeSharing.hasFiles(items)) {
                             Activity activity = owner.get();
                             if (activity == null || activity.isDestroyed()) {
@@ -514,7 +524,8 @@ public final class EdgePortal extends ContextThemeWrapper {
         FrameLayout edge = selected;
         if (edge == null) return;
         ((TextView) edge.getChildAt(1)).setText(message);
-        edge.getChildAt(0).animate().scaleX(0).scaleY(0).setStartDelay(200).setDuration(320);
+        PortalView portal = (PortalView) edge.getChildAt(0);
+        if (!portal.aurora()) portal.animate().scaleX(0).scaleY(0).setStartDelay(200).setDuration(320);
         edge.postDelayed(() -> {
             if (selected != edge) return;
             resetEdge(edge);

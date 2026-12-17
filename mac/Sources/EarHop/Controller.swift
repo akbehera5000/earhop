@@ -232,7 +232,7 @@ final class Controller {
     private var verifiedAirPodsRelease: (device: String, stamp: Int64, receivedAt: Date)?
     static func airPodsReleaseDelay(verified: Bool, reported: Bool) -> TimeInterval {
         if verified { return 0.75 }
-        return reported ? 1.25 : 2.25
+        return reported ? 1.0 : 2.25
     }
 
     private func airPodsReleaseProof(from owner: String?) -> (verified: Bool, reported: Bool) {
@@ -333,9 +333,13 @@ final class Controller {
     func ownerPeer(profile: String? = nil, allowUnknownProfile: Bool = true, maxAge: TimeInterval = 5) -> String? {
         lock.lock(); defer { lock.unlock() }
         let now = Date()
-        return peers.values.first {
+        return peers.values.filter {
             $0.status.owner && now.timeIntervalSince($0.seenAt) < maxAge &&
                 (profile == nil || $0.status.prof == profile || (allowUnknownProfile && $0.status.prof.isEmpty))
+        }.max { a, b in
+            if a.status.call != b.status.call { return b.status.call }
+            if a.status.playing != b.status.playing { return b.status.playing }
+            return a.seenAt < b.seenAt
         }?.status.dev
     }
 
@@ -370,7 +374,7 @@ final class Controller {
 
     // MARK: actions
 
-    private func run(_ list: [HandoffAction]) {
+    private func run(_ list: [HandoffAction], focus: PlaybackFocus = PlaybackFocus()) {
         for a in list {
             switch a {
             case .claim(let reason, let manual): performClaim(reason: reason, manual: manual)
@@ -382,7 +386,7 @@ final class Controller {
                     MediaControl.rememberCallPlayer(ticket)
                     let kaset = kasetPlayback.flatMap { Date().timeIntervalSince($0.seenAt) < 3 ? $0.state : nil }
                     let browser = browserPlayback.flatMap { sample in
-                        let sources = Set(SoundFilter.fixedPairPlayback(Array(MediaControl.pausedApps)).map(PlaybackFocus.appID))
+                        let sources = focus.callPlayers(Array(MediaControl.pausedApps))
                         return pausedSince.timeIntervalSince(sample.seenAt) < 4 && sources == [sample.state.app]
                             ? sample.state : nil
                     }
@@ -547,7 +551,7 @@ final class Controller {
                         Log.write("claim: waiting for \(current) to let go")
                     }
                     if now >= (releaseDeadline ?? now) { break }
-                    Thread.sleep(forTimeInterval: 0.15)
+                    Thread.sleep(forTimeInterval: 0.075)
                     holder = holderNow()
                 }
                 return !superseded() && (holder == nil || ready())
@@ -609,7 +613,7 @@ final class Controller {
                         if self.mediaOutput == .speaker { _ = OutputRoute.toEarbuds(blue.address) }
                     }
                 }
-                if !ready(), !airPodsMedia || !(blue.fastConnected() ?? false) {
+                if !ready(), !airPodsMedia || !BlueUtil.audioConnected(blue.address, requireOutput: true) {
                     requestedConnection = blue
                     if let firstPage {
                         blue.startConnectInApp(pageTimeout: BudsHandoffTiming.pageTimeout, waiter: firstPage)
@@ -730,7 +734,8 @@ final class Controller {
                 }
                 let failure: String?
                 if success { failure = nil }
-                else if verifyStereo, mediaMove, blue.fastConnected() == true {
+                else if attempts == 0, let stillHeld { failure = "\(stillHeld) did not release the \(name)" }
+                else if verifyStereo, mediaMove, BlueUtil.audioConnected(blue.address, requireOutput: true) {
                     failure = AudioMonitor.inputIsRunning(on: blue.address)
                         ? "The \(name) microphone is in use. End microphone use for stereo playback."
                         : "\(name) connected, but the Mac’s stereo output did not settle"
@@ -914,7 +919,7 @@ final class Controller {
     // MARK: tick
 
     /// Called four times a second on the main thread.
-    func tick(playing: Bool, ear: EarReading, owner: Bool, inCall: Bool) {
+    func tick(playing: Bool, ear: EarReading, owner: Bool, inCall: Bool, focus: PlaybackFocus = PlaybackFocus()) {
         let names = Set(peerInfos().map { $0.name })
         for n in names.subtracting(knownPeers) { emit(.peer, "\(n) joined") }
         for n in knownPeers.subtracting(names) { emit(.peer, "\(n) went quiet") }
@@ -934,7 +939,7 @@ final class Controller {
 
         let now = Date()
         if cfg.liveMode, playing, owner, !inCall, now >= nextKasetSample {
-            let sources = SoundFilter.fixedPairPlayback(AudioMonitor.outputApps() ?? [])
+            let sources = focus.callPlayers(AudioMonitor.outputApps() ?? [])
             if !sources.isEmpty, sources.allSatisfy({ $0 == "com.apple.WebKit.GPU" || $0 == MediaControl.kasetBundleIdentifier }) {
                 nextKasetSample = now.addingTimeInterval(1.5)
                 MediaControl.readKasetPlayback { [weak self] state in
@@ -945,7 +950,7 @@ final class Controller {
             }
         }
         if cfg.liveMode, playing, owner, !inCall, callPlayback == nil, now >= nextBrowserSample {
-            let sources = Set(SoundFilter.fixedPairPlayback(AudioMonitor.outputApps() ?? []).map(PlaybackFocus.appID))
+            let sources = focus.callPlayers(AudioMonitor.outputApps() ?? [])
             if sources.count == 1, let app = sources.first, PlaybackFocus.browsers[app] != nil {
                 nextBrowserSample = now.addingTimeInterval(2.5)
                 let player = browserPlayback.flatMap { $0.state.app == app ? $0.state : nil } ?? PlaybackFocus.BrowserPlayback(app: app)
@@ -996,7 +1001,8 @@ final class Controller {
         latestCall = inCall
         let input = HandoffInput(now: now, playing: playing || returningFromCall, ear: ear, owner: owner, inCall: inCall,
                                  peers: peers, gate: gate, onSpeaker: onSpeaker, attention: attention,
-                                 earbudOutput: earbudOutput, callReturn: returningFromCall, allowMediaClaim: !confirmedOtherOutput,
+                                 earbudOutput: earbudOutput, callReturn: returningFromCall || (callPlayback != nil && core.pending == .claim),
+                                 allowMediaClaim: !confirmedOtherOutput,
                                  settlingMediaRoute: settlingMediaRoute, settlingWearReturn: now < earbudResumeAfter)
         let list = core.tick(input)
         if core.phase != lastPhase || !list.isEmpty {
@@ -1009,7 +1015,8 @@ final class Controller {
             if let h = core.holdReason { Log.write("hold: not taking the \(buds): \(h)") }
             lastHold = core.holdReason
         }
-        if owner { lastFailure = nil }
-        run(list)
+        if owner, lastFailure != nil, earbudOutput,
+           BlueUtil.audioConnected(blue.address, stereoOutput: !inCall, selectedOutput: true) { lastFailure = nil }
+        run(list, focus: focus)
     }
 }

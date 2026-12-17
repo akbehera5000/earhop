@@ -288,11 +288,8 @@ private struct EarbudsPage: View {
         let b = Facts.battery(state)
         SettingsPageView {
             HeroCard(tint: tint, title: c.earbudsName, subtitle: Facts.whereNow(state)) {
-                Image(systemName: c.isBuds ? "earbuds" : "airpodspro")
-                    .font(.system(size: 44, weight: .light)).foregroundStyle(tint)
-                    .frame(width: 90, height: 90)
-                    .background(Circle().fill(tint.opacity(0.12)))
-                    .overlay(Circle().strokeBorder(state.owner ? Color.green : Color.primary.opacity(0.1), lineWidth: state.owner ? 2 : 1))
+                BudsPicture(model: state.budsModel, tint: tint, height: 90, active: false, showLevels: false)
+                    .frame(width: 148).accessibilityHidden(true)
             } below: {
                 EarbudsPicker(state: state)
                 let missing = [c.airpodsAddress.isEmpty ? "AirPods" : nil, c.budsAddress.isEmpty ? "Galaxy Buds" : nil]
@@ -894,8 +891,8 @@ struct ClipboardPage: View {
                     SToggle(icon: ("tray.and.arrow.down.fill", tint), title: "Receive clips from other devices", isOn: state.setting(\.clipReceive))
                     SToggle(icon: ("photo.fill", tint), title: "Include images", subtitle: "Copied images are ready to paste on your other devices.", isOn: state.setting(\.clipImages))
                     SToggle(icon: ("doc.on.doc.fill", tint), title: "Sync copied files", subtitle: "Copied files are ready to paste on your other devices over Wi-Fi.", isOn: state.setting(\.clipSyncFiles))
-                    SToggle(icon: ("lock.open.fill", .orange), title: "Sync sensitive copies", subtitle: "Includes verification codes and copies apps mark private.", isOn: state.setting(\.clipSyncSensitive))
-                    SToggle(icon: ("key.fill", .orange), title: "Skip password-like text", isOn: state.setting(\.clipSkipPasswords))
+                    SToggle(icon: ("lock.open.fill", .orange), title: "Sync sensitive copies", subtitle: c.clipSyncSensitive ? "Selected devices can receive private copies, passwords and verification codes." : "Copies marked private stay on this Mac.", isOn: state.setting(\.clipSyncSensitive))
+                    SToggle(icon: ("key.fill", .orange), title: "Skip password-like text", subtitle: c.clipSyncSensitive ? "Inactive while sensitive copies sync." : "Filters automatic copies.", isOn: state.setting(\.clipSkipPasswords))
                         .disabled(c.clipSyncSensitive)
                 }
                 SGroup("Apps that stay private", note: "Copies made while one of these apps is in front stay on this Mac. Which devices get clips is set per device on the Devices page.") {
@@ -968,6 +965,9 @@ private struct TransfersPage: View {
         SettingsPageView {
             SGroup("Edge sharing", note: "Enable on each device. Drag files or selected text to a device name on either edge. Only available Wi-Fi devices appear.") {
                 Toggle("Show portals while dragging", isOn:$edgeSharing)
+                Picker("Portal animation", selection: state.setting(\.portalAnimation)) {
+                    ForEach(SettingsSync.portalStyles, id: \.self) { Text($0.capitalized).tag($0) }
+                }.help("The animation syncs with your phone. Portal access stays local.")
             }
             SGroup("Receiving files", note: "Files sent to this Mac are saved in Downloads.") {
                 SRow(icon: ("folder.fill", .blue), title: "Downloads") {

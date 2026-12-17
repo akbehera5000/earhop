@@ -16,8 +16,10 @@ import android.view.KeyEvent
  * settings stay local.
  */
 object SettingsSync {
+    val portalStyles = listOf("orbit", "vortex", "ripple", "aurora")
     /** Wire name to (preference name, default). */
     val keys: Map<String, Pair<String, Any>> = linkedMapOf(
+        "portalAnimation" to ("portalAnimation" to "orbit"),
         "autoSwitch" to ("auto" to true), "speakerFallback" to ("speakerFallback" to true),
         "followAttention" to ("followAttention" to false), "lowBatteryAlerts" to ("lowBatteryAlerts" to true),
         "volumeHandover" to ("volumeHandover" to true), "pauseWhenOneOut" to ("pauseOnOne" to true),
@@ -37,7 +39,7 @@ object SettingsSync {
               localValues: Map<String, Any> = emptyMap(), nowMs: Long = Long.MAX_VALUE / 2): Map<String, Pair<Any, Long>> =
         // A stamp more than a minute in the future (a clock that jumped ahead) is refused: kept, it would beat every
         // real change on every device until that time came.
-        remote.filter { (k, r) -> k in keys && localValues[k]?.toString() != r.first.toString() && r.second - offsetMs > (local[k] ?: 0L) &&
+        remote.filter { (k, r) -> k in keys && (k != "portalAnimation" || r.first in portalStyles) && localValues[k]?.toString() != r.first.toString() && r.second - offsetMs > (local[k] ?: 0L) &&
             r.second - offsetMs <= nowMs + 60_000 }.mapValues { (_, r) -> Pair(r.first, r.second - offsetMs) }
 
     fun values(ctx: Context): Map<String, Any> {
@@ -63,7 +65,7 @@ object SettingsSync {
         when (d.second) {
             is Boolean -> (v as? Boolean)?.let { e.putBoolean(d.first, it) } ?: return
             is Int -> (v as? Number)?.toInt()?.takeIf { it in 5..240 }?.let { e.putInt(d.first, it) } ?: return
-            else -> (v as? String)?.takeIf { it in setOf("ble", "both", "wifi") }?.let { e.putString(d.first, it) } ?: return
+            else -> (v as? String)?.takeIf { if (k == "portalAnimation") it in portalStyles else it in setOf("ble", "both", "wifi") }?.let { e.putString(d.first, it) } ?: return
         }
         e.putLong("stamp_$k", stamp).apply()
     }
@@ -121,7 +123,7 @@ class Extras(private val ctx: Context) {
             "airpods-route" -> {
                 val now = System.currentTimeMillis()
                 val peer = EhState.peers[item.dev] ?: return
-                if (!peer.owner || peer.prof != "airpods" || now - peer.seenAt >= 10_000 ||
+                if (peer.prof != "airpods" || EhState.holder("airpods", now)?.name != item.dev ||
                     text !in setOf("stereo", "media", "call", "unverified") ||
                     !ClockGuard.shared.fresh(item.dev, item.ts, now, 20_000)) return
                 if (lastAirPodsRoutePacket?.let { it.first == item.dev && it.second >= item.ts } == true) return
@@ -241,7 +243,7 @@ class Extras(private val ctx: Context) {
         if (now - checkedAt < 2000) return
         checkedAt = now
         airPodsBatteryCareTick(now)
-        if (EhState.airPodsConnected(now)) EhState.airPodsCase?.let { reading ->
+        if (EhState.airPodsOwner) EhState.airPodsCase?.let { reading ->
             val key = reading.level to reading.exact
             if (key != lastCaseKey || now - lastCaseSentAt >= 60_000) {
                 lastCaseKey = key

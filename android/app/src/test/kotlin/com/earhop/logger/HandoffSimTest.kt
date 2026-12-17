@@ -15,6 +15,91 @@ import org.junit.Test
 object SimTiming { var connectMs = 1500L; var disconnectMs = 500L }
 
 open class HandoffSimTest {
+    @Test fun delayedTabletOutputReportsPlaybackWithoutRestartingTheClaim() {
+        val now = 1_700_000_000_000L
+        val core = HandoffCore(HandoffSettings())
+        fun tick(at: Long) = core.tick(HandoffInput(now + at, true, EarReading("both", "sim", "high"),
+            false, false, emptyList(), null, profile = "airpods"))
+        tick(0)
+        assertTrue(tick(1200).any { it is HandoffAction.Claim })
+        core.claimCancelled()
+        assertFalse(core.advertisedPlaying(true))
+        assertTrue(core.advertisedPlaying(true, verifiedLocalOutput = true))
+        assertFalse(core.advertisedPlaying(false, verifiedLocalOutput = true))
+        assertTrue(tick(22000).none { it is HandoffAction.Claim })
+        core.manualRelease(now + 23000)
+        assertFalse(core.advertisedPlaying(true, verifiedLocalOutput = true))
+        try {
+            EhState.lastFailure = HandoffFailure("airpods", "call", callRoute = true)
+            assertFalse(EhState.confirmTabletMediaRoute())
+            EhState.lastFailure = HandoffFailure("airpods", "waiting", tabletMedia = true)
+            assertTrue(EhState.confirmTabletMediaRoute())
+            assertNull(EhState.lastFailure)
+        } finally { EhState.lastFailure = null }
+    }
+
+    @Test fun releasedClaimDoesNotProtectAnIdleReconnectDuringAnotherHandoff() {
+        val now = 1_700_000_000_000L
+        val core = HandoffCore(HandoffSettings())
+        core.manualClaim(now - 25_000)
+        core.claimFinished(true, true, null, now - 22_000)
+        core.manualRelease(now - 17_000)
+        core.releaseFinished(now - 16_000)
+        fun tick(ms: Long, owns: Boolean, tabOwns: Boolean, wear: String = "both") =
+            core.tick(HandoffInput(now + ms, false, EarReading(wear, "sim", "high"), owns, false, listOf(
+                PeerState("tab", false, "both", tabOwns, false, "ble", now + ms),
+                PeerState("phone", true, "unknown", false, false, "ble", now + ms, now)
+            ), null))
+        tick(500, false, true)
+        assertTrue(tick(1800, true, false, "none").none { it is HandoffAction.Release })
+        assertTrue(tick(2300, true, false).any { it is HandoffAction.Release })
+    }
+
+    @Test fun briefOwnerStreamGapDoesNotDefeatIncomingRequest() {
+        val now = 1_700_000_000_000L
+        val core = HandoffCore(HandoffSettings())
+        val peer = PeerState("tab", true, "unknown", false, false, "ble", now + 3000, now + 3000)
+        fun stream(ms: Long, playing: Boolean) = core.tick(HandoffInput(now + ms, playing,
+            EarReading("both", "sim", "high"), true, false, if (ms < 3000) emptyList() else listOf(peer), null))
+        stream(0, true)
+        stream(1500, true)
+        stream(3000, true)
+        stream(3500, false)
+        assertTrue(stream(4750, true).any { it is HandoffAction.Release })
+    }
+
+    @Test fun activeHolderWinsOverNewerIdlePeerUntilItExpires() {
+        val now = 10000L
+        val phone = PeerState("phone", true, "both", true, false, "ble", now - 1000, prof = "airpods")
+        val tab = phone.copy(name = "tab", playing = false, seenAt = now)
+        try {
+            EhState.peers[phone.name] = phone
+            EhState.peers[tab.name] = tab
+            assertEquals(phone, EhState.holder("airpods", now))
+            assertNull(EhState.holder("buds", now))
+            assertEquals(tab, EhState.holder("airpods", now + 4000))
+        } finally {
+            EhState.peers.remove(phone.name)
+            EhState.peers.remove(tab.name)
+        }
+    }
+
+    @Test fun onlyMatchingHoldersContributeToWearAndPlayback() {
+        val now = 1_700_000_000_000L
+        val phone = PeerState("phone", false, "both", true, false, "ble", now, prof = "airpods")
+        val mac = phone.copy(name = "mac", ear = "one")
+        fun requests(other: PeerState): Boolean {
+            val core = HandoffCore(HandoffSettings())
+            fun input(at: Long) = HandoffInput(at, true, EarReading.UNKNOWN, false, false, listOf(phone, other), null, profile = "airpods")
+            core.tick(input(now))
+            return core.tick(input(now + 1500)).any { it is HandoffAction.Claim }
+        }
+        assertTrue(requests(mac))
+        assertFalse(requests(mac.copy(ear = "none")))
+        assertFalse(requests(mac.copy(ear = "unknown")))
+        assertTrue(requests(mac.copy(prof = "buds", playing = true, ear = "none")))
+    }
+
     @Test fun unwornReconnectWaitsBeforeReleasingAgain() {
         val start = 1_700_000_000_000L
         val core = HandoffCore(HandoffSettings())
@@ -109,6 +194,31 @@ open class HandoffSimTest {
                     }
                 }
             }
+        }
+    }
+
+    @Test fun androidResumesOnDirectReturnUnlessPeerNeedsThePair() {
+        for (profile in listOf("airpods", "buds")) {
+            fun returns(peerPlaying: Boolean = false, bothOut: Boolean = false, output: Boolean = true,
+                        active: Boolean = true, device: String = "phone"): Boolean {
+                val core = HandoffCore(HandoffSettings(deviceName = device))
+                fun tick(at: Long, wear: String, playing: Boolean, routed: Boolean = true) = core.tick(
+                    HandoffInput(at, playing, EarReading(wear, profile, "high"), true, false,
+                        listOf(PeerState("mac", peerPlaying && at >= 10300, "unknown", false, false, "ble",
+                            at, if (peerPlaying) 10290L else 0L, prof = profile)), null,
+                        profile = profile, earbudOutput = routed))
+                tick(10000, "both", active)
+                assertEquals(active, tick(10100, "one", active).any { it is HandoffAction.Pause })
+                if (bothOut) tick(10200, "none", false)
+                return tick(10300, "both", false, output).any { it is HandoffAction.Resume }
+            }
+            assertTrue(returns())
+            assertFalse(returns(peerPlaying = true))
+            assertFalse(returns(bothOut = true))
+            assertFalse(returns(output = false))
+            assertFalse(returns(active = false))
+            assertTrue(returns(device = "tab"))
+            assertFalse(returns(device = "tab", peerPlaying = true))
         }
     }
 
@@ -494,7 +604,7 @@ open class HandoffSimTest {
         assertTrue(pinLeaseValid(start, start))
         assertFalse(pinLeaseValid(start - 12_000, start))
         assertFalse(pinLeaseValid(start + 2001, start))
-        assertEquals(setOf("mac") to setOf("mac"),
+        assertEquals(emptySet<String>() to setOf("mac"),
             ClipRoute.plan("settings", 256, "both", setOf("mac"), setOf("mac"), setOf("mac"), 1024))
     }
 

@@ -17,6 +17,11 @@ internal data class BudsPresentation(val left: String, val right: String, val pl
         const val MAX_AGE_MS = 16_000L
         private val places = setOf("wearing", "idle", "case", "unknown")
 
+        // Android manufacturer data omits the two company ID bytes in the Mac capture.
+        fun openLid(model: Int, md: ByteArray): Boolean =
+            model == 0x2024 && md.size > 8 && md[7].toInt() and 15 <= 10 &&
+                md[8].toInt() and 8 == 0 && BeaconPick.inCase(md[5].toInt() and 255).isNotEmpty()
+
         fun fallback(ear: String, playing: Boolean): BudsPresentation {
             val place = when (ear) { "both" -> "wearing"; "none" -> "idle"; else -> "unknown" }
             return BudsPresentation(place, place, playing)

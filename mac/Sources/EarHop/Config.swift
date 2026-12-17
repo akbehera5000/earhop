@@ -75,6 +75,7 @@ struct Config: Codable, Equatable {
     var ownBudsSettings: Bool = true
     var budsEq: String = ""
     /// The sleep timer's length in minutes.
+    var portalAnimation = "orbit"
     var sleepMinutes: Int = 30
     /// When each shared setting was last changed (SettingsSync), in this Mac's clock.
     var settingsStamps: [String: Int64] = [:]
@@ -146,6 +147,7 @@ struct Config: Codable, Equatable {
         opt(.followAttention, &base.followAttention); opt(.lowBatteryAlerts, &base.lowBatteryAlerts)
         opt(.volumeHandover, &base.volumeHandover); opt(.ownBudsSettings, &base.ownBudsSettings)
         opt(.budsEq, &base.budsEq); opt(.meetingApps, &base.meetingApps)
+        opt(.portalAnimation, &base.portalAnimation)
         opt(.sleepMinutes, &base.sleepMinutes); opt(.settingsStamps, &base.settingsStamps)
         opt(.autoSwitch, &base.autoSwitch); opt(.earbudsMode, &base.earbudsMode); opt(.speakerFallback, &base.speakerFallback)
         opt(.sharedEarbuds, &base.sharedEarbuds)

@@ -16,8 +16,8 @@ internal fun airPodsTakePolls(model: String, manual: Boolean, isAirPods: Boolean
 
 internal fun airPodsReleaseDelay(peer: PeerState?, now: Long): Long = when {
     peer == null || peer.owner || peer.prof != "airpods" || now - peer.seenAt !in 0L until 5000L -> 2250L
-    peer.via == "handoff" -> 750L
-    else -> 1250L
+    peer.verifiedReleaseAt?.let { now - it in 0L until 5000L } == true -> 750L
+    else -> 1000L
 }
 
 internal fun retryStalledAirPodsLink(state: Int?, elapsedMs: Long): Boolean =
@@ -266,12 +266,7 @@ class HandoffController(
         }?.name
     }
 
-    private fun ownerPeer(profile: String? = null): String? {
-        val now = System.currentTimeMillis()
-        return EhState.peers.values.firstOrNull {
-            it.owner && now - it.seenAt < 5000 && (profile == null || it.prof.isEmpty() || it.prof == profile)
-        }?.name
-    }
+    private fun ownerPeer(profile: String? = null) = EhState.holder(profile)?.name
 
     /** When another device was last seen holding the earbuds (for the settle wait before a claim). */
     @Volatile private var lastPeerOwnerAt = 0L
@@ -393,10 +388,12 @@ class HandoffController(
             var releaseDeadline = 0L
             var overallReleaseDeadline = 0L
             var waitingOn: String? = null
+            fun routedHere() = isOwner() && (!mediaMove || activeProfile != "airpods" ||
+                speakerRoute.musicOutput(claimFilter) == MediaOutput.EARBUDS)
             fun waitForRelease(): Boolean {
-                if (manual || isOwner()) return !superseded()
+                if (manual || routedHere()) return !superseded()
                 var holder = ownerPeer(activeProfile)
-                while (holder != null && !superseded() && !isOwner()) {
+                while (holder != null && !superseded() && !routedHere()) {
                     val now = SystemClock.elapsedRealtime()
                     if (overallReleaseDeadline == 0L) overallReleaseDeadline = now + 13_000
                     if (holder != waitingOn) {
@@ -406,10 +403,10 @@ class HandoffController(
                         EhLog.w("claim: waiting for $holder to let go")
                     }
                     if (now >= releaseDeadline) break
-                    Thread.sleep(150)
+                    Thread.sleep(75)
                     holder = ownerPeer(activeProfile)
                 }
-                return !superseded() && (holder == null || isOwner())
+                return !superseded() && (holder == null || routedHere())
             }
             try {
                 // Connecting while another device still holds the earbuds is slow and often fails, so give it up to 8 s to let go.
@@ -587,7 +584,8 @@ class HandoffController(
                 else -> "the $buds did not accept the connection. Connect from Bluetooth settings"
             }
             EhState.stage = null
-            EhState.lastFailure = failure?.let { HandoffFailure(activeProfile, it, callRoute = verifyCall && !blocked) }
+            EhState.lastFailure = failure?.let { HandoffFailure(activeProfile, it, callRoute = verifyCall && !blocked,
+                tabletMedia = verifyTabletRoute && !blocked && attempts > 0) }
             val acts = synchronized(lock) {
                 if (ok) autoClaimedPair = fallbackProfile
                 if (!ok && verifyCall && isOwner()) {

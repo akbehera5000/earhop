@@ -1,7 +1,7 @@
 import Foundation
 
 /// Pure parser for the AirPods proximity pairing beacon. `md` includes the 2 byte company id.
-struct Beacon {
+struct Beacon: Equatable {
     enum Side { case left, right }
 
     let model: UInt16
@@ -13,6 +13,11 @@ struct Beacon {
     let rightBattery: Int?
     /// Charging case battery in tenths, nil when the case is not reported.
     let caseLevel: Int?
+    let lidOpen: Bool?
+
+    func samePlacement(as other: Beacon) -> Bool {
+        ear == other.ear && wornSide == other.wornSide && inCase == other.inCase && lidOpen == other.lidOpen
+    }
 
     /// Your own AirPods are the strongest signal nearby. Only sources within 8 dB of the strongest (smoothed) signal
     /// count, so a weaker pair (someone else's, in their case or ears) cannot change the reading. Among those the lowest
@@ -59,8 +64,11 @@ struct Beacon {
         let soleInCase = inCase.count == 1 ? inCase.first : nil
         let wornSide: Side? = ear != .one ? nil : soleInCase == .left ? .right :
             soleInCase == .right ? .left : leftIn ? .left : .right
+        // USB-C Pro 2 captures: 0x33 -> 0x3b on closure. Outside the case the counter can freeze.
+        let lidOpen: Bool? = model == 0x2024 && b.count > 10 && c != nil && !inCase.isEmpty && ear != .both
+            ? b[10] & 0x08 == 0 : nil
         return Beacon(model: model, ear: ear, wornSide: wornSide, inCase: inCase,
-                      leftBattery: broadcastsLeft ? primary : other, rightBattery: broadcastsLeft ? other : primary, caseLevel: c)
+                      leftBattery: broadcastsLeft ? primary : other, rightBattery: broadcastsLeft ? other : primary, caseLevel: c, lidOpen: lidOpen)
     }
 }
 
